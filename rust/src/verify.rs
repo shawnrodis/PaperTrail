@@ -36,6 +36,11 @@ pub struct PageVerification {
     pub text_token_recall: f32,
     pub expected_tokens: usize,
     pub missing_tokens: Vec<String>,
+    /// Tokens in output but NOT in layout (added content — must be
+    /// zero; anything here was invented between layout and PDF).
+    pub added_tokens: Vec<String>,
+    /// Fraction of output tokens that came from the layout.
+    pub text_precision: f32,
     pub overlaps: Vec<String>,
     pub miscrops: Vec<String>,
     pub warnings: Vec<String>,
@@ -91,6 +96,19 @@ fn tokens(text: &str) -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// Multiset diff both ways: (recall, expected, dropped, added,
+/// precision). Dropped = expected not in output; added = output
+/// not in expected. Zero-added-content rule: added must be empty.
+pub fn text_diff(expected: &str, actual: &str)
+    -> (f32, usize, Vec<String>, Vec<String>, f32)
+{
+    let (recall, n, missing) = text_recall(expected, actual);
+    let (_, actual_n, added) = text_recall(actual, expected);
+    let precision = if actual_n == 0 { 1.0 }
+        else { 1.0 - (added.len() as f32 / actual_n as f32).min(1.0) };
+    (recall, n, missing, added, precision)
 }
 
 /// Multiset token recall: how much of the expected text actually
@@ -160,10 +178,19 @@ pub fn verify_page(
         ));
     }
 
-    let (recall, expected, missing) = text_recall(&page.layout.expected_text(), output_text);
+    let (recall, expected, missing, added, precision) =
+        text_diff(&page.layout.expected_text(), output_text);
     v.text_token_recall = recall;
     v.expected_tokens = expected;
     v.missing_tokens = missing;
+    v.added_tokens = added;
+    v.text_precision = precision;
+    if !v.added_tokens.is_empty() {
+        v.warnings.push(format!(
+            "added content in output not in source layout (zero-added rule): {:?}",
+            v.added_tokens.iter().take(8).collect::<Vec<_>>()
+        ));
+    }
     if expected > 0 && recall < 0.92 {
         v.warnings.push(format!(
             "only {:.0}% of layout text found in output text layer; missing e.g. {:?}",
@@ -268,6 +295,16 @@ mod tests {
         assert_eq!(n, 3);
         assert!((recall - 2.0 / 3.0).abs() < 0.01);
         assert_eq!(missing, vec!["bolt".to_string()]);
+    }
+
+    #[test]
+    fn text_diff_reports_added_and_dropped() {
+        let (recall, _, dropped, added, _) =
+            text_diff("attach the panel", "attach panel footnote tip");
+        assert!(recall < 1.0);
+        assert_eq!(dropped, vec!["the".to_string()]);
+        assert!(added.contains(&"footnote".to_string()));
+        assert!(added.contains(&"tip".to_string()));
     }
 
     #[test]

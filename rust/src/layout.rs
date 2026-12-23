@@ -854,7 +854,14 @@ pub fn vision_prompt_preset(
          - Bboxes must not include neighbouring elements.\n\
          - Preserve the source exactly: do not fix grammar, spacing, \
          capitalisation, units, or punctuation, and do not add bold/italic \
-         the source does not have. Printed errors stay printed errors.\n\
+         the source does not have. Printed errors stay printed errors. \
+         Wording is VERBATIM, typos included.\n\
+         - ZERO added content: never add footnotes, asterisks, tip boxes, \
+         labels, badges, footers, callouts, page numbers, or explanations \
+         that are not printed in the original. 100% retained, 0% invented. \
+         Obscured/illegible content is ONLY flagged with \"obscured\": true \
+         and empty text — never insert [?], [illegible], or any placeholder \
+         into the document.\n\
          - Screenshots, forms, and labelled product photos are single \
          \"image\" blocks: do not transcribe or redraw the text inside them. \
          Small icons (social, mail, warning symbols) are \"image\" blocks too.\n\

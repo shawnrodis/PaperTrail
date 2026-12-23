@@ -21,6 +21,40 @@ fn norm_text(s: &str) -> String {
 pub fn repair_layout(layout: &mut PageLayout) -> Vec<String> {
     let mut notes = Vec::new();
 
+    // 0. Zero-added-content audit: placeholders for obscured text
+    //    ([?], [illegible], ...) never belong in the document —
+    //    obscured is flagged in the report only. Strip them; drop
+    //    blocks that were nothing but a placeholder/annotation.
+    const PLACEHOLDERS: &[&str] = &["[?]", "[illegible]", "[unreadable]",
+        "[obscured]", "[text illegible]", "(illegible)", "�"];
+    for block in layout.blocks.iter_mut() {
+        for ph in PLACEHOLDERS {
+            if block.text.contains(ph) {
+                block.text = block.text.replace(ph, "").trim().to_string();
+                notes.push(format!(
+                    "auto-repair: stripped added placeholder {ph} from {} block (obscured belongs in the report, not the document)",
+                    block.kind.as_str()));
+            }
+        }
+        for row in block.rows.iter_mut() {
+            for cell in row.iter_mut() {
+                for ph in PLACEHOLDERS {
+                    if cell.contains(ph) {
+                        *cell = cell.replace(ph, "").trim().to_string();
+                    }
+                }
+            }
+        }
+    }
+    let before = layout.blocks.len();
+    layout.blocks.retain(|b| !(b.kind == BlockKind::Text
+        && b.text.trim().is_empty() && !b.obscured));
+    if layout.blocks.len() < before {
+        notes.push(format!(
+            "auto-repair: dropped {} empty/placeholder-only text block(s)",
+            before - layout.blocks.len()));
+    }
+
     // 1. Exact/near duplicates: same kind, same text, bboxes
     //    overlapping >60% of the smaller. Keep the larger bbox.
     let mut drop = vec![false; layout.blocks.len()];
@@ -130,6 +164,19 @@ pub fn repair_layout(layout: &mut PageLayout) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::layout::parse_layout;
+
+    #[test]
+    fn strips_added_placeholders() {
+        let mut l = parse_layout(
+            r#"{"blocks":[
+              {"kind":"text","bbox":[100,100,900,200],"text":"Serial [?] number"},
+              {"kind":"text","bbox":[100,300,900,400],"text":"[illegible]"}
+            ]}"#).unwrap();
+        let notes = repair_layout(&mut l);
+        assert_eq!(l.blocks.len(), 1);
+        assert_eq!(l.blocks[0].text, "Serial  number");
+        assert!(!notes.is_empty());
+    }
 
     #[test]
     fn drops_duplicate_text_and_crop_blocks() {

@@ -533,10 +533,37 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
         }
     };
 
+    // Source embedded text (when the scan has a text layer) is
+    // ground truth for the zero-added / 100%-retained audit.
+    let source_texts: Vec<String> = lopdf::Document::load(in_path)
+        .map(|doc| (1..=pages.len() as u32)
+            .map(|n| std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+                doc.extract_text(&[n]).unwrap_or_default())).unwrap_or_default())
+            .collect())
+        .unwrap_or_default();
+
     for (i, page) in pages.iter_mut().enumerate() {
         let (mask, verify_ms) = &masks[i];
         page.timings.verify_ms = *verify_ms;
-        let verification = verify::verify_page(page, mask, &output_texts[i]);
+        let mut verification = verify::verify_page(page, mask, &output_texts[i]);
+        if let Some(src) = source_texts.get(i).filter(|t| t.trim().len() > 40) {
+            let (retained, _, dropped, added, _) =
+                verify::text_diff(src, &page.layout.expected_text());
+            if retained < 0.98 {
+                verification.warnings.push(format!(
+                    "retained {:.0}% of source text layer; dropped e.g. {:?}",
+                    retained * 100.0, dropped.iter().take(8).collect::<Vec<_>>()));
+            }
+            // Added-vs-source is noisy (diagram-internal text etc.),
+            // so only flag annotation-style additions.
+            let suspicious: Vec<&String> = added.iter().filter(|t|
+                ["footnote","tip","note","illegible","obscured"].contains(&t.as_str()))
+                .collect();
+            if !suspicious.is_empty() {
+                verification.warnings.push(format!(
+                    "possible added annotation not in source: {suspicious:?}"));
+            }
+        }
         let layout_text = page.layout.expected_text();
         let layout_chars = layout_text.chars().count();
         let output_chars = output_texts[i].chars().count();
