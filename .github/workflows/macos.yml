@@ -1,0 +1,180 @@
+# PaperTrail — macOS DMG builder (Flutter + Rust core).
+# Adapted from File Namer AI's macos.yml.
+#
+# Deliberately unsigned (ad-hoc codesign), like the other apps:
+# personal project, no paid Apple membership. Gatekeeper
+# "Open Anyway" instructions stay in the README.
+#
+# Runner: macos-15-intel, NOT macos-latest — the Apple Silicon
+# hosted pool has been capacity-constrained (File Namer AI jobs
+# queued ~15 min and never got a runner, Oct 2026); the Intel
+# pool builds reliably. The Flutter binary is x86_64 (Rosetta 2
+# on Apple Silicon); the Rust dylib is universal via lipo.
+# Revisit before macos-15-intel retires (Fall 2027).
+#
+# Trigger: manual dispatch only. Dispatch with the release tag
+# that should receive the DMG (the release must already exist;
+# this workflow only uploads the DMG to it, never creates one).
+# Builds from master, so Mac-only fixes land in the DMG even
+# when the tag predates them.
+
+name: Build macOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Existing release tag to attach the DMG to (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write # gh release upload
+
+jobs:
+  build-macos:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Build universal Rust core dylib
+        run: |
+          cargo build --release --manifest-path rust/Cargo.toml --target aarch64-apple-darwin
+          cargo build --release --manifest-path rust/Cargo.toml --target x86_64-apple-darwin
+          mkdir -p dist
+          lipo -create rust/target/aarch64-apple-darwin/release/libpapertrail_core.dylib rust/target/x86_64-apple-darwin/release/libpapertrail_core.dylib -output dist/libpapertrail_core.dylib
+          lipo -info dist/libpapertrail_core.dylib
+          if [ ! -f dist/libpapertrail_core.dylib ]; then echo "libpapertrail_core.dylib missing — do not ship a pure-Dart build" && exit 1; fi
+      - name: Build Flutter macOS app
+        run: |
+          flutter create --platforms=macos --project-name papertrail_flutter app
+          cp -R lib/* app/lib/
+          cp pubspec.yaml app/pubspec.yaml
+          # Regenerate the macOS app icon from the padded
+          # assets/icon-mac.png when it exists (transparent
+          # margin, same visual size as other Dock icons).
+          # Icon is not final yet (assets/icon-mockups), so this
+          # is guarded instead of failing the build.
+          if [ -f assets/icon-mac.png ]; then
+            python3 - << 'PYEOF'
+          import json, subprocess, pathlib
+          appiconset = list(pathlib.Path('app/macos/Runner/Assets.xcassets').glob('*.appiconset'))[0]
+          contents = json.loads((appiconset / 'Contents.json').read_text())
+          for img in contents['images']:
+              size = float(img['size'].split('x')[0])
+              scale = float(img['scale'].replace('x', ''))
+              px = int(size * scale)
+              fn = appiconset / img['filename']
+              subprocess.run(['sips', '-z', str(px), str(px), 'assets/icon-mac.png', '--out', str(fn)],
+                             check=True, stdout=subprocess.DEVNULL)
+          print('app icon regenerated from assets/icon-mac.png')
+          PYEOF
+          else
+            echo "assets/icon-mac.png not present yet; keeping default icon"
+          fi
+          # Window/bundle title: flutter create names things
+          # after the project slug (papertrail_flutter); patch the three
+          # places that can carry it so the title bar and Dock
+          # read "PaperTrail".
+          python3 - << 'PYEOF'
+          import pathlib, plistlib
+          runner = pathlib.Path('app/macos/Runner')
+          xib = runner / 'MainMenu.xib'
+          if xib.exists():
+              t = xib.read_text()
+              xib.write_text(t.replace('papertrail_flutter', 'PaperTrail'))
+              print('MainMenu.xib title patched')
+          swift = runner / 'MainFlutterWindow.swift'
+          if swift.exists():
+              t = swift.read_text()
+              if 'self.title = "PaperTrail"' not in t and 'super.awakeFromNib()' in t:
+                  t = t.replace('super.awakeFromNib()',
+                                'self.title = "PaperTrail"\n    super.awakeFromNib()', 1)
+                  swift.write_text(t)
+                  print('MainFlutterWindow.swift title set')
+          plist = runner / 'Info.plist'
+          if plist.exists():
+              with open(plist, 'rb') as f:
+                  d = plistlib.load(f)
+              d['CFBundleName'] = 'PaperTrail'
+              d['CFBundleDisplayName'] = 'PaperTrail'
+              with open(plist, 'wb') as f:
+                  plistlib.dump(d, f)
+              print('Info.plist bundle name set to PaperTrail')
+          PYEOF
+          # Unsandboxed, same posture as File Namer AI: the
+          # in-app bundle-swap self-update cannot work from
+          # inside the app sandbox, and a PDF tool needs broad
+          # file access anyway. Ad-hoc signed, not App Store.
+          python3 - << 'PYEOF'
+          import pathlib, plistlib
+          for name in ('Release.entitlements', 'DebugProfile.entitlements'):
+              f = pathlib.Path('app/macos/Runner') / name
+              if not f.exists():
+                  print(name, 'not found, skipping')
+                  continue
+              with open(f, 'rb') as fh:
+                  d = plistlib.load(fh)
+              d['com.apple.security.app-sandbox'] = False
+              d['com.apple.security.network.client'] = True
+              with open(fh, 'wb') as fh:
+                  plistlib.dump(d, fh)
+              print(name, 'sandbox off, network client on:', d)
+          PYEOF
+          cd app
+          flutter pub get
+          flutter build macos --release
+          cp ../dist/libpapertrail_core.dylib build/macos/Build/Products/Release/papertrail_flutter.app/Contents/Frameworks/
+          ls build/macos/Build/Products/Release/papertrail_flutter.app/Contents/Frameworks/
+          test -f build/macos/Build/Products/Release/papertrail_flutter.app/Contents/Frameworks/libpapertrail_core.dylib
+      - name: Adaptive Tahoe icon (Assets.car, if provided)
+        run: |
+          # Compile assets/AppIcon.icon (light/dark/tinted) to
+          # Assets.car when both the icon and actool 26+ exist;
+          # the appiconset icns stays the pre-Tahoe fallback.
+          APP="app/build/macos/Build/Products/Release/papertrail_flutter.app"
+          if [ ! -d assets/AppIcon.icon ]; then
+            echo "assets/AppIcon.icon not present yet; icns fallback only"
+            exit 0
+          fi
+          XCODE=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          if [ -n "$XCODE" ]; then export DEVELOPER_DIR="$XCODE/Contents/Developer"; fi
+          echo "actool: $(xcrun actool --version 2>/dev/null || echo none)"
+          ACTOOL_VER=$(xcrun actool --version 2>/dev/null | grep -A1 short-bundle-version | grep -oE '[0-9]+' | head -1)
+          if [ "${ACTOOL_VER:-0}" -ge 26 ]; then
+            mkdir -p dist/iconcar
+            xcrun actool assets/AppIcon.icon --compile dist/iconcar \
+              --app-icon AppIcon --include-all-app-icons \
+              --enable-on-demand-resources NO --development-region en \
+              --target-device mac --minimum-deployment-target 26.0 \
+              --platform macosx \
+              --output-partial-info-plist dist/iconcar/partial.plist
+            cp dist/iconcar/Assets.car "$APP/Contents/Resources/Assets.car"
+            plutil -replace CFBundleIconName -string AppIcon "$APP/Contents/Info.plist"
+            echo "adaptive Assets.car installed"
+          else
+            echo "::warning::actool 26+ unavailable; shipping icns fallback only"
+          fi
+      - name: Ad-hoc codesign (deliberately unsigned)
+        run: |
+          mv app/build/macos/Build/Products/Release/papertrail_flutter.app dist/PaperTrail.app
+          codesign --force --deep --sign - dist/PaperTrail.app
+          codesign --verify --verbose=2 dist/PaperTrail.app
+      - name: Build DMG and upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          DMG="PaperTrail-v${TAG#v}.dmg"
+          rm -rf dmgroot
+          mkdir dmgroot
+          cp -R dist/PaperTrail.app dmgroot/
+          ln -s /Applications dmgroot/Applications
+          hdiutil create -volname "PaperTrail" -srcfolder dmgroot -ov -format UDZO "$DMG"
+          ls -la "$DMG"
+          gh release upload "$TAG" "$DMG" --clobber

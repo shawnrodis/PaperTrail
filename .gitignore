@@ -1,3 +1,21 @@
+# Python prototype
 __pycache__/
 *.pyc
 verify/*.png
+
+# Rust core
+/target/
+rust/target/
+
+# Flutter (runner is generated in CI; lib/ + pubspec.yaml are source)
+.dart_tool/
+build/
+app/
+*.zip
+
+# Packaging
+installer/*.exe
+installer/staging/
+dist/
+dmgroot/
+*.dmg

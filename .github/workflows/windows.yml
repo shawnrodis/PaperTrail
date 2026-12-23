@@ -1,0 +1,77 @@
+# PaperTrail — Windows build (Flutter UI + Rust core).
+# Adapted from File Namer AI's windows.yml: the repo carries lib/,
+# pubspec.yaml and rust/; the platform runner is generated here
+# with flutter create, the Rust DLL is copied beside the exe, and
+# the NSIS installer is built from installer/installer.nsi.
+# Bump APP_VERSION in installer.nsi (and the artifact name below)
+# together with pubspec.yaml / rust/Cargo.toml on each release.
+
+name: Build Windows
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Build Rust core (papertrail_core.dll)
+        run: cargo build --release --manifest-path rust/Cargo.toml
+      - name: Generate Windows runner and use repo app code
+        run: |
+          flutter create --platforms=windows --project-name papertrail_flutter app
+          Copy-Item -Force -Recurse lib/* app/lib/
+          Copy-Item -Force pubspec.yaml app/pubspec.yaml
+          if (Test-Path assets/PaperTrail.ico) {
+            Copy-Item -Force assets/PaperTrail.ico app/windows/runner/resources/app_icon.ico
+          }
+          # Window title: flutter create names the native window
+          # after the project (papertrail_flutter) — use the app name.
+          $mainCpp = 'app/windows/runner/main.cpp'
+          if (Test-Path $mainCpp) {
+            (Get-Content $mainCpp -Raw) -replace 'papertrail_flutter', 'PaperTrail' | Set-Content $mainCpp
+          }
+      - name: Run unit tests (if the repo has any)
+        run: |
+          if (Test-Path test) {
+            Copy-Item -Force -Recurse test/* app/test/
+            Remove-Item -Force -ErrorAction SilentlyContinue app/test/widget_test.dart
+            cd app
+            flutter pub get
+            flutter test
+          } else {
+            Write-Host 'No test/ folder yet, skipping.'
+          }
+      - name: Build Windows release
+        run: |
+          cd app
+          flutter pub get
+          flutter build windows --release
+      - name: Copy Rust core DLL into the Release folder
+        run: |
+          Copy-Item -Force rust/target/release/papertrail_core.dll app/build/windows/x64/runner/Release/
+          if (-not (Test-Path 'app/build/windows/x64/runner/Release/papertrail_core.dll')) { throw 'papertrail_core.dll missing — Rust core build failed, do not ship a pure-Dart build' }
+          Get-ChildItem app/build/windows/x64/runner/Release/
+      - name: Zip the Release folder (exe alone will not run)
+        run: |
+          Compress-Archive -Path app/build/windows/x64/runner/Release/* -DestinationPath PaperTrail-Windows.zip
+      - name: Build NSIS installer
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) { choco install nsis -y }
+          $env:PATH += ';C:\Program Files (x86)\NSIS'
+          Copy-Item -Recurse -Force app/build/windows/x64/runner/Release installer/staging
+          cd installer
+          makensis installer.nsi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: papertrail-windows
+          path: |
+            PaperTrail-Windows.zip
+            installer/PaperTrail-Setup-v0.1.0.exe

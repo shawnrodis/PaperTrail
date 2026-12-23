@@ -1,0 +1,17 @@
+[package]
+name = "papertrail_core"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "PaperTrail core: rebuild PDFs as native, selectable-text PDFs (local Ollama cleanup)"
+
+[lib]
+name = "papertrail_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+lopdf = "0.34"
+printpdf = "0.7"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

@@ -1,0 +1,104 @@
+; PaperTrail — Flutter installer (NSIS 3.x)
+; Per-user install — no administrator rights required.
+; Installs to %LOCALAPPDATA%\PaperTrail and creates an
+; Add/Remove Programs entry. Adapted from the File Namer AI
+; installer: the exe plus flutter_windows.dll, plugin DLLs, the
+; Rust core DLL (papertrail_core.dll), and the data/ folder must
+; all be installed together. No right-click menu (unlike File
+; Namer AI) — PaperTrail is opened first, then given a PDF.
+
+!define APP_NAME "PaperTrail"
+!define APP_VERSION "0.1.0"
+!define APP_PUBLISHER "Shawn Rodis"
+!define APP_URL "https://github.com/shawnrodis/PaperTrail"
+
+Name "${APP_NAME} ${APP_VERSION}"
+OutFile "PaperTrail-Setup-v${APP_VERSION}.exe"
+InstallDir "$LOCALAPPDATA\PaperTrail"
+RequestExecutionLevel user
+ShowInstDetails show
+
+!include "MUI2.nsh"
+!include "LogicLib.nsh"
+!include "Sections.nsh"
+!define MUI_ABORTWARNING
+; Backgroundless Windows icon, once assets\PaperTrail.ico exists
+; (icon mockups are still in assets\icon-mockups). The guard keeps
+; the installer buildable before the final icon lands.
+!if /FileExists "..\assets\PaperTrail.ico"
+  !define MUI_ICON "..\assets\PaperTrail.ico"
+  !define MUI_UNICON "..\assets\PaperTrail.ico"
+!endif
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_COMPONENTS
+!insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_RUN "$INSTDIR\papertrail_flutter.exe"
+!define MUI_FINISHPAGE_RUN_TEXT "Launch PaperTrail"
+!insertmacro MUI_PAGE_FINISH
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "English"
+
+Section "PaperTrail" SecApp
+  SectionIn RO  ; required — cannot be unchecked
+  SetOutPath "$INSTDIR"
+  ; All files from the Flutter Windows Release folder, including
+  ; data/ and papertrail_core.dll (the workflow copies it in and
+  ; fails the build if it is missing).
+  File /r "staging\*.*"
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+
+  ; Add/Remove Programs entry (per-user).
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PaperTrail" "DisplayName" "${APP_NAME}"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PaperTrail" "DisplayVersion" "${APP_VERSION}"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PaperTrail" "Publisher" "${APP_PUBLISHER}"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PaperTrail" "URLInfoAbout" "${APP_URL}"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PaperTrail" "UninstallString" "$\"$INSTDIR\Uninstall.exe$\""
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PaperTrail" "DisplayIcon" "$INSTDIR\papertrail_flutter.exe"
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PaperTrail" "EstimatedSize" 25000
+
+  ; Start Menu shortcuts (per-user).
+  CreateDirectory "$SMPROGRAMS\PaperTrail"
+  CreateShortcut "$SMPROGRAMS\PaperTrail\PaperTrail.lnk" "$INSTDIR\papertrail_flutter.exe"
+  CreateShortcut "$SMPROGRAMS\PaperTrail\Uninstall.lnk" "$INSTDIR\Uninstall.exe"
+SectionEnd
+
+Section "Desktop Icon" SecDesktop
+  CreateShortcut "$DESKTOP\PaperTrail.lnk" "$INSTDIR\papertrail_flutter.exe"
+SectionEnd
+
+; Silent installs are the in-app auto-update (the app downloads
+; this installer, runs it with /S into the current install
+; folder, and relaunches — same pattern as File Namer AI). A
+; silent update must not recreate a desktop icon the user chose
+; not to have, so the Desktop Icon section is unselected in
+; silent mode; the GUI default (checked) is unchanged.
+Function .onInit
+  ${If} ${Silent}
+    SectionSetFlags ${SecDesktop} 0
+  ${EndIf}
+FunctionEnd
+
+!insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecApp} "Installs the application and adds Start Menu shortcuts."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "Adds a PaperTrail icon to your desktop."
+!insertmacro MUI_FUNCTION_DESCRIPTION_END
+
+Section "Uninstall"
+  Delete "$INSTDIR\papertrail_flutter.exe"
+  Delete "$INSTDIR\papertrail_core.dll"
+  Delete "$INSTDIR\flutter_windows.dll"
+  Delete "$INSTDIR\*.dll"
+  Delete "$INSTDIR\Uninstall.exe"
+  RMDir /r "$INSTDIR\data"
+  RMDir "$INSTDIR"
+
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PaperTrail"
+
+  Delete "$SMPROGRAMS\PaperTrail\PaperTrail.lnk"
+  Delete "$SMPROGRAMS\PaperTrail\Uninstall.lnk"
+  RMDir "$SMPROGRAMS\PaperTrail"
+
+  Delete "$DESKTOP\PaperTrail.lnk"
+SectionEnd
