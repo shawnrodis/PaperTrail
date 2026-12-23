@@ -199,6 +199,14 @@ pub struct Block {
     /// the vision model.
     #[serde(default)]
     pub from_panel_table: bool,
+    /// Set by repair when this crop came from coverage
+    /// completion (unclaimed ink), not the vision model.
+    /// Such crops must not miscrop-expand into native text,
+    /// and native text/bar areas inside them are masked
+    /// white so scanned text never doubles under native
+    /// text (bundle 0_hcnk: whole columns doubled).
+    #[serde(default)]
+    pub from_coverage: bool,
 }
 
 impl Block {
@@ -750,6 +758,7 @@ pub fn parse_layout_aspect(content: &str, aspect: Option<f32>) -> Result<PageLay
             strikethrough: rb.strikethrough.unwrap_or(false),
             align_explicit: rb.align.is_some(),
             from_panel_table: false,
+            from_coverage: false,
         });
     }
     if layout.blocks.is_empty() {

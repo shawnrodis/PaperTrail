@@ -301,6 +301,17 @@ pub fn prepare_crops_with(
     let text_boxes: Vec<crate::layout::BBox> = layout.blocks.iter()
         .filter(|b| b.kind == crate::layout::BlockKind::Text && !b.obscured)
         .map(|b| b.bbox).collect();
+    // Native-drawn areas a coverage crop must not duplicate:
+    // text, section bars, badges and tables are redrawn
+    // natively, so their scanned ink inside a coverage crop
+    // is masked white (bundle 0_hcnk doubled whole columns).
+    let native_boxes: Vec<crate::layout::BBox> = layout.blocks.iter()
+        .filter(|b| matches!(b.kind,
+            crate::layout::BlockKind::Text
+            | crate::layout::BlockKind::SectionBar
+            | crate::layout::BlockKind::Badge
+            | crate::layout::BlockKind::Table) && !b.obscured)
+        .map(|b| b.bbox).collect();
     // Other crops a crop must not expand into (a coverage crop
     // of arc text above an icon expanded down through the
     // whole icon, duplicating it).
@@ -405,8 +416,12 @@ pub fn prepare_crops_with(
                 }
             }
         };
+        // Coverage crops already bound unclaimed ink exactly;
+        // miscrop expansion grew them over native columns.
         let (max_steps, edge_limit) = if block.kind == BlockKind::Qr {
             (4, 0.01)
+        } else if block.from_coverage {
+            (0, 0.02)
         } else {
             (40, 0.02)
         };
@@ -482,7 +497,29 @@ pub fn prepare_crops_with(
                 edge_ink_fraction: edge,
             }));
         } else {
-            let (cleaned, mode) = clean_diagram_with(&raw, grey_wash_min_fraction);
+            let (mut cleaned, mode) = clean_diagram_with(&raw, grey_wash_min_fraction);
+            if block.from_coverage {
+                for nb in &native_boxes {
+                    let ix0 = nb.x0.max(block.bbox.x0);
+                    let iy0 = nb.y0.max(block.bbox.y0);
+                    let ix1 = nb.x1.min(block.bbox.x1);
+                    let iy1 = nb.y1.min(block.bbox.y1);
+                    if ix1 <= ix0 || iy1 <= iy0 { continue; }
+                    let cx0 = ((ix0 - block.bbox.x0) / block.bbox.width().max(f32::EPSILON)
+                        * w as f32) as u32;
+                    let cy0 = ((iy0 - block.bbox.y0) / block.bbox.height().max(f32::EPSILON)
+                        * h as f32) as u32;
+                    let cx1 = (((ix1 - block.bbox.x0) / block.bbox.width().max(f32::EPSILON)
+                        * w as f32).ceil() as u32).min(w);
+                    let cy1 = (((iy1 - block.bbox.y0) / block.bbox.height().max(f32::EPSILON)
+                        * h as f32).ceil() as u32).min(h);
+                    for yy in cy0..cy1 {
+                        for xx in cx0..cx1 {
+                            cleaned.put_pixel(xx, yy, image::Rgb([255, 255, 255]));
+                        }
+                    }
+                }
+            }
             out.push(Some(CropImage {
                 width: w,
                 height: h,
@@ -639,5 +676,33 @@ mod tests {
         let expect = crop_rgb(&page, 25, 25, 50, 50).into_raw();
         assert_eq!(crop.rgb, expect);
         assert_eq!(crop.edge_ink_fraction, 0.0, "quiet zone present");
+    }
+    #[test]
+    fn coverage_crop_masks_native_text_and_does_not_expand() {
+        // Bundle 0_hcnk: coverage crops expanded over native
+        // columns and doubled scanned text under native text.
+        let mut page = RgbImage::from_pixel(200, 200, image::Rgb([255, 255, 255]));
+        for y in 40..160 { for x in 40..160 {
+            page.put_pixel(x, y, image::Rgb([0, 0, 0]));
+        } }
+        let mut layout = parse_layout(
+            r#"{"blocks":[
+              {"kind":"diagram","bbox":[100,100,900,900]},
+              {"kind":"text","bbox":[200,200,600,400],"text":"native text here"}
+            ]}"#,
+        ).unwrap();
+        layout.blocks[0].from_coverage = true;
+        let before = layout.blocks[0].bbox;
+        let crops = prepare_crops(&page, &mut layout);
+        assert_eq!(layout.blocks[0].bbox, before, "no miscrop expansion");
+        let crop = crops[0].as_ref().unwrap();
+        let px = |x: u32, y: u32| {
+            let i = ((y * crop.width + x) * 3) as usize;
+            [crop.rgb[i], crop.rgb[i + 1], crop.rgb[i + 2]]
+        };
+        // Inside native text bbox (crop coords ~16..80, 16..48): white.
+        assert_eq!(px(40, 30), [255, 255, 255], "native area masked");
+        // Outside it, scanned ink kept.
+        assert_eq!(px(120, 120), [0, 0, 0], "unclaimed ink kept");
     }
 }

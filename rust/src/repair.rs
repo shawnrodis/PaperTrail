@@ -1883,6 +1883,7 @@ fn coverage_completion(layout: &mut PageLayout, img: &RgbImage,
         block.font_size_pt = None;
         block.obscured = false;
         block.from_panel_table = false;
+        block.from_coverage = true;
         block.corner_radius_pt = None;
         notes.push(format!(
             "ink-snap: coverage crop added for unclaimed ink [{:.3},{:.3},{:.3},{:.3}] ({count} ink samples; model omitted it)",
@@ -2970,9 +2971,21 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
             let est_lines: Vec<usize> = blocks_here.iter().map(|&bi| {
                 let b = &layout.blocks[bi];
                 let explicit = b.text.lines().count().max(1);
+                // Wrap width is the block's own column when it
+                // is narrower than the region (full-width
+                // template blocks keep the region width).
+                let block_cpl = chars_per_line
+                    * (b.bbox.width() / region.width().max(f32::EPSILON))
+                        .clamp(0.4, 1.0);
                 let wrapped = ((b.text.chars().count() as f32
-                    / chars_per_line).ceil() as usize).max(1);
-                explicit.max(wrapped.min(explicit + 2))
+                    / block_cpl.max(8.0)).ceil() as usize).max(1);
+                // A long paragraph arrives as one explicit
+                // line but wraps to many printed lines; the
+                // old explicit+2 cap (and k<=3 below) snapped
+                // it onto 3 segments, native text overflowed
+                // its bbox, and coverage cropped the remaining
+                // printed lines underneath it (bundle 0_hcnk).
+                explicit.max(wrapped)
             }).collect();
             // DP alignment: dp[b][s], blocks x segments, with
             // segment skips allowed.
@@ -3026,7 +3039,8 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
                     // Skip segment s-1.
                     let mut best = dp[b][s - 1] + 1.2;
                     let mut best_choice = 0usize;
-                    for k in 1..=3usize {
+                    let max_k = (est_lines[b - 1] + 3).clamp(3, 64);
+                    for k in 1..=max_k {
                         if s < k { break; }
                         let prev = dp[b - 1][s - k];
                         if !prev.is_finite() { continue; }
@@ -3399,6 +3413,12 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
                 "ink-snap: section_bar {bi} title size {shared:.1}pt (measured, paired bars share)"));
         }
     }
+
+    // Snapping can land duplicate header/footer copies on
+    // top of each other (bundle 0_hcnk footer lines drawn
+    // three times at the page bottom); dedupe again on the
+    // snapped geometry before coverage accounting.
+    dedupe_blocks(layout, &mut notes);
 
     // Nothing silently drops: unclaimed ink becomes a crop.
     coverage_completion(layout, img, &mut notes);
@@ -4114,5 +4134,33 @@ mod snap_real {
             "left column crop: {crops:?} {notes:?}");
         assert!(crops.iter().any(|b| b.bbox.x0 > 0.6),
             "right column crop: {crops:?} {notes:?}");
+    }
+    #[test]
+    fn long_paragraph_snaps_to_all_its_lines() {
+        // Bundle 0_hcnk: a 10-line paragraph snapped onto only
+        // 3 segments (DP k cap), native text overflowed, and
+        // coverage cropped the rest underneath it.
+        let mut img = image::RgbImage::from_pixel(1000, 1400, image::Rgb([255, 255, 255]));
+        for i in 0..10u32 {
+            let y = 100 + i * 30;
+            let mut x = 50u32;
+            while x < 430 {
+                for yy in y..y + 16 { for xx in x..(x + 34).min(450) {
+                    img.put_pixel(xx, yy, image::Rgb([0, 0, 0]));
+                } }
+                x += 46;
+            }
+        }
+        let text = "word ".repeat(120);
+        let json = format!(
+            r##"{{"blocks":[{{"kind":"text","bbox":[50,70,450,120],"text":"{}","font_size_pt":9}}]}}"##,
+            text.trim());
+        let mut l = parse_layout(&json).unwrap();
+        let notes = snap_layout_to_ink(&mut l, &img, 612.0, 792.0);
+        let b = l.blocks[0].bbox;
+        assert!(b.height() > 0.17,
+            "paragraph bbox spans its printed lines, not 3: {b:?} {notes:?}");
+        assert!(!notes.iter().any(|n| n.contains("coverage crop added")),
+            "no coverage crop duplicating the paragraph: {notes:?}");
     }
 }
