@@ -1126,7 +1126,7 @@ fn retry_page(
         Ok(c) => c,
         Err(e) => return fail(e),
     };
-    let mut layout = match client.layout_for_page_with_context(
+    let layout = match client.layout_for_page_with_context(
         (page + 1) as u32,
         sizes.len(),
         width_pt,
@@ -1138,6 +1138,8 @@ fn retry_page(
         Ok(l) => l,
         Err(e) => return fail(e),
     };
+    let mut layout = client.recover_page(
+        (page + 1) as u32, layout, &image, width_pt, height_pt);
     let mut repair_notes = repair::repair_layout_page(&mut layout, height_pt);
     repair_notes.extend(repair::snap_layout_to_ink(&mut layout, &image, width_pt, height_pt));
     repair_notes.extend(repair::repair_layout_page(&mut layout, height_pt));

@@ -3425,6 +3425,208 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
     notes
 }
 
+/// Defect assessment of a vision layout against the source ink,
+/// for selectable-text completeness (bundle 59c18572: Shawn —
+/// "not everything on here is OCR'd"). The whole-page ask on a
+/// 3-column card transcribed one column (p1), duplicated the
+/// second into the third (p2), or emitted per-line blocks
+/// stacked on one bbox (p3); coverage crops carried the rest
+/// as scanned image while token recall still read 100%,
+/// because recall only compares layout text to output text.
+/// These three numbers are the ground truth recall misses:
+/// how much of the page ended up image-only coverage crop,
+/// how much native text is a duplicate of another block, and
+/// how many text blocks collide.
+#[derive(Debug, Clone, Default)]
+pub struct PageDefects {
+    /// Fraction of page area covered by coverage crops
+    /// (image-only regions the model never transcribed).
+    pub coverage_area: f32,
+    /// Fraction of native text chars duplicated in another
+    /// block (>=85% token containment, >40 chars).
+    pub duplicate_char_frac: f32,
+    /// Text-block pairs overlapping >30% of the smaller box.
+    pub overlap_pairs: usize,
+    /// Detected text columns, when the page has them.
+    pub columns: Option<Vec<BBox>>,
+    /// Coverage crop bboxes (recovery regions when the page
+    /// has no detectable columns).
+    pub coverage_regions: Vec<BBox>,
+    pub native_chars: usize,
+}
+
+impl PageDefects {
+    /// Recovery trigger: enough image-only / duplicated /
+    /// colliding text that a targeted re-ask is worth its
+    /// GPU time. Good pages (EONJOE) sit far below all three.
+    pub fn needs_recovery(&self) -> Option<String> {
+        let mut why = Vec::new();
+        if self.coverage_area > 0.10 {
+            why.push(format!("{:.0}% of page image-only (coverage crops)",
+                self.coverage_area * 100.0));
+        }
+        if self.duplicate_char_frac > 0.15 {
+            why.push(format!("{:.0}% of native text duplicated",
+                self.duplicate_char_frac * 100.0));
+        }
+        if self.overlap_pairs >= 20 {
+            why.push(format!("{} colliding text blocks", self.overlap_pairs));
+        }
+        if why.is_empty() { None } else { Some(why.join(", ")) }
+    }
+}
+
+fn token_multiset(s: &str) -> std::collections::HashMap<String, usize> {
+    let mut m = std::collections::HashMap::new();
+    for t in s.to_lowercase().split(|c: char| !c.is_alphanumeric()) {
+        if t.len() > 1 { *m.entry(t.to_string()).or_default() += 1; }
+    }
+    m
+}
+
+/// Fraction of text chars that duplicate another block.
+/// Legit repeats (same slogan per language column) are short
+/// or differ in wording; a duplicated column repeats hundreds
+/// of chars near-verbatim, which is what this catches.
+pub fn duplicate_char_frac(layout: &PageLayout) -> f32 {
+    let texts: Vec<&crate::layout::Block> = layout.blocks.iter()
+        .filter(|b| matches!(b.kind, BlockKind::Text | BlockKind::SectionBar)
+            && b.text.chars().count() > 40)
+        .collect();
+    let total: usize = layout.blocks.iter()
+        .map(|b| b.text.chars().count()).sum();
+    if total == 0 || texts.len() < 2 { return 0.0; }
+    let sets: Vec<_> = texts.iter().map(|b| token_multiset(&b.text)).collect();
+    let mut dup_chars = 0usize;
+    for i in 0..texts.len() {
+        let n_i: usize = sets[i].values().sum();
+        if n_i == 0 { continue; }
+        for j in 0..texts.len() {
+            if i == j { continue; }
+            // Only count the smaller (or equal, once) copy.
+            let n_j: usize = sets[j].values().sum();
+            if n_i > n_j || (n_i == n_j && i > j) { continue; }
+            let shared: usize = sets[i].iter()
+                .map(|(t, n)| (*n).min(sets[j].get(t).copied().unwrap_or(0)))
+                .sum();
+            if shared as f32 >= 0.85 * n_i as f32 {
+                dup_chars += texts[i].text.chars().count();
+                break;
+            }
+        }
+    }
+    dup_chars as f32 / total as f32
+}
+
+/// Assess a layout by snapping a clone to the ink (coverage
+/// completion included) and measuring the defects above.
+/// The caller's layout is untouched.
+pub fn assess_page(layout: &PageLayout, img: &RgbImage,
+                   page_w_pt: f32, page_h_pt: f32) -> PageDefects {
+    let mut probe = layout.clone();
+    repair_layout_page(&mut probe, page_h_pt);
+    let columns = column_regions(img, &probe);
+    snap_layout_to_ink(&mut probe, img, page_w_pt, page_h_pt);
+    let coverage_regions: Vec<BBox> = probe.blocks.iter()
+        .filter(|b| b.from_coverage).map(|b| b.bbox).collect();
+    let coverage_area: f32 = coverage_regions.iter()
+        .map(|b| b.area()).sum::<f32>().min(1.0);
+    let texts: Vec<&crate::layout::Block> = probe.blocks.iter()
+        .filter(|b| b.kind == BlockKind::Text && !b.text.trim().is_empty())
+        .collect();
+    let mut overlap_pairs = 0usize;
+    for i in 0..texts.len() {
+        for j in (i + 1)..texts.len() {
+            let inter = texts[i].bbox.intersection_area(&texts[j].bbox);
+            let smaller = texts[i].bbox.area().min(texts[j].bbox.area());
+            if smaller > 0.0 && inter > 0.30 * smaller {
+                overlap_pairs += 1;
+            }
+        }
+    }
+    PageDefects {
+        coverage_area,
+        duplicate_char_frac: duplicate_char_frac(&probe),
+        overlap_pairs,
+        columns,
+        coverage_regions,
+        native_chars: probe.blocks.iter()
+            .map(|b| b.text.chars().count()).sum(),
+    }
+}
+
+/// Merge per-column strip transcriptions back into a layout:
+/// strip text replaces the whole-page text (which omitted or
+/// duplicated columns), while model diagram/box/rule crops
+/// are kept for artwork and borders. A strip that came back
+/// nearly empty keeps the original text centred in that
+/// column instead of deleting it. Recovered blocks already
+/// carry page-normalized bboxes.
+pub fn merge_column_strips(original: &PageLayout,
+                           columns: &[BBox],
+                           strips: Vec<Vec<crate::layout::Block>>)
+    -> PageLayout {
+    let mut out = PageLayout {
+        blocks: Vec::new(),
+        warnings: original.warnings.clone(),
+    };
+    // Artwork/borders from the whole-page ask survive.
+    for b in &original.blocks {
+        if matches!(b.kind, BlockKind::Diagram | BlockKind::Image
+            | BlockKind::Qr | BlockKind::Box | BlockKind::Rule) {
+            out.blocks.push(b.clone());
+        }
+    }
+    for (ci, col) in columns.iter().enumerate() {
+        let strip = strips.get(ci).cloned().unwrap_or_default();
+        let strip_chars: usize = strip.iter()
+            .map(|b| b.text.chars().count()).sum();
+        if strip_chars >= 200 {
+            out.blocks.extend(strip);
+        } else {
+            // Strip failed: keep whatever whole-page text was
+            // centred in this column rather than losing it.
+            for b in &original.blocks {
+                if matches!(b.kind, BlockKind::Text | BlockKind::SectionBar
+                    | BlockKind::Table | BlockKind::Badge) {
+                    let cx = (b.bbox.x0 + b.bbox.x1) / 2.0;
+                    if cx >= col.x0 && cx < col.x1 {
+                        out.blocks.push(b.clone());
+                    }
+                }
+            }
+            out.blocks.extend(strip);
+        }
+    }
+    out
+}
+
+/// Merge coverage-region transcriptions: recovered text is
+/// appended and original text centred inside a recovered
+/// region is dropped (it was the misplaced/stacked copy).
+pub fn merge_region_recovery(original: &PageLayout,
+                             regions: &[BBox],
+                             recovered: Vec<crate::layout::Block>)
+    -> PageLayout {
+    let mut out = PageLayout {
+        blocks: Vec::new(),
+        warnings: original.warnings.clone(),
+    };
+    for b in &original.blocks {
+        if matches!(b.kind, BlockKind::Text | BlockKind::SectionBar) {
+            let (cx, cy) = ((b.bbox.x0 + b.bbox.x1) / 2.0,
+                            (b.bbox.y0 + b.bbox.y1) / 2.0);
+            if regions.iter().any(|r| cx >= r.x0 && cx <= r.x1
+                && cy >= r.y0 && cy <= r.y1) {
+                continue;
+            }
+        }
+        out.blocks.push(b.clone());
+    }
+    out.blocks.extend(recovered);
+    out
+}
+
 #[cfg(test)]
 mod snap_tests {
     use super::*;
@@ -4162,5 +4364,89 @@ mod snap_real {
             "paragraph bbox spans its printed lines, not 3: {b:?} {notes:?}");
         assert!(!notes.iter().any(|n| n.contains("coverage crop added")),
             "no coverage crop duplicating the paragraph: {notes:?}");
+    }
+
+    #[test]
+    fn duplicated_column_is_detected() {
+        // Bundle 59c18572 p2: Spanish transcribed twice (middle
+        // + right), French omitted; recall read 100%.
+        let es = "Todas las garantias implicitas de comerciabilidad \
+                  o idoneidad para fines especificos no deben exceder \
+                  el plazo de duracion de la garantia limitada";
+        let json = format!(r##"{{"blocks":[
+          {{"kind":"text","bbox":[340,150,660,400],"text":"{es}"}},
+          {{"kind":"text","bbox":[680,150,990,400],"text":"{es}"}},
+          {{"kind":"text","bbox":[20,150,320,400],"text":"Any and all implied warranties on this product including any implied warranty of merchantability or fitness for a particular purpose shall not exceed"}}
+        ]}}"##);
+        let l = parse_layout(&json).unwrap();
+        let frac = duplicate_char_frac(&l);
+        assert!(frac > 0.25, "duplicated column frac {frac}");
+    }
+
+    #[test]
+    fn merge_column_strips_replaces_text_keeps_artwork() {
+        // Bundle 59c18572 p1: whole-page ask transcribed only
+        // English; strip recovery replaces text per column,
+        // keeps diagram crops, and a failed strip keeps the
+        // original text centred in that column.
+        let orig = parse_layout(r##"{"blocks":[
+          {"kind":"text","bbox":[340,150,660,400],"text":"english placed in middle column"},
+          {"kind":"diagram","bbox":[20,20,300,70]},
+          {"kind":"section_bar","bbox":[0,80,1000,110],"text":"BAR"}
+        ]}"##).unwrap();
+        let cols = vec![
+            BBox { x0: 0.0, y0: 0.0, x1: 0.33, y1: 1.0 },
+            BBox { x0: 0.33, y0: 0.0, x1: 0.66, y1: 1.0 },
+            BBox { x0: 0.66, y0: 0.0, x1: 1.0, y1: 1.0 },
+        ];
+        let strip = |txt: &str| parse_layout(&format!(
+            r##"{{"blocks":[{{"kind":"text","bbox":[10,100,320,900],"text":"{}"}}]}}"##,
+            txt.repeat(10))).unwrap().blocks;
+        let merged = merge_column_strips(&orig, &cols, vec![
+            strip("english column words here "),
+            strip("columna espanola palabras aqui "),
+            Vec::new(), // failed strip: nothing centred right
+        ]);
+        let texts: Vec<&str> = merged.blocks.iter()
+            .map(|b| b.text.as_str()).collect();
+        assert!(texts.iter().any(|t| t.contains("english column")));
+        assert!(texts.iter().any(|t| t.contains("espanola")));
+        assert!(!texts.iter().any(|t| t.contains("placed in middle")),
+            "misplaced whole-page text replaced: {texts:?}");
+        assert!(merged.blocks.iter()
+            .any(|b| b.kind == BlockKind::Diagram), "artwork kept");
+    }
+
+    #[test]
+    fn assess_flags_image_only_columns() {
+        // Bundle 59c18572 p1 shape: text lines in three
+        // columns, layout transcribes only the middle one.
+        let mut img = image::RgbImage::from_pixel(1500, 2000, image::Rgb([255, 255, 255]));
+        for col in 0..3u32 {
+            for i in 0..42u32 {
+                let y = 150 + i * 40;
+                let mut x = 60 + col * 500;
+                while x < 420 + col * 500 {
+                    for yy in y..y + 18 { for xx in x..(x + 36).min(440 + col * 500) {
+                        img.put_pixel(xx, yy, image::Rgb([0, 0, 0]));
+                    } }
+                    x += 48;
+                }
+            }
+            // Divider lines between columns.
+            if col < 2 {
+                let x = 470 + col * 500;
+                for yy in 100..1900 { img.put_pixel(x, yy, image::Rgb([0, 0, 0])); }
+            }
+        }
+        let l = parse_layout(r##"{"blocks":[
+          {"kind":"text","bbox":[360,80,640,900],"text":"middle column only transcribed here with enough words to claim its ink lines fully and completely"}
+        ]}"##).unwrap();
+        let d = assess_page(&l, &img, 598.0, 790.0);
+        assert!(d.coverage_area > 0.10,
+            "untranscribed columns are image-only: {d:?}");
+        assert!(d.needs_recovery().is_some());
+        assert_eq!(d.columns.as_ref().map(|c| c.len()), Some(3),
+            "three columns detected: {d:?}");
     }
 }

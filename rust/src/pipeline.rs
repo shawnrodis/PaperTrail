@@ -819,6 +819,12 @@ pub fn run_pipeline_preset(
                     page.timings.vision_ms = t.elapsed().as_millis() as u64;
                     // PNG bytes are dead weight from here on.
                     page.png = Vec::new();
+                    let layout = match layout {
+                        Ok(Ok(layout)) => Ok(Ok(client.recover_page(
+                            (page.index + 1) as u32, layout, &page.image,
+                            page.width_pt, page.height_pt))),
+                        other => other,
+                    };
                     match layout {
                         Ok(Ok(mut layout)) => {
                             if from_checkpoint {

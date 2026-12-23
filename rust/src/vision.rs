@@ -324,8 +324,174 @@ impl VisionClient {
         layout.warnings.extend(recovery_notes);
         Ok(layout)
     }
-}
 
+    /// Transcribe one page region (a column strip or a
+    /// coverage-crop area) in chunks, returning blocks with
+    /// page-normalized bboxes. Bundle 59c18572: the whole-page
+    /// ask on a 3-column card omitted/duplicated columns and
+    /// left them as image-only coverage crops; asking one
+    /// column at a time is a task the model actually finishes.
+    fn transcribe_region(&self, page: u32, image: &image::RgbImage,
+                         region: crate::layout::BBox,
+                         page_w_pt: f32, page_h_pt: f32)
+        -> Result<Vec<crate::layout::Block>, String> {
+        use crate::layout::BlockKind;
+        let (iw, ih) = (image.width(), image.height());
+        let (rx, ry, rw, rh) = region.to_pixels(iw, ih);
+        // Chunks no taller than ~1.8x their width so the
+        // vision copy stays legible; 6% overlap so a paragraph
+        // split across chunks is whole in at least one.
+        let chunk_h = ((rw as f32 * 1.8) as u32).max(200);
+        let step = (chunk_h as f32 * 0.94) as u32;
+        let mut out: Vec<crate::layout::Block> = Vec::new();
+        let mut y = 0u32;
+        loop {
+            let h = chunk_h.min(rh.saturating_sub(y));
+            if h < 40 { break; }
+            let crop = image::imageops::crop_imm(
+                image, rx, ry + y, rw, h).to_image();
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(crop)
+                .write_to(&mut png, image::ImageFormat::Png)
+                .map_err(|e| e.to_string())?;
+            let prompt = "This image is a cropped strip from a larger \
+                scanned page. Transcribe EVERY printed word visible in \
+                this strip, verbatim, including accents and punctuation. \
+                Reply with ONLY a JSON object {\"blocks\":[...]}. One block \
+                per paragraph, heading, list, or filled section bar — \
+                NEVER one block per line. Each block: {\"kind\":\"text\" \
+                or \"section_bar\" (white/light text on a filled colour \
+                band), \"bbox\":[x0,y0,x1,y1] integers 0-1000 relative to \
+                THIS strip image, \"text\":\"...\", \"bold\":true/false}. \
+                Cover the strip top to bottom; do not skip small print, \
+                headers, or footers. Do not invent text that is not \
+                printed here; if a word is cut off at the strip edge, \
+                include only the visible part.";
+            let (reply, _notes) = self.chat_resilient(page, prompt, &png.into_inner())?;
+            let aspect = Some((rw as f32 * page_w_pt / iw as f32)
+                / (h as f32 * page_h_pt / ih as f32).max(1.0));
+            let layout = parse_layout_aspect(&reply, aspect)
+                .map_err(|e| format!("strip reply unusable: {e}"))?;
+            // Chunk rect in page-normalized coords.
+            let (cx0, cx1) = (rx as f32 / iw as f32,
+                              (rx + rw) as f32 / iw as f32);
+            let (cy0, cy1) = ((ry + y) as f32 / ih as f32,
+                              (ry + y + h) as f32 / ih as f32);
+            for mut b in layout.blocks {
+                if !matches!(b.kind, BlockKind::Text | BlockKind::SectionBar
+                    | BlockKind::Table | BlockKind::Badge)
+                    || (b.text.trim().is_empty() && b.rows.is_empty()) {
+                    continue;
+                }
+                b.bbox = crate::layout::BBox {
+                    x0: cx0 + b.bbox.x0 * (cx1 - cx0),
+                    x1: cx0 + b.bbox.x1 * (cx1 - cx0),
+                    y0: cy0 + b.bbox.y0 * (cy1 - cy0),
+                    y1: cy0 + b.bbox.y1 * (cy1 - cy0),
+                };
+                // Overlap-zone duplicate of an earlier chunk.
+                let norm = b.text.split_whitespace()
+                    .collect::<Vec<_>>().join(" ").to_lowercase();
+                let dup = !norm.is_empty() && out.iter().any(|o| {
+                    let on = o.text.split_whitespace()
+                        .collect::<Vec<_>>().join(" ").to_lowercase();
+                    on.contains(&norm) || norm.contains(&on)
+                });
+                if !dup { out.push(b); }
+            }
+            if y + h >= rh { break; }
+            y += step.max(1);
+        }
+        Ok(out)
+    }
+
+    /// Selectable-text recovery: assess the whole-page layout
+    /// against the source ink; when a large share of the page
+    /// is image-only coverage crop, duplicated, or colliding
+    /// (bundle 59c18572, all three Soft-Tex pages), re-ask
+    /// per detected column (or per coverage region) and merge.
+    /// Good pages pay one assessment and no extra GPU time.
+    pub fn recover_page(&self, page: u32, layout: PageLayout,
+                        image: &image::RgbImage,
+                        page_w_pt: f32, page_h_pt: f32) -> PageLayout {
+        if layout.warnings.iter().any(|w| w.contains("SALVAGED page")) {
+            return layout;
+        }
+        let before = crate::repair::assess_page(
+            &layout, image, page_w_pt, page_h_pt);
+        crate::progress::log_line(format!(
+            "page {page} selectable coverage: native_chars={} \
+             image_only_area={:.1}% duplicate_text={:.0}% overlaps={}",
+            before.native_chars, before.coverage_area * 100.0,
+            before.duplicate_char_frac * 100.0, before.overlap_pairs));
+        let Some(why) = before.needs_recovery() else {
+            return layout;
+        };
+        crate::progress::log_line(format!(
+            "page {page} recovery re-ask: {why}"));
+        crate::progress::stage("recovering untranscribed regions");
+        let recovered = if let Some(columns) = &before.columns {
+            let mut strips = Vec::new();
+            for (ci, col) in columns.iter().enumerate() {
+                match self.transcribe_region(
+                    page, image, *col, page_w_pt, page_h_pt) {
+                    Ok(blocks) => {
+                        let chars: usize = blocks.iter()
+                            .map(|b| b.text.chars().count()).sum();
+                        crate::progress::log_line(format!(
+                            "page {page} column {} strip: {} block(s), {chars} chars",
+                            ci + 1, blocks.len()));
+                        strips.push(blocks);
+                    }
+                    Err(e) => {
+                        crate::progress::log_line(format!(
+                            "page {page} column {} strip failed: {e}", ci + 1));
+                        strips.push(Vec::new());
+                    }
+                }
+            }
+            crate::repair::merge_column_strips(&layout, columns, strips)
+        } else {
+            let mut regions: Vec<_> = before.coverage_regions.iter()
+                .copied().filter(|r| r.area() > 0.01).collect();
+            regions.sort_by(|a, b| b.area().total_cmp(&a.area()));
+            regions.truncate(6);
+            if regions.is_empty() { return layout; }
+            let mut blocks = Vec::new();
+            for r in &regions {
+                match self.transcribe_region(
+                    page, image, *r, page_w_pt, page_h_pt) {
+                    Ok(mut b) => blocks.append(&mut b),
+                    Err(e) => crate::progress::log_line(format!(
+                        "page {page} region strip failed: {e}")),
+                }
+            }
+            crate::repair::merge_region_recovery(&layout, &regions, blocks)
+        };
+        let after = crate::repair::assess_page(
+            &recovered, image, page_w_pt, page_h_pt);
+        crate::progress::log_line(format!(
+            "page {page} selectable coverage after recovery: \
+             native_chars={} image_only_area={:.1}% duplicate_text={:.0}% overlaps={}",
+            after.native_chars, after.coverage_area * 100.0,
+            after.duplicate_char_frac * 100.0, after.overlap_pairs));
+        if after.native_chars * 2 < before.native_chars {
+            let mut layout = layout;
+            layout.warnings.push(format!(
+                "recovery re-ask ({why}) returned far less text \
+                 ({} vs {} chars); whole-page layout kept",
+                after.native_chars, before.native_chars));
+            return layout;
+        }
+        let mut recovered = recovered;
+        recovered.warnings.push(format!(
+            "recovery re-ask ({why}): native text {} -> {} chars, \
+             image-only area {:.0}% -> {:.0}%",
+            before.native_chars, after.native_chars,
+            before.coverage_area * 100.0, after.coverage_area * 100.0));
+        recovered
+    }
+}
 
 /// Last-resort page salvage: vision failed three times, but
 /// one bad page must never kill the document (Soft-Tex 4p).

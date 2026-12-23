@@ -41,6 +41,14 @@ pub struct PageVerification {
     pub added_tokens: Vec<String>,
     /// Fraction of output tokens that came from the layout.
     pub text_precision: f32,
+    /// Fraction of page area that is image-only coverage crop
+    /// (printed content the model never transcribed). Token
+    /// recall cannot see this — it only compares layout text
+    /// to output text (bundle 59c18572 read 100% recall with
+    /// two of three columns as scanned image).
+    pub image_only_area: f32,
+    /// Fraction of native text chars duplicated in another block.
+    pub duplicate_text_frac: f32,
     pub overlaps: Vec<String>,
     pub miscrops: Vec<String>,
     pub warnings: Vec<String>,
@@ -160,6 +168,13 @@ impl PageVerification {
             + if self.ink_ratio > 0.0 {
                 self.ink_ratio.ln().abs() * 20.0
             } else { 40.0 }
+            // Image-only / duplicated text is a facsimile
+            // defect even when ink placement matches: a page
+            // of coverage crops scores like a perfect copy
+            // on ink alone (bundle 59c18572 page 3 retry was
+            // rejected in favour of stacked garble this way).
+            + self.image_only_area * 60.0
+            + self.duplicate_text_frac * 40.0
     }
     pub fn needs_retry(&self) -> Option<String> {
         // A blank scan rebuilt blank is correct, not a failure:
@@ -177,6 +192,16 @@ impl PageVerification {
         }
         if self.missing_ink_cells > 24 {
             return Some(format!("{} missing-ink cells", self.missing_ink_cells));
+        }
+        if self.image_only_area > 0.10 {
+            return Some(format!(
+                "{:.0}% of page is image-only (untranscribed coverage crops)",
+                self.image_only_area * 100.0));
+        }
+        if self.duplicate_text_frac > 0.15 {
+            return Some(format!(
+                "{:.0}% of native text is duplicated",
+                self.duplicate_text_frac * 100.0));
         }
         if self.overlaps.len() >= 2 {
             return Some(format!("{} text overlaps", self.overlaps.len()));
@@ -253,6 +278,21 @@ pub fn verify_page(
             recall * 100.0,
             v.missing_tokens.iter().take(8).collect::<Vec<_>>()
         ));
+    }
+
+    v.image_only_area = page.layout.blocks.iter()
+        .filter(|b| b.from_coverage)
+        .map(|b| b.bbox.area()).sum::<f32>().min(1.0);
+    v.duplicate_text_frac = crate::repair::duplicate_char_frac(&page.layout);
+    if v.image_only_area > 0.10 {
+        v.warnings.push(format!(
+            "{:.0}% of the page is image-only coverage crop — printed              text there is not selectable",
+            v.image_only_area * 100.0));
+    }
+    if v.duplicate_text_frac > 0.15 {
+        v.warnings.push(format!(
+            "{:.0}% of native text duplicates another block — a column              was likely transcribed twice and another omitted",
+            v.duplicate_text_frac * 100.0));
     }
 
     // Overlap: text vs text, text vs QR. Containers and crops with
