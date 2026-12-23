@@ -800,9 +800,13 @@ pub fn vision_prompt_preset(
     preset: Preset,
 ) -> String {
     let guidance = preset.prompt_guidance();
+    let orientation = if width_pt > height_pt * 1.05 { "LANDSCAPE (wider than tall)" }
+        else if height_pt > width_pt * 1.05 { "portrait (taller than wide)" }
+        else { "nearly square" };
+    let line_units = (1000.0 * 12.0 / height_pt.max(1.0)).round();
     format!(
         "You are analysing page {page} of {page_count} of a scanned document \
-         (page size {width_pt:.0} x {height_pt:.0} pt) so it can be rebuilt as a \
+         (page size {width_pt:.0} x {height_pt:.0} pt, {orientation}) so it can be rebuilt as a \
          native PDF that looks like the original. {guidance} Return ONLY one JSON object, \
          no markdown fences, no commentary:\n\
          {{\"blocks\":[ ... ]}}\n\n\
@@ -810,7 +814,17 @@ pub fn vision_prompt_preset(
          - \"kind\": one of \"text\", \"diagram\", \"image\", \"rule\", \"box\", \
          \"table\", \"badge\", \"qr\", \"section_bar\"\n\
          - \"bbox\": [x0, y0, x1, y1] integers 0-1000 relative to the page, \
-         origin top-left, tightly bounding the element\n\
+         origin top-left, tightly bounding the element. x runs 0 at the \
+         left edge to 1000 at the right edge and y runs 0 at the top to \
+         1000 at the bottom INDEPENDENTLY (the page is not square: do \
+         not use one axis to measure the other). Thin magenta grid lines \
+         are drawn every 100 units on both axes as a measuring aid only — \
+         they are NOT part of the document, never emit blocks for them. \
+         Sanity check: one line of 12pt text is about {line_units:.0} units \
+         tall on this page, and consecutive text lines pitch by roughly \
+         that much; a whole column of lines at a far smaller pitch is \
+         wrong. Measure each bbox against the grid, do not invent a \
+         regular grid of your own.\n\
          Kinds:\n\
          - text: a paragraph, heading, caption, label, or list. One block per \
          paragraph/column; keep line breaks as \\n inside \"text\". Copy the text \

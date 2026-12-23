@@ -425,10 +425,34 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
         report.error = Some(format!("input file not found: {input}"));
         return report;
     }
-    if out_path == in_path {
-        report.error = Some("output path must differ from input path".to_string());
-        return report;
-    }
+    // In-place overwrite (output keeps the original filename in
+    // the same folder): work from a temp copy of the source so
+    // auto-retry/carry-over never read the rebuilt file as the
+    // source. The temp copy is removed at the end.
+    let same_file = match (std::fs::canonicalize(in_path),
+                           std::fs::canonicalize(out_path)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => out_path == in_path,
+    };
+    let source_copy: Option<PathBuf> = if same_file {
+        let tmp = std::env::temp_dir().join(format!(
+            "papertrail-source-{}-{}.pdf", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos()).unwrap_or(0)));
+        match std::fs::copy(in_path, &tmp) {
+            Ok(_) => Some(tmp),
+            Err(e) => {
+                report.error = Some(format!(
+                    "could not stage in-place overwrite: {e}"));
+                return report;
+            }
+        }
+    } else { None };
+    let in_path_owned;
+    let in_path = if let Some(tmp) = &source_copy {
+        in_path_owned = tmp.clone();
+        &in_path_owned
+    } else { in_path };
 
     // Preflight 1: Pdfium + readable source geometry.
     let sizes = match render::page_sizes(in_path) {
@@ -488,7 +512,7 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
         "papertrail-{}-{}.pdf", std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos()).unwrap_or(0)));
-    let title = in_path
+    let title = Path::new(input)
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "PaperTrail".to_string());
@@ -794,6 +818,7 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
     let _ = std::fs::remove_file(&tmp_path);
     // Verified and in place: the checkpoint has served its purpose.
     let _ = std::fs::remove_dir_all(&checkpoint_dir);
+    if let Some(tmp) = &source_copy { let _ = std::fs::remove_file(tmp); }
     report.ok = true;
     report
 }
@@ -1023,7 +1048,8 @@ fn retry_page(
         Ok(l) => l,
         Err(e) => return fail(e),
     };
-    let repair_notes = repair::repair_layout(&mut layout);
+    let mut repair_notes = repair::repair_layout_page(&mut layout, height_pt);
+    repair_notes.extend(repair::snap_layout_to_ink(&mut layout, &image, width_pt, height_pt));
     let crops = cleanup::prepare_crops_with(&image, &mut layout, preset.grey_wash_min_fraction());
     let blocks = layout.blocks.len();
     let prepared = cleanup::PreparedPage {
@@ -1039,10 +1065,15 @@ fn retry_page(
     };
     let tmp_path: PathBuf = std::env::temp_dir().join(format!(
         "papertrail-retry-{}-page{}.pdf", std::process::id(), page + 1));
-    if let Err(e) = rebuild::rebuild_pdf(&[prepared], &tmp_path, "PaperTrail retry") {
+    if let Err(e) = rebuild::rebuild_pdf(std::slice::from_ref(&prepared), &tmp_path, "PaperTrail retry") {
         let _ = std::fs::remove_file(&tmp_path);
         return fail(e);
     }
+    // Selectable-text safety net on the retry page itself:
+    // splicing replaces the page wholesale, so a layer added to
+    // the original output does not survive the splice.
+    let _ = rebuild::ensure_selectable_text(
+        &tmp_path, std::slice::from_ref(&prepared));
     // Keep the pre-retry output as a version (undo source).
     let version = training::snapshot_version(out_path)
         .ok()

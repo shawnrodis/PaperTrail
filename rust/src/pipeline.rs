@@ -27,7 +27,7 @@ use crate::geometry::{correct_geometry_with, GeometryFix};
 use crate::render::{
     encode_png, ink_mask, parallel_render_available, render_page, InkMask, PageSize, RENDER_DPI,
 };
-use crate::repair::repair_layout;
+use crate::repair::repair_layout_page;
 use crate::vision::VisionClient;
 use image::RgbImage;
 use serde::Serialize;
@@ -275,6 +275,19 @@ impl Nvml {
         };
         Some((util.gpu as f32, mem_mib))
     }
+    fn sample_full(&self) -> Option<(f32, Option<u64>, Option<u64>)> {
+        let mut util = NvmlUtilization::default();
+        if unsafe { (self.get_utilization)(self.device, &mut util) } != 0 {
+            return None;
+        }
+        let mut mem = NvmlMemory::default();
+        let (used, total) =
+            if unsafe { (self.get_memory)(self.device, &mut mem) } == 0 {
+                (Some(mem.used / (1024 * 1024)),
+                 Some(mem.total / (1024 * 1024)))
+            } else { (None, None) };
+        Some((util.gpu as f32, used, total))
+    }
 }
 
 fn sample_nvidia_smi() -> Option<(f32, Option<u64>)> {
@@ -358,6 +371,36 @@ fn parse_ioreg_utilization(text: &str) -> Option<f32> {
         }
     }
     None
+}
+
+/// Live GPU sample for the progress snapshot (util %, VRAM
+/// used MiB, VRAM total MiB). Backend probed once, cached;
+/// throttled by the caller. NVML reports totals; nvidia-smi
+/// fallback queries memory.total too.
+pub fn sample_live_gpu() -> Option<(f32, Option<u64>, Option<u64>)> {
+    use std::sync::OnceLock;
+    // GpuBackend holds an NVML handle; the progress poll is
+    // single-threaded UI polling, so sharing it is sound here.
+    struct Wrap(Option<GpuBackend>);
+    unsafe impl Sync for Wrap {}
+    static WRAP: OnceLock<Wrap> = OnceLock::new();
+    let backend = WRAP.get_or_init(|| Wrap(GpuBackend::probe())).0.as_ref()?;
+    match backend {
+        GpuBackend::Nvml(nvml) => nvml.sample_full(),
+        GpuBackend::NvidiaSmi => {
+            let out = std::process::Command::new("nvidia-smi")
+                .args(["--query-gpu=utilization.gpu,memory.used,memory.total",
+                       "--format=csv,noheader,nounits"])
+                .output().ok()?;
+            if !out.status.success() { return None; }
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut parts = text.lines().next()?.split(',').map(|x| x.trim());
+            Some((parts.next()?.parse().ok()?,
+                  parts.next().and_then(|m| m.parse().ok()),
+                  parts.next().and_then(|m| m.parse().ok())))
+        }
+        other => other.sample().map(|(u, m)| (u, m, None)),
+    }
 }
 
 /// Optional GPU sampler: polls the probed backend while the
@@ -824,8 +867,11 @@ pub fn run_pipeline_preset(
                 let t = Instant::now();
                 let layout_ref = &mut vision_page.layout;
                 let image_ref = &page.image;
+                let (pw_pt, ph_pt) = (page.width_pt, page.height_pt);
                 let crops = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let repairs = repair_layout(layout_ref);
+                    let mut repairs = repair_layout_page(layout_ref, ph_pt);
+                    repairs.extend(crate::repair::snap_layout_to_ink(
+                        layout_ref, image_ref, pw_pt, ph_pt));
                     let crops = prepare_crops_with(image_ref, layout_ref, preset.grey_wash_min_fraction());
                     (crops, repairs)
                 }));

@@ -97,6 +97,133 @@ pub fn finish(error: Option<String>) {
         s.error = error; tick(s); });
 }
 
+// ---------------------------------------------------------- live stats
+//
+// Live system CPU %, RAM used/total, GPU % and VRAM used/total,
+// sampled at most once a second for the UI progress panel.
+// Windows via kernel32 (GetSystemTimes / GlobalMemoryStatusEx),
+// Linux via /proc, macOS RAM via sysctl (CPU not measured).
+// Anything unavailable is null, never guessed.
+
+#[derive(Clone, Copy, Default)]
+struct LiveStats {
+    cpu_pct: Option<f32>,
+    ram_used_mib: Option<u64>,
+    ram_total_mib: Option<u64>,
+    gpu_pct: Option<f32>,
+    gpu_mem_used_mib: Option<u64>,
+    gpu_mem_total_mib: Option<u64>,
+}
+
+fn live_stats() -> LiveStats {
+    use std::sync::Mutex as M;
+    static CACHE: M<Option<(Instant, LiveStats, Option<(u64, u64)>)>> = M::new(None);
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, stats, _)) = *guard {
+        if at.elapsed() < std::time::Duration::from_millis(900) {
+            return stats;
+        }
+    }
+    let prev_cpu = guard.as_ref().and_then(|(_, _, c)| *c);
+    let (cpu_pct, cpu_sample) = sample_cpu(prev_cpu);
+    let (ram_used_mib, ram_total_mib) = sample_ram();
+    let gpu = crate::pipeline::sample_live_gpu();
+    let stats = LiveStats {
+        cpu_pct, ram_used_mib, ram_total_mib,
+        gpu_pct: gpu.map(|g| g.0),
+        gpu_mem_used_mib: gpu.and_then(|g| g.1),
+        gpu_mem_total_mib: gpu.and_then(|g| g.2),
+    };
+    *guard = Some((Instant::now(), stats, cpu_sample));
+    stats
+}
+
+/// (busy, total) cumulative CPU jiffies/100ns units.
+fn cpu_times() -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        #[derive(Default, Clone, Copy)]
+        struct FileTime { lo: u32, hi: u32 }
+        extern "system" {
+            fn GetSystemTimes(idle: *mut FileTime, kernel: *mut FileTime,
+                              user: *mut FileTime) -> i32;
+        }
+        let (mut idle, mut kernel, mut user) =
+            (FileTime::default(), FileTime::default(), FileTime::default());
+        let ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
+        if ok == 0 { return None; }
+        let v = |t: FileTime| ((t.hi as u64) << 32) | t.lo as u64;
+        // Kernel time includes idle.
+        let total = v(kernel) + v(user);
+        Some((total.saturating_sub(v(idle)), total))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/stat").ok()?;
+        let line = text.lines().next()?;
+        let nums: Vec<u64> = line.split_whitespace().skip(1)
+            .filter_map(|n| n.parse().ok()).collect();
+        if nums.len() < 5 { return None; }
+        let idle = nums[3] + nums[4];
+        let total: u64 = nums.iter().sum();
+        Some((total.saturating_sub(idle), total))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    { None }
+}
+
+fn sample_cpu(prev: Option<(u64, u64)>) -> (Option<f32>, Option<(u64, u64)>) {
+    let now = cpu_times();
+    let pct = match (prev, now) {
+        (Some((pb, pt)), Some((nb, nt))) if nt > pt => {
+            Some(((nb - pb) as f32 / (nt - pt) as f32 * 100.0).clamp(0.0, 100.0))
+        }
+        _ => None,
+    };
+    (pct, now)
+}
+
+fn sample_ram() -> (Option<u64>, Option<u64>) {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct MemStatus {
+            length: u32, load: u32,
+            total_phys: u64, avail_phys: u64,
+            total_page: u64, avail_page: u64,
+            total_virt: u64, avail_virt: u64, avail_ext: u64,
+        }
+        extern "system" { fn GlobalMemoryStatusEx(s: *mut MemStatus) -> i32; }
+        let mut st = MemStatus { length: std::mem::size_of::<MemStatus>() as u32,
+                                 ..Default::default() };
+        if unsafe { GlobalMemoryStatusEx(&mut st) } == 0 {
+            return (None, None);
+        }
+        let mib = |b: u64| b / (1024 * 1024);
+        (Some(mib(st.total_phys.saturating_sub(st.avail_phys))),
+         Some(mib(st.total_phys)))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(text) = std::fs::read_to_string("/proc/meminfo") else {
+            return (None, None);
+        };
+        let get = |key: &str| text.lines()
+            .find(|l| l.starts_with(key))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|n| n.parse::<u64>().ok())
+            .map(|kb| kb / 1024);
+        match (get("MemTotal:"), get("MemAvailable:")) {
+            (Some(total), Some(avail)) => (Some(total - avail), Some(total)),
+            _ => (None, None),
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    { (None, None) }
+}
+
 pub fn snapshot_json() -> String {
     with(|s| {
         tick(s);
@@ -117,7 +244,14 @@ pub fn snapshot_json() -> String {
                 / s.vision_durations_ms.len() as f64;
             if per_page > 0.0 { 60000.0 / per_page } else { 0.0 }
         };
+        let live = live_stats();
         serde_json::json!({
+            "live_cpu_pct": live.cpu_pct,
+            "live_ram_used_mib": live.ram_used_mib,
+            "live_ram_total_mib": live.ram_total_mib,
+            "live_gpu_pct": live.gpu_pct,
+            "live_gpu_mem_used_mib": live.gpu_mem_used_mib,
+            "live_gpu_mem_total_mib": live.gpu_mem_total_mib,
             "active": s.active, "stage": s.stage, "page": s.page,
             "total": s.total, "rendered": s.rendered,
             "vision_done": s.vision_done, "pages_done": s.cleanup_done,

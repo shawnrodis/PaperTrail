@@ -239,6 +239,18 @@ fn copy_object(
                 Object::Dictionary(d) => d,
                 _ => lopdf::Dictionary::new(),
             };
+            // A stream whose dict claims FlateDecode but whose
+            // content is plain (the corrupted-ToUnicode shape:
+            // set_content on a filtered stream) must not be
+            // copied as-is, or every extractor chokes on it.
+            // Detect non-zlib content and drop the filter.
+            let mut dict = dict;
+            let claims_flate = format!("{:?}", dict.get(b"Filter"))
+                .contains("FlateDecode");
+            if claims_flate && stream.content.first() != Some(&0x78) {
+                dict.remove(b"Filter");
+                dict.remove(b"DecodeParms");
+            }
             Object::Stream(lopdf::Stream::new(dict, stream.content.clone()))
         }
         other => other.clone(),

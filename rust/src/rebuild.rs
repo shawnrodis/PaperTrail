@@ -1500,7 +1500,7 @@ fn fix_tounicode(doc: &mut lopdf::Document) {
         cmap.push_str(
             "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n",
         );
-        stream.set_content(cmap.into_bytes());
+        stream.set_plain_content(cmap.into_bytes());
     }
 }
 
@@ -1537,12 +1537,19 @@ pub fn ensure_selectable_text(output: &Path, pages: &[PreparedPage])
     let layout_chars: usize = pages.iter()
         .map(|p| p.layout.expected_text().chars().count()).sum();
     if layout_chars == 0 { return Ok(0); }
-    let extracted: usize = lopdf::Document::load(output)
+    // Char count alone is fooled by glyph-ID cipher text (the
+    // EONJOE output extracted as many chars, none of them the
+    // layout words, when its ToUnicode stream was unreadable).
+    // Require actual token overlap with the layout text.
+    let extracted_text: String = lopdf::Document::load(output)
         .map(|doc| (1..=pages.len() as u32)
-            .map(|n| doc.extract_text(&[n]).unwrap_or_default().chars().count())
-            .sum())
-        .unwrap_or(0);
-    if extracted * 2 >= layout_chars { return Ok(0); }
+            .map(|n| doc.extract_text(&[n]).unwrap_or_default())
+            .collect::<Vec<_>>().join("\n"))
+        .unwrap_or_default();
+    let layout_text: String = pages.iter()
+        .map(|p| p.layout.expected_text()).collect::<Vec<_>>().join("\n");
+    let (recall, ..) = crate::verify::text_diff(&layout_text, &extracted_text);
+    if recall >= 0.5 { return Ok(0); }
 
     let mut doc = lopdf::Document::load(output)
         .map_err(|e| format!("selectable-text pass could not re-open PDF: {e}"))?;
@@ -1556,7 +1563,7 @@ pub fn ensure_selectable_text(output: &Path, pages: &[PreparedPage])
     let mut injected = 0usize;
     for (i, page) in pages.iter().enumerate() {
         let Some(&page_id) = page_ids.get(i) else { break };
-        let mut content = String::from("BT 3 Tr\n");
+        let mut content: Vec<u8> = b"BT 3 Tr\n".to_vec();
         let mut page_injected = 0usize;
         for block in &page.layout.blocks {
             if block.obscured { continue; }
@@ -1575,17 +1582,19 @@ pub fn ensure_selectable_text(output: &Path, pages: &[PreparedPage])
             let size = (r.h / n * 0.78).clamp(4.0, 72.0);
             for (li, line) in lines.iter().enumerate() {
                 let y = r.y_bottom + r.h - (r.h / n) * (li as f32 + 0.8);
-                content.push_str(&format!(
-                    "/PTInvisible {size:.1} Tf 1 0 0 1 {:.1} {y:.1} Tm ({}) Tj\n",
-                    r.x, escape_winansi(line)));
+                content.extend_from_slice(format!(
+                    "/PTInvisible {size:.1} Tf 1 0 0 1 {:.1} {y:.1} Tm (",
+                    r.x).as_bytes());
+                content.extend_from_slice(&escape_winansi(line));
+                content.extend_from_slice(b") Tj\n");
                 page_injected += line.chars().count();
             }
         }
-        content.push_str("ET\n");
+        content.extend_from_slice(b"ET\n");
         if page_injected == 0 { continue; }
         injected += page_injected;
         let stream_id = doc.add_object(lopdf::Object::Stream(
-            lopdf::Stream::new(lopdf::Dictionary::new(), content.into_bytes())));
+            lopdf::Stream::new(lopdf::Dictionary::new(), content)));
         // Clone existing Resources/Contents first (may be references).
         let (mut res, old_contents) = {
             let page_obj = doc.get_object(page_id).map_err(|e| e.to_string())?;
@@ -1625,17 +1634,28 @@ pub fn ensure_selectable_text(output: &Path, pages: &[PreparedPage])
     Ok(injected)
 }
 
-/// Escape a line for a WinAnsi literal string; characters outside
-/// Latin-1 become '?' in this safety-net layer only (the visible
-/// native text keeps full Unicode).
-fn escape_winansi(line: &str) -> String {
-    let mut out = String::new();
+/// Escape a line for a WinAnsi literal string as raw bytes.
+/// Characters outside WinAnsi become '?' in this safety-net
+/// layer only (the visible native text keeps full Unicode).
+/// Pushing a Latin-1 char into a Rust String would UTF-8-encode
+/// it (degree sign -> two bytes), which WinAnsi readers then
+/// extract as mojibake, so this works in bytes throughout.
+fn escape_winansi(line: &str) -> Vec<u8> {
+    let mut out = Vec::new();
     for c in sanitize(line).chars() {
         match c {
-            '(' | ')' | '\\' => { out.push('\\'); out.push(c); }
-            c if (c as u32) < 0x20 => out.push(' '),
-            c if (c as u32) <= 0xFF => out.push(c),
-            _ => out.push('?'),
+            '(' | ')' | '\\' => { out.push(b'\\'); out.push(c as u8); }
+            c if (c as u32) < 0x20 => out.push(b' '),
+            '\u{2022}' => out.push(0x95), // bullet
+            '\u{2013}' => out.push(0x96), // en dash
+            '\u{2014}' => out.push(0x97), // em dash
+            '\u{2018}' => out.push(0x91),
+            '\u{2019}' => out.push(0x92),
+            '\u{201C}' => out.push(0x93),
+            '\u{201D}' => out.push(0x94),
+            '\u{2026}' => out.push(0x85), // ellipsis
+            c if (c as u32) <= 0xFF => out.push(c as u8),
+            _ => out.push(b'?'),
         }
     }
     out
@@ -1877,6 +1897,35 @@ mod tests {
         for expect in ["PARTS", "Attach the side panel", "Bolt", "A"] {
             assert!(text.contains(expect), "missing '{expect}' in: {text}");
         }
+    }
+
+    #[test]
+    fn winansi_escape_is_single_bytes() {
+        // Degree sign must be one WinAnsi byte 0xB0, not UTF-8.
+        assert_eq!(escape_winansi("5\u{b0}C \u{2022} ok"),
+                   vec![b'5', 0xB0, b'C', b' ', 0x95, b' ', b'o', b'k']);
+    }
+
+    #[test]
+    fn tounicode_stream_not_plain_under_flate_filter() {
+        // EONJOE regression: ToUnicode CMap written plain while
+        // its stream dict claimed FlateDecode -> extractors got
+        // glyph-ID cipher, recall 0%.
+        let page = prepared(
+            r#"{"blocks":[{"kind":"text","bbox":[80,80,920,200],
+               "text":"Instructions for Use, handle with care 5\u00b0C",
+               "font_size_pt":11}]}"#);
+        let dir = std::env::temp_dir().join("papertrail-tounicode-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("out.pdf");
+        rebuild_pdf(std::slice::from_ref(&page), &out, "t").unwrap();
+        let raw = std::fs::read(&out).unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(!text.contains("begincmap"),
+            "plain CMap visible in file: stream filter mismatch");
+        let doc = lopdf::Document::load(&out).unwrap();
+        let extracted = doc.extract_text(&[1]).unwrap();
+        assert!(extracted.contains("Instructions"), "{extracted:?}");
     }
 
     #[test]

@@ -121,6 +121,15 @@ impl VisionClient {
                 crate::progress::stage("recovering vision model");
                 self.unload_model();
             }
+            // First attempt: measuring-grid overlay at a size
+            // the vision encoder grounds well (the raw 300dpi
+            // PNG is ~2500px; coordinates came back on an
+            // invented grid for a landscape card).
+            let gridded;
+            let png = if attempt == 0 {
+                gridded = grid_overlay_png(png).unwrap_or_else(|_| png.to_vec());
+                &gridded
+            } else { png };
             let image: std::borrow::Cow<'_, [u8]> = match max_dim {
                 Some(d) => match downscale_png(png, d) {
                     Ok(small) => std::borrow::Cow::Owned(small),
@@ -288,4 +297,35 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in bytes { h ^= *b as u64; h = h.wrapping_mul(0x100000001b3); }
     h
+}
+
+/// Vision-copy preparation: downscale to <=1600px long side and
+/// draw thin magenta measuring lines every 100/1000 units on
+/// both axes. The prompt tells the model the grid is an aid,
+/// not document content. Layout coordinates are normalized,
+/// so the resize needs no adjustment.
+fn grid_overlay_png(png: &[u8]) -> Result<Vec<u8>, String> {
+    let img = image::load_from_memory(png).map_err(|e| e.to_string())?;
+    let mut img = img.thumbnail(1600, 1600).to_rgb8();
+    let (w, h) = (img.width(), img.height());
+    let magenta = image::Rgb([255, 0, 255]);
+    for i in 1..10u32 {
+        let x = w * i / 10;
+        for dx in 0..2u32 {
+            if x + dx < w {
+                for y in 0..h { img.put_pixel(x + dx, y, magenta); }
+            }
+        }
+        let y = h * i / 10;
+        for dy in 0..2u32 {
+            if y + dy < h {
+                for x in 0..w { img.put_pixel(x, y + dy, magenta); }
+            }
+        }
+    }
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    Ok(out.into_inner())
 }

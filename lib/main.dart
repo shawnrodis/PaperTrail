@@ -471,11 +471,43 @@ class _HomePageState extends State<HomePage>
       label.write(' · ETA ${_fmtDuration(prog?['eta_ms'] as num?)}');
       if (rate > 0) label.write(' · ${rate.toStringAsFixed(1)} pages/min');
     }
+    double? liveNum(String k) => (prog?[k] as num?)?.toDouble();
+    String gib(double? mib) =>
+        mib == null ? '—' : '${(mib / 1024).toStringAsFixed(1)} GiB';
+    final cpu = liveNum('live_cpu_pct');
+    final gpu = liveNum('live_gpu_pct');
+    final ramUsed = liveNum('live_ram_used_mib');
+    final ramTotal = liveNum('live_ram_total_mib');
+    final vramUsed = liveNum('live_gpu_mem_used_mib');
+    final vramTotal = liveNum('live_gpu_mem_total_mib');
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       LinearProgressIndicator(value: fraction?.clamp(0.0, 1.0)),
       const SizedBox(height: 6),
       Text(label.toString(),
           style: const TextStyle(color: navyMuted, fontSize: 12.5)),
+      if (converting || batchRunning) ...[
+        const SizedBox(height: 4),
+        _utilBar('CPU (live)', cpu == null ? null : cpu / 100,
+            cpu == null ? 'not measured' : '${cpu.round()}%'),
+        _utilBar('GPU (live)', gpu == null ? null : gpu / 100,
+            gpu == null ? 'not measured' : '${gpu.round()}%'),
+        _utilBar(
+            'RAM (live)',
+            (ramUsed == null || ramTotal == null || ramTotal == 0)
+                ? null
+                : ramUsed / ramTotal,
+            ramUsed == null
+                ? 'not measured'
+                : '${gib(ramUsed)} / ${gib(ramTotal)}'),
+        _utilBar(
+            'GPU memory',
+            (vramUsed == null || vramTotal == null || vramTotal == 0)
+                ? null
+                : vramUsed / vramTotal,
+            vramUsed == null
+                ? 'not measured'
+                : '${gib(vramUsed)} / ${gib(vramTotal)}'),
+      ],
     ]);
   }
   final List<String> statusLog = [];
@@ -627,10 +659,9 @@ class _HomePageState extends State<HomePage>
     }
     setState(() {
       inputPath = path;
-      _outputController.text = p.join(
-        p.dirname(path),
-        '${p.basenameWithoutExtension(path)}-PaperTrail.pdf',
-      );
+      // Output keeps the original filename exactly; converting
+      // in place prompts (overwrite vs choose a folder).
+      _outputController.text = p.join(p.dirname(path), p.basename(path));
     });
     _appendLog('Input: ${p.basename(path)}');
   }
@@ -644,31 +675,81 @@ class _HomePageState extends State<HomePage>
     if (path != null) _setInput(path);
   }
 
+  /// Output filename always matches the input exactly; the
+  /// only choice is which folder it lands in.
   Future<void> _pickOutput() async {
-    final current = _outputController.text.trim();
-    final path = await FilePicker.platform.saveFile(
-      dialogTitle: 'Save rebuilt PDF as',
-      fileName: current.isEmpty ? 'output-PaperTrail.pdf' : p.basename(current),
-      type: FileType.custom,
-      allowedExtensions: ['pdf'],
+    final input = inputPath;
+    if (input == null) return;
+    final dir = await FilePicker.platform.getDirectoryPath(
+      dialogTitle: 'Choose output folder (filename stays '
+          '${p.basename(input)})',
     );
-    if (path != null) {
-      setState(() => _outputController.text = path);
+    if (dir != null) {
+      setState(() =>
+          _outputController.text = p.join(dir, p.basename(input)));
     }
+  }
+
+  /// When the output file already exists (always true for
+  /// in-place), ask: overwrite, choose another folder, cancel.
+  /// Returns the output path to use, or null to cancel.
+  Future<String?> _confirmOutput(String input, String output) async {
+    if (!await File(output).exists()) return output;
+    if (!mounted) return null;
+    final inPlace = p.equals(input, output);
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(inPlace ? 'Overwrite the original?' : 'File exists'),
+        content: Text(
+            '${p.basename(output)} already exists in '
+            '${p.dirname(output)}. The rebuilt PDF keeps the '
+            'original filename. Overwrite it, or choose a '
+            'different folder?'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, 'cancel'),
+              child: const Text('Cancel')),
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, 'folder'),
+              child: const Text('Choose folder…')),
+          ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, 'overwrite'),
+              child: const Text('Overwrite')),
+        ],
+      ),
+    );
+    if (choice == 'overwrite') return output;
+    if (choice == 'folder') {
+      final dir = await FilePicker.platform.getDirectoryPath(
+        dialogTitle: 'Choose output folder (filename stays '
+            '${p.basename(input)})',
+      );
+      if (dir == null) return null;
+      final next = p.join(dir, p.basename(input));
+      if (p.equals(next, output)) return null;
+      return _confirmOutput(input, next);
+    }
+    return null;
   }
 
   Future<void> _convert() async {
     final input = inputPath;
-    final output = _outputController.text.trim();
+    var output = _outputController.text.trim();
     if (input == null || converting) return;
     if (output.isEmpty) {
       _appendLog('Choose an output path first.');
       return;
     }
-    if (p.equals(input, output)) {
-      _appendLog('Output must differ from the input file.');
+    // Filename is always the original's, whatever folder.
+    output = p.join(p.dirname(output), p.basename(input));
+    final confirmed = await _confirmOutput(input, output);
+    if (confirmed == null) {
+      _appendLog('Conversion cancelled.');
       return;
     }
+    output = confirmed;
+    setState(() => _outputController.text = output);
     setState(() => converting = true);
     _startProgressPolling();
     if (ollamaRunning != true || !_modelReady) {
@@ -2393,8 +2474,7 @@ class _HomePageState extends State<HomePage>
         if (batchQueue.any((q) => q['input'] == path)) continue;
         batchQueue.add({
           'input': path,
-          'output': p.join(p.dirname(path),
-              '${p.basenameWithoutExtension(path)}-PaperTrail.pdf'),
+          'output': p.join(p.dirname(path), p.basename(path)),
           'status': 'pending',
         });
       }
@@ -2407,6 +2487,48 @@ class _HomePageState extends State<HomePage>
   /// an overnight run can resume where it stopped.
   Future<void> _runBatch() async {
     if (batchRunning) return;
+    // Outputs keep original filenames: ask once whether the
+    // batch overwrites originals or lands in a chosen folder.
+    final pendingItems =
+        batchQueue.where((q) => q['status'] != 'done').toList();
+    if (pendingItems.any(
+        (q) => p.equals(q['input'].toString(), q['output'].toString()))) {
+      if (!mounted) return;
+      final choice = await showDialog<String>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Overwrite the originals?'),
+          content: const Text(
+              'Batch outputs keep the original filenames. '
+              'Overwrite each original in place, or choose one '
+              'output folder for the whole batch?'),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, 'cancel'),
+                child: const Text('Cancel')),
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, 'folder'),
+                child: const Text('Choose folder…')),
+            ElevatedButton(
+                onPressed: () => Navigator.pop(ctx, 'overwrite'),
+                child: const Text('Overwrite originals')),
+          ],
+        ),
+      );
+      if (choice == 'folder') {
+        final dir = await FilePicker.platform.getDirectoryPath(
+          dialogTitle: 'Choose batch output folder',
+        );
+        if (dir == null) return;
+        for (final item in pendingItems) {
+          item['output'] =
+              p.join(dir, p.basename(item['input'].toString()));
+        }
+        await _persistBatchQueue();
+      } else if (choice != 'overwrite') {
+        return;
+      }
+    }
     setState(() => batchRunning = true);
     _startProgressPolling();
     var done = 0;
@@ -2861,7 +2983,7 @@ class _HomePageState extends State<HomePage>
         const SizedBox(width: 8),
         ElevatedButton(
           onPressed: converting ? null : _pickOutput,
-          child: const Text('Save as…'),
+          child: const Text('Choose folder…'),
         ),
       ]),
       const SizedBox(height: 10),
