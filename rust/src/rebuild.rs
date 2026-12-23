@@ -206,6 +206,58 @@ impl LineStyle {
     }
 }
 
+/// Fit one line into `width`: horizontal scaling (Tz) is
+/// clamped to 70..=115 — never the extreme squeeze that made
+/// prose unreadable in narrow cells. When even Tz 70 cannot
+/// fit the natural width, the font size shrinks instead, so
+/// drawn text never runs past its box or the page edge.
+/// Returns (effective font size, Tz percent, drawn width).
+fn fit_line(natural_w: f32, width: f32, font_size: f32) -> (f32, f32, f32) {
+    if natural_w <= 0.0 || width <= 0.0 || font_size <= 0.0 {
+        return (font_size, 100.0, natural_w.max(0.0));
+    }
+    let mut font = font_size;
+    let mut natural = natural_w;
+    if natural > width / 0.70 {
+        // Shrink the font so the line fits at Tz 80.
+        let factor = width / (natural * 0.80);
+        font *= factor;
+        natural *= factor;
+    }
+    let scale = (width / natural * 100.0).clamp(70.0, 115.0);
+    (font, scale, natural * scale / 100.0)
+}
+
+/// Word-wrap text to a line length at a font size, keeping
+/// explicit line breaks. A single word longer than the line
+/// stays whole; `fit_line` shrinks it at draw time.
+fn wrap_text(fonts: &FontSet, text: &str, line_len: f32, font: f32,
+             block: &Block) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let mut cur = String::new();
+        for word in raw.split_whitespace() {
+            let trial = if cur.is_empty() {
+                word.to_string()
+            } else {
+                format!("{cur} {word}")
+            };
+            let w = fonts.width_em(&shape_line(&sanitize(&trial)),
+                                   block.typeface, block.bold, block.italic)
+                * font;
+            if w > line_len * 0.98 && !cur.is_empty() {
+                out.push(cur);
+                cur = word.to_string();
+            } else {
+                cur = trial;
+            }
+        }
+        out.push(cur);
+    }
+    if out.is_empty() { out.push(String::new()); }
+    out
+}
+
 /// Draw one line of native text. `origin` is the left end of the
 /// baseline in points (page origin bottom-left) before alignment;
 /// the line runs `width` points in the rotation direction
@@ -232,14 +284,7 @@ fn draw_line(
     let natural_w = fonts.width_em(&shaped, style.typeface, style.bold, style.italic)
         * font_size
         + spacing * shaped.chars().count().saturating_sub(1) as f32;
-    // Fit the original line width by horizontal scaling, clamped so
-    // a bad bbox estimate cannot produce absurd glyphs.
-    let scale = if natural_w > 0.0 && width > 0.0 {
-        (width / natural_w * 100.0).clamp(50.0, 115.0)
-    } else {
-        100.0
-    };
-    let drawn_w = natural_w * scale / 100.0;
+    let (font_size, scale, drawn_w) = fit_line(natural_w, width, font_size);
     let theta = style.rotation_deg.to_radians();
     // Direction of travel and "up" in page coords (y up, rotation
     // clockwise as seen on the page).
@@ -339,28 +384,33 @@ fn draw_text_block(
         if r.x + r.w > page_w - inset { r.w = (page_w - inset - r.x).max(10.0); }
         if r.x < inset * 0.5 { r.w -= inset * 0.5 - r.x; r.x = inset * 0.5; }
     }
+    // Ribbon banner: the title sits in the main body between
+    // the tails (bbox includes tails), never over the notches.
+    if block.kind == BlockKind::SectionBar
+        && block.shape.as_deref() == Some("ribbon") {
+        let tail = r.w * 0.09;
+        r.x += tail;
+        r.w -= tail * 2.0;
+    }
     let rotated = block.rotation_deg.abs() > 0.5;
     let vertical = block.rotation_deg.to_radians().sin().abs() > 0.7;
     let (line_len, stack_len) = if vertical { (r.h, r.w) } else { (r.w, r.h) };
     // Wrap paragraph text to the bbox. The model often returns a
     // whole paragraph as one line; drawing it unwrapped shrank
     // it to microscopic single-line overflow (EONJOE bundle).
-    let wrap = |font: f32| -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for raw in block.text.lines() {
-            let mut cur = String::new();
-            for word in raw.split_whitespace() {
-                let trial = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
-                let w = fonts.width_em(&shape_line(&sanitize(&trial)), block.typeface, block.bold, block.italic) * font;
-                if w > line_len * 0.98 && !cur.is_empty() { out.push(cur); cur = word.to_string(); }
-                else { cur = trial; }
-            }
-            out.push(cur);
-        }
-        if out.is_empty() { out.push(String::new()); }
-        out
-    };
+    // Section-bar/badge titles and short single-line labels
+    // (captions, headings) never wrap: they shrink to fit on
+    // one line instead of clipping or spilling over the bar.
     let explicit_lines = block.text.lines().count().max(1);
+    let no_wrap = matches!(block.kind, BlockKind::SectionBar | BlockKind::Badge)
+        || (explicit_lines == 1 && block.text.chars().count() <= 64);
+    let wrap = |font: f32| -> Vec<String> {
+        if no_wrap {
+            block.text.lines().map(|l| l.to_string()).collect()
+        } else {
+            wrap_text(fonts, &block.text, line_len, font, block)
+        }
+    };
     let mut font_size = block.font_size_pt.unwrap_or_else(|| {
         if explicit_lines > 1 { (stack_len / explicit_lines as f32 * 0.78).clamp(4.0, 96.0) } else { 12.0 }
     }).clamp(3.0, 144.0);
@@ -383,6 +433,19 @@ fn draw_text_block(
         if need < stack_len * 0.55 && font_size < grow_cap { font_size = (font_size * 1.08).min(grow_cap); continue; }
         break;
     }
+    if no_wrap {
+        // Shrink-to-fit: the longest line must fit the box
+        // width (ribbon body / bar / caption segment) at a
+        // sane Tz, on one line, inside the bar.
+        let max_em = block.text.lines().map(|line| {
+            fonts.width_em(&shape_line(&sanitize(line)),
+                           block.typeface, block.bold, block.italic)
+        }).fold(0.0f32, f32::max);
+        if max_em > 0.0 {
+            font_size = font_size.min(line_len * 0.96 / max_em);
+        }
+        font_size = font_size.max(3.0);
+    }
     let lines_owned = wrap(font_size);
     let lines: Vec<&str> = lines_owned.iter().map(|l| l.as_str()).collect();
     let n = lines.len().max(1) as f32;
@@ -401,10 +464,20 @@ fn draw_text_block(
     // badge), centre the text vertically instead of pinning it to
     // the slot bottom.
     let text_h = font_size * 1.2 * n;
-    let top_offset = if stack_len > text_h * 1.5 {
+    let top_offset = if stack_len > text_h * 1.5
+        && matches!(block.kind, BlockKind::SectionBar | BlockKind::Badge) {
         (stack_len - text_h) / 2.0
     } else {
         0.0
+    };
+    // Printed line pitch, not slot pitch, when the bbox is
+    // taller than the wrapped lines need (prose whose printed
+    // lines were shorter than the wrap): airy slot spacing
+    // reads nothing like the original.
+    let pitch = if slot > font_size * 1.5 {
+        font_size * 1.25
+    } else {
+        slot
     };
     let theta = block.rotation_deg.to_radians();
     let dir = (theta.cos(), -theta.sin());
@@ -415,6 +488,8 @@ fn draw_text_block(
         // distance from the stack top to this baseline.
         let drop = if top_offset > 0.0 {
             top_offset + font_size * 1.2 * i as f32 + font_size * 0.85
+        } else if pitch < slot {
+            pitch * i as f32 + font_size * 0.95
         } else {
             slot * (i as f32 + 0.8)
         };
@@ -428,9 +503,35 @@ fn draw_text_block(
         } else {
             (r.x, r.y_bottom + r.h - drop)
         };
-        draw_line(
-            layer, fonts, line, origin, line_len, font_size, &style, align,
-        );
+        // A leading bullet stays black even when the heading
+        // text is coloured (printed bullet + red heading).
+        let bullet_split = if i == 0 && !rotated
+            && matches!(align, Align::Left)
+            && (style.color.0 + style.color.1 + style.color.2) > 0.35 {
+            let trimmed = line.trim_start();
+            trimmed.strip_prefix(['\u{25cf}', '\u{2022}'])
+                .map(|rest| (trimmed.chars().next().unwrap(), rest))
+        } else {
+            None
+        };
+        if let Some((bullet, rest)) = bullet_split {
+            let bullet_text = bullet.to_string();
+            let bullet_w = fonts.width_em(
+                &shape_line(&bullet_text), block.typeface,
+                block.bold, block.italic) * font_size;
+            let mut bullet_style = LineStyle::from_block(block, BLACK);
+            bullet_style.color = BLACK;
+            draw_line(layer, fonts, &bullet_text, origin, bullet_w,
+                      font_size, &bullet_style, Align::Left);
+            draw_line(layer, fonts, rest,
+                      (origin.0 + bullet_w, origin.1),
+                      (line_len - bullet_w).max(1.0),
+                      font_size, &style, Align::Left);
+        } else {
+            draw_line(
+                layer, fonts, line, origin, line_len, font_size, &style, align,
+            );
+        }
     }
     add_block_links(layer, fonts, block, &r);
 }
@@ -786,16 +887,30 @@ fn draw_table(
             let cell_x = r.x + col_bounds[ci] * r.w;
             let cell_w = (col_bounds[ci + 1] - col_bounds[ci]) * r.w;
             let pad = (cell_w * 0.04).clamp(1.5, 6.0);
-            let lines: Vec<&str> = cell.lines().collect();
+            // Cell text wraps to the cell width and shrinks to
+            // the cell height; it never squeezes into one
+            // truncated line past the page edge.
+            let mut font_size = block
+                .font_size_pt
+                .unwrap_or_else(|| {
+                    let slot = cell_h / cell.lines().count().max(1) as f32;
+                    (slot * 0.62).clamp(4.0, 16.0)
+                })
+                .clamp(3.0, 96.0);
+            let mut lines = wrap_text(
+                fonts, cell, (cell_w - 2.0 * pad).max(1.0), font_size, block);
+            for _ in 0..24 {
+                if lines.len() as f32 * font_size * 1.22 <= cell_h
+                    || font_size <= 3.5 {
+                    break;
+                }
+                font_size *= 0.92;
+                lines = wrap_text(
+                    fonts, cell, (cell_w - 2.0 * pad).max(1.0),
+                    font_size, block);
+            }
             let n = lines.len().max(1) as f32;
             let slot = cell_h / n;
-            let font_size = block
-                .font_size_pt
-                // Tall cells with one line are common; without a
-                // reported size, assume body-text scale, not
-                // cell-height scale.
-                .unwrap_or_else(|| (slot * 0.62).clamp(4.0, 16.0))
-                .clamp(3.0, 96.0);
             for (li, line) in lines.iter().enumerate() {
                 // Top-align in tall cells; slot-align when the
                 // text actually fills the cell height.
@@ -1716,6 +1831,42 @@ pub fn rebuild_pdf(pages: &[PreparedPage], output: &Path, title: &str) -> Result
         let layer = doc.get_page(page_idx).get_layer(layer_idx);
         let (pw, ph) = (page.width_pt, page.height_pt);
 
+        // Section bars of similar height share one title size
+        // (the smallest shrink-to-fit among them), so paired
+        // ribbon banners match instead of each fitting alone.
+        let bar_fits: Vec<(usize, f32, f32)> = page.layout.blocks.iter()
+            .enumerate()
+            .filter(|(_, b)| b.kind == BlockKind::SectionBar
+                && !b.text.trim().is_empty())
+            .map(|(bi, b)| {
+                let r = rect_pt(&b.bbox, pw, ph);
+                let avail = if b.shape.as_deref() == Some("ribbon") {
+                    r.w * 0.82
+                } else {
+                    r.w
+                };
+                let max_em = b.text.lines().map(|line| {
+                    fonts.width_em(&shape_line(&sanitize(line)),
+                                   b.typeface, b.bold, b.italic)
+                }).fold(0.0f32, f32::max);
+                let base = b.font_size_pt
+                    .unwrap_or_else(|| (r.h * 0.62).clamp(5.0, 72.0));
+                let fit = if max_em > 0.0 {
+                    base.min(avail * 0.96 / max_em)
+                } else {
+                    base
+                };
+                (bi, r.h, fit)
+            }).collect();
+        let bar_font = |bi: usize| -> Option<f32> {
+            let (_, h, _) = bar_fits.iter().find(|(i, _, _)| *i == bi)?;
+            bar_fits.iter()
+                .filter(|(_, bh, _)| (bh / h - 1.0).abs() < 0.25)
+                .map(|(_, _, fit)| *fit)
+                .fold(None, |acc: Option<f32>, fit| {
+                    Some(acc.map_or(fit, |a: f32| a.min(fit)))
+                })
+        };
         let mut order: Vec<usize> = (0..page.layout.blocks.len()).collect();
         order.sort_by_key(|&bi| draw_priority(page.layout.blocks[bi].kind));
         for bi in order {
@@ -1747,11 +1898,17 @@ pub fn rebuild_pdf(pages: &[PreparedPage], output: &Path, title: &str) -> Result
                     let lum = block.fill.map(|f| f.0 * 0.299 + f.1 * 0.587 + f.2 * 0.114);
                     let default_color = if lum.unwrap_or(0.0) < 0.55 { WHITE } else { BLACK };
                     let mut text_block = block.clone();
-                    if text_block.font_size_pt.is_none() {
+                    if let Some(shared) = bar_font(bi) {
+                        text_block.font_size_pt = Some(shared);
+                    } else if text_block.font_size_pt.is_none() {
                         text_block.font_size_pt = Some((r.h * 0.62).clamp(5.0, 72.0));
                     }
                     // Inset the title a little from the bar edge.
                     text_block.bbox.x0 += (4.0 / pw).min(block.bbox.width() * 0.1);
+                    if !text_block.align_explicit {
+                        text_block.align = Align::Center;
+                        text_block.align_explicit = true;
+                    }
                     draw_text_block(&layer, &fonts, &text_block, pw, ph, default_color, None);
                 }
                 BlockKind::Box => {
@@ -1938,6 +2095,53 @@ mod tests {
         for expect in ["PARTS", "Attach the side panel", "Bolt", "A"] {
             assert!(text.contains(expect), "missing '{expect}' in: {text}");
         }
+    }
+
+
+    #[test]
+    fn line_fitting_never_extreme_squeeze() {
+        // Prose squeezed into a narrow cell: font shrinks,
+        // Tz stays in 70..=115, drawn width fits the box.
+        let (font, scale, drawn) = fit_line(400.0, 100.0, 12.0);
+        assert!(font < 12.0, "font {font}");
+        assert!((70.0..=115.0).contains(&scale), "Tz {scale}");
+        assert!(drawn <= 100.5, "drawn {drawn}");
+        // Slightly wide line: Tz squeeze within bounds.
+        let (font, scale, drawn) = fit_line(120.0, 100.0, 12.0);
+        assert_eq!(font, 12.0);
+        assert!((70.0..=115.0).contains(&scale));
+        assert!(drawn <= 100.5);
+        // Narrow line: stretch capped at Tz 115.
+        let (_, scale, _) = fit_line(50.0, 100.0, 12.0);
+        assert_eq!(scale, 115.0);
+    }
+
+    #[test]
+    fn ribbon_title_shrinks_to_one_line_inside_bar() {
+        // Bundle flaw: "EONJOE Product Warranty Card" wrapped
+        // and clipped over the ribbon tails at bar-height font.
+        let page = prepared(
+            r##"{"blocks":[
+              {"kind":"section_bar","bbox":[50,50,450,110],
+               "text":"EONJOE Product Warranty Card","fill":"#7ac74f",
+               "color":"#ffffff","shape":"ribbon","font_size_pt":28},
+              {"kind":"section_bar","bbox":[50,130,450,190],
+               "text":"Instructions for Use","fill":"#7ac74f",
+               "color":"#ffffff","shape":"ribbon","font_size_pt":28},
+              {"kind":"table","bbox":[80,250,400,450],"font_size_pt":12,
+               "rows":[["Glass products are fragile, please handle with care and contact us immediately for a replacement or refund."]]}
+            ]}"##,
+        );
+        let dir = std::env::temp_dir().join("papertrail-ribbon-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("out.pdf");
+        rebuild_pdf(std::slice::from_ref(&page), &out, "t").unwrap();
+        let doc = lopdf::Document::load(&out).unwrap();
+        let text = doc.extract_text(&[1]).unwrap();
+        assert!(text.contains("EONJOE Product Warranty Card"), "{text:?}");
+        assert!(text.contains("Instructions for Use"), "{text:?}");
+        assert!(text.contains("replacement or"), "{text:?}");
+        assert!(text.contains("refund."), "{text:?}");
     }
 
     #[test]

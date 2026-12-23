@@ -190,6 +190,14 @@ pub struct Block {
     /// True when the model reported an alignment; RTL text with
     /// no reported alignment defaults to right at rebuild.
     pub align_explicit: bool,
+    /// Set by repair when this block came from flattening a
+    /// panel-sized table: the box is the panel border and the
+    /// text blocks are its former cells. Ink-snap then places
+    /// the cell text on real ink line segments inside the panel
+    /// instead of trusting the invented cell grid. Never set by
+    /// the vision model.
+    #[serde(default)]
+    pub from_panel_table: bool,
 }
 
 impl Block {
@@ -692,6 +700,7 @@ pub fn parse_layout_aspect(content: &str, aspect: Option<f32>) -> Result<PageLay
                 .filter(|s| s.is_finite() && s.abs() < 50.0),
             strikethrough: rb.strikethrough.unwrap_or(false),
             align_explicit: rb.align.is_some(),
+            from_panel_table: false,
         });
     }
     if layout.blocks.is_empty() {
@@ -895,7 +904,7 @@ pub fn vision_prompt_preset(
          for a linear gradient, or \"gradient_type\": \"radial\" with \
          \"gradient_center\": [x, y] (0-1000 within the bbox) for a radial \
          one. Also report the start colour as \"fill\". For a rounded panel add \
-         \"corner_radius_pt\". Ribbon banners: section_bar shape ribbon, bbox incl tails. Panel borders are box, never table without rows. Captions separate text under artwork. Exact text colour. Badges: add \"shape\" (circle, ellipse, rect, \
+         \"corner_radius_pt\". Ribbon banners: section_bar shape ribbon, bbox incl tails. Panel borders are box, never table without rows. A bordered panel containing paragraphs, captions or artwork is a box plus separate text/diagram blocks, NEVER a table, even when the contents look row-like; table is only for genuine ruled data grids with short cells. Captions separate text under artwork, never also attached to the diagram. Keep bullet characters (•) and the exact colour of coloured headings (e.g. red heading text gets \"color\"). Badges: add \"shape\" (circle, ellipse, rect, \
          rounded, pill, diamond, triangle, or hexagon). Numbered \
          circle/pill markers are \"badge\" blocks."
     )

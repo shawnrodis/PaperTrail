@@ -296,6 +296,11 @@ pub fn prepare_crops_with(
     let (pw, ph) = (page.width(), page.height());
     let mut out = Vec::with_capacity(layout.blocks.len());
     let mut notes: Vec<String> = Vec::new();
+    // Text boxes a crop must not expand into (caption tops
+    // were being cropped into the artwork above them).
+    let text_boxes: Vec<crate::layout::BBox> = layout.blocks.iter()
+        .filter(|b| b.kind == crate::layout::BlockKind::Text && !b.obscured)
+        .map(|b| b.bbox).collect();
     for block in layout.blocks.iter_mut() {
         if !block.kind.is_crop() {
             out.push(None);
@@ -311,10 +316,24 @@ pub fn prepare_crops_with(
             let step_x = 0.015;
             let step_y = 0.015 * pw as f32 / ph.max(1) as f32;
             let before = block.bbox;
-            block.bbox.x0 = (block.bbox.x0 - step_x).max(0.0);
-            block.bbox.y0 = (block.bbox.y0 - step_y).max(0.0);
-            block.bbox.x1 = (block.bbox.x1 + step_x).min(1.0);
-            block.bbox.y1 = (block.bbox.y1 + step_y).min(1.0);
+            let hits_text = |candidate: crate::layout::BBox| {
+                text_boxes.iter().any(|t| {
+                    candidate.intersection_area(t)
+                        > before.intersection_area(t) + 0.15 * t.area()
+                })
+            };
+            let mut candidate = before;
+            candidate.x0 = (candidate.x0 - step_x).max(0.0);
+            if !hits_text(candidate) { block.bbox.x0 = candidate.x0; }
+            candidate = block.bbox;
+            candidate.y0 = (candidate.y0 - step_y).max(0.0);
+            if !hits_text(candidate) { block.bbox.y0 = candidate.y0; }
+            candidate = block.bbox;
+            candidate.x1 = (candidate.x1 + step_x).min(1.0);
+            if !hits_text(candidate) { block.bbox.x1 = candidate.x1; }
+            candidate = block.bbox;
+            candidate.y1 = (candidate.y1 + step_y).min(1.0);
+            if !hits_text(candidate) { block.bbox.y1 = candidate.y1; }
             if block.bbox == before {
                 break; // already at the page edge
             }
