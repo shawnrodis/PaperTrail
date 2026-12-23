@@ -163,6 +163,14 @@ class RustBridge {
     }
   }
 
+  /// Request cancellation (pt_cancel).
+  static void cancel() {
+    try {
+      final lib = _open();
+      lib.lookupFunction<ffi.Void Function(), void Function()>('pt_cancel')();
+    } catch (_) {}
+  }
+
   /// Convert one scanned PDF to a rebuilt native-looking PDF via
   /// the Rust core (pt_convert). Returns the decoded JSON result;
   /// a conversion failure reported by the core comes back as

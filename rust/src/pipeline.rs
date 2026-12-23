@@ -388,10 +388,24 @@ pub fn sample_live_gpu() -> Option<(f32, Option<u64>, Option<u64>)> {
     match backend {
         GpuBackend::Nvml(nvml) => nvml.sample_full(),
         GpuBackend::NvidiaSmi => {
-            let out = std::process::Command::new("nvidia-smi")
+            // Timeout-bounded: a wedged driver query must not
+            // stall the progress poll / live stats.
+            let mut child = std::process::Command::new("nvidia-smi")
                 .args(["--query-gpu=utilization.gpu,memory.used,memory.total",
                        "--format=csv,noheader,nounits"])
-                .output().ok()?;
+                .stdout(std::process::Stdio::piped())
+                .spawn().ok()?;
+            let t = Instant::now();
+            let out = loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break child.wait_with_output().ok()?,
+                    Ok(None) if t.elapsed() > Duration::from_secs(2) => {
+                        let _ = child.kill(); return None;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                    Err(_) => return None,
+                }
+            };
             if !out.status.success() { return None; }
             let text = String::from_utf8_lossy(&out.stdout);
             let mut parts = text.lines().next()?.split(',').map(|x| x.trim());
@@ -681,7 +695,7 @@ pub fn run_pipeline_preset(
             let input_buf = input_buf.clone();
             render_handles.push(scope.spawn(move || {
                 loop {
-                    if abort.load(Ordering::SeqCst) {
+                    if abort.load(Ordering::SeqCst) || crate::progress::cancelled() {
                         return;
                     }
                     let index = next_page.fetch_add(1, Ordering::SeqCst);
@@ -771,7 +785,7 @@ pub fn run_pipeline_preset(
                 };
                 while let Ok(mut page) = vision_rx.recv() {
                     vision_depth.fetch_sub(1, Ordering::SeqCst);
-                    if abort.load(Ordering::SeqCst) {
+                    if abort.load(Ordering::SeqCst) || crate::progress::cancelled() {
                         continue; // drain
                     }
                     crate::progress::vision_start(page.index + 1);
@@ -855,12 +869,18 @@ pub fn run_pipeline_preset(
             let cleanup_depth = cleanup_depth.clone();
             cleanup_handles.push(scope.spawn(move || loop {
                 let job = {
+                    let lock_t = Instant::now();
                     let rx = cleanup_rx.lock().unwrap_or_else(|e| e.into_inner());
+                    let waited = lock_t.elapsed().as_millis();
+                    if waited > 1000 {
+                        crate::progress::log_line(format!(
+                            "lock wait: cleanup_rx {waited}ms"));
+                    }
                     rx.recv()
                 };
                 let Ok(mut vision_page) = job else { return };
                 cleanup_depth.fetch_sub(1, Ordering::SeqCst);
-                if abort.load(Ordering::SeqCst) {
+                if abort.load(Ordering::SeqCst) || crate::progress::cancelled() {
                     continue; // drain
                 }
                 let page = &mut vision_page.rendered;
@@ -999,7 +1019,7 @@ pub fn render_output_masks(
             let abort = abort.clone();
             let output_buf = output_buf.clone();
             handles.push(scope.spawn(move || loop {
-                if abort.load(Ordering::SeqCst) {
+                if abort.load(Ordering::SeqCst) || crate::progress::cancelled() {
                     return;
                 }
                 let index = next.fetch_add(1, Ordering::SeqCst);

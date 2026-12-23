@@ -6,6 +6,7 @@
 //! the first page completes: a rate guessed from the render
 //! burst was wildly optimistic (26 s shown at 10% / 45 s in).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -23,12 +24,16 @@ struct State {
     vision_started: Option<Instant>,
     vision_durations_ms: Vec<u64>, // recent completed pages
     error: Option<String>,
+    stage_since: Option<Instant>,
+    last_change: Option<Instant>,
+    detail: String,
+    heartbeat: Vec<String>,
 }
 impl Default for State {
     fn default() -> Self {
         Self { active:false, stage:"idle".into(), page:0, total:0, rendered:0,
             vision_done:0, cleanup_done:0, doc_frac:0.0, started:None,
-            vision_started:None, vision_durations_ms:Vec::new(), error:None }
+            vision_started:None, vision_durations_ms:Vec::new(), error:None, stage_since:None, last_change:None, detail:String::new(), heartbeat:Vec::new() }
     }
 }
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -43,16 +48,32 @@ fn units(s: &State) -> f64 {
         + s.cleanup_done as f64 * 0.15) / s.total as f64
         + s.doc_frac * 0.05
 }
-fn tick(_s: &mut State) {}
+fn tick(s: &mut State) { s.last_change = Some(Instant::now()); }
+pub static CANCEL: AtomicBool = AtomicBool::new(false);
+pub fn request_cancel() { CANCEL.store(true, Ordering::SeqCst);
+    with(|s| { s.detail = "cancel requested".into(); tick(s); }); }
+pub fn cancelled() -> bool { CANCEL.load(Ordering::SeqCst) }
+pub fn clear_cancel() { CANCEL.store(false, Ordering::SeqCst); }
+/// Stage entry/exit + heartbeat lines, drained into the report log.
+pub fn log_line(line: String) { with(|s| {
+    s.heartbeat.push(format!("[{:?}] {line}", std::thread::current().id()));
+    if s.heartbeat.len() > 4000 { s.heartbeat.drain(..1000); } }); }
+pub fn drain_heartbeat() -> Vec<String> { with(|s| std::mem::take(&mut s.heartbeat)) }
+pub fn detail(d: &str) { with(|s| { s.detail = d.into(); tick(s); }); }
 
 pub fn start(total: usize) {
+    clear_cancel();
     with(|s| { *s = State { active:true, stage:"rendering".into(), total,
-        started:Some(Instant::now()), ..Default::default() }; tick(s); });
+        started:Some(Instant::now()), stage_since:Some(Instant::now()),
+        ..Default::default() }; tick(s); });
+    log_line(format!("stage enter: rendering ({total} pages)"));
 }
 pub fn rendered() { with(|s| { s.rendered += 1; tick(s); }); }
 pub fn vision_start(page: usize) {
     with(|s| { s.page = page; s.stage = "vision".into();
-        s.vision_started = Some(Instant::now()); });
+        s.stage_since = Some(Instant::now());
+        s.vision_started = Some(Instant::now()); tick(s); });
+    log_line(format!("stage enter: vision page {page}"));
 }
 pub fn vision_done() {
     with(|s| {
@@ -68,7 +89,9 @@ pub fn vision_done() {
 /// Page restored from checkpoint: counts as done but contributes
 /// no duration sample (it cost no vision time this run).
 pub fn vision_done_resumed() { with(|s| { s.vision_done += 1; }); }
-pub fn stage(stage: &str) { with(|s| { s.stage = stage.into(); }); }
+pub fn stage(stage: &str) { with(|s| { s.stage = stage.into();
+    s.stage_since = Some(Instant::now()); tick(s); });
+    log_line(format!("stage enter: {stage}")); }
 
 /// ETA from measured vision page durations. `remaining` counts
 /// the in-flight page; `current_elapsed_ms` is how long it has
@@ -87,7 +110,9 @@ pub fn cleanup_done() {
     with(|s| { s.cleanup_done += 1; s.stage = "cleanup".into(); tick(s); });
 }
 pub fn doc_stage(stage: &str, frac: f64) {
-    with(|s| { s.stage = stage.into(); s.doc_frac = frac.clamp(0.0,1.0); tick(s); });
+    with(|s| { s.stage = stage.into(); s.doc_frac = frac.clamp(0.0,1.0);
+        s.stage_since = Some(Instant::now()); tick(s); });
+    log_line(format!("stage enter: {stage}"));
 }
 pub fn finish(error: Option<String>) {
     with(|s| { s.active = false;
@@ -225,8 +250,10 @@ fn sample_ram() -> (Option<u64>, Option<u64>) {
 }
 
 pub fn snapshot_json() -> String {
+    // Live stats (NVML/nvidia-smi) sampled OUTSIDE the state lock:
+    // a slow driver call must never block progress updates.
+    let live = live_stats();
     with(|s| {
-        tick(s);
         let frac = units(s).clamp(0.0, 1.0);
         let elapsed_ms = s.started.map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
         let remaining = s.total.saturating_sub(s.vision_done);
@@ -235,8 +262,18 @@ pub fn snapshot_json() -> String {
         // Cleanup lag + rebuild/verify tail allowance.
         let tail_ms = (s.vision_done.saturating_sub(s.cleanup_done) as u64) * 1000
             + if s.doc_frac > 0.0 { 0 } else { 3000 + s.total as u64 * 250 };
+        let stage_ms = s.stage_since.map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
+        let since_change_ms = s.last_change.map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
+        // Stall: no progress change far beyond the stage's norm.
+        let stall_limit_ms = match s.stage.as_str() {
+            "vision" | "recovering vision model" => 240_000,
+            "rebuild" | "carryover" | "text-layer" | "verify" => 90_000,
+            _ => 180_000,
+        };
+        let stalled = s.active && since_change_ms > stall_limit_ms;
         let eta_ms: Option<u64> = if !s.active || frac >= 1.0 { Some(0) }
-            else if remaining == 0 { Some(tail_ms) }
+            else if stalled { None }
+            else if remaining == 0 { Some(tail_ms.max(1000)) }
             else { eta_from_durations(&s.vision_durations_ms, remaining,
                 current_elapsed, tail_ms) };
         let pages_per_min = if s.vision_durations_ms.is_empty() { 0.0 } else {
@@ -244,7 +281,6 @@ pub fn snapshot_json() -> String {
                 / s.vision_durations_ms.len() as f64;
             if per_page > 0.0 { 60000.0 / per_page } else { 0.0 }
         };
-        let live = live_stats();
         serde_json::json!({
             "live_cpu_pct": live.cpu_pct,
             "live_ram_used_mib": live.ram_used_mib,
@@ -257,7 +293,9 @@ pub fn snapshot_json() -> String {
             "vision_done": s.vision_done, "pages_done": s.cleanup_done,
             "fraction": frac, "elapsed_ms": elapsed_ms,
             "eta_ms": eta_ms, "pages_per_min": pages_per_min,
-            "error": s.error,
+            "error": s.error, "detail": s.detail,
+            "stage_ms": stage_ms, "since_change_ms": since_change_ms,
+            "stalled": stalled, "cancel_requested": cancelled(),
         }).to_string()
     })
 }

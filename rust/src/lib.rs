@@ -311,11 +311,37 @@ fn convert_preset(
     model: &str,
     preset: layout::Preset,
 ) -> ConvertReport {
+    // Heartbeat: stage entry/exit is logged by progress; this
+    // thread adds a 5s alive line naming the current stage, so
+    // a hang shows exactly where it stopped. Drained into log.
+    let hb_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hb = {
+        let stop = hb_stop.clone();
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_secs(5));
+                if stop.load(std::sync::atomic::Ordering::SeqCst) { break; }
+                let snap: serde_json::Value = serde_json::from_str(
+                    &progress::snapshot_json()).unwrap_or_default();
+                progress::log_line(format!(
+                    "heartbeat t={}s stage={} page={}/{} frac={:.2} stage_ms={} since_change_ms={} stalled={} detail={}",
+                    t0.elapsed().as_secs(),
+                    snap["stage"].as_str().unwrap_or("?"),
+                    snap["page"], snap["total"],
+                    snap["fraction"].as_f64().unwrap_or(0.0),
+                    snap["stage_ms"], snap["since_change_ms"],
+                    snap["stalled"], snap["detail"].as_str().unwrap_or("")));
+            }
+        })
+    };
     let mut report = convert_inner(input, output, url, model, preset);
+    hb_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = hb.join();
     progress::finish(report.error.clone());
     report.preset = preset.as_str().to_string();
     report.pages = report.output_pages;
-    let mut log = Vec::new();
+    let mut log = progress::drain_heartbeat();
     if report.ok {
         log.push(format!(
             "{} page(s) in, {} page(s) out (facsimile, {} dpi), {} selectable chars verified",
@@ -516,9 +542,52 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "PaperTrail".to_string());
+    if progress::cancelled() {
+        report.error = Some("cancelled by user".into()); return report;
+    }
     progress::doc_stage("rebuild", 0.3);
     let t = Instant::now();
-    let rebuild_result = rebuild::rebuild_pdf(&pages, &tmp_path, &title);
+    // Watchdog: rebuild runs on a thread; a wedged rebuild
+    // (e.g. font-fit oscillation) errors out instead of hanging
+    // at 97% forever. Output is untouched (temp file only).
+    let rebuild_result = {
+        let pages_arc = std::sync::Arc::new(std::mem::take(&mut pages));
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let pages_arc = pages_arc.clone();
+            let tmp = tmp_path.clone(); let title = title.clone();
+            std::thread::spawn(move || {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || rebuild::rebuild_pdf(&pages_arc, &tmp, &title)))
+                    .unwrap_or_else(|_| Err("rebuild panicked".to_string()));
+                let _ = tx.send(r);
+            });
+        }
+        let budget = Duration::from_secs(60 + 30 * pages_arc.len() as u64);
+        let r = loop {
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(r) => break r,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if progress::cancelled() {
+                        break Err("cancelled by user".to_string());
+                    }
+                    if t.elapsed() > budget {
+                        progress::log_line(format!(
+                            "watchdog: rebuild exceeded {:?}, abandoning", budget));
+                        break Err(format!(
+                            "rebuild watchdog: no completion in {}s — conversion stopped, output untouched. Export a training bundle / send logs.",
+                            budget.as_secs()));
+                    }
+                }
+                Err(e) => break Err(format!("rebuild thread lost: {e}")),
+            }
+        };
+        // Ok => thread finished, unwrap succeeds. Err/watchdog
+        // => wedged thread may still hold it; pages unused then.
+        pages = std::sync::Arc::try_unwrap(pages_arc).unwrap_or_default();
+        r
+    };
+    progress::log_line(format!("stage exit: rebuild {}ms", t.elapsed().as_millis()));
     stats.rebuild_ms = t.elapsed().as_millis() as u64;
     match rebuild_result {
         Ok(n) => report.output_pages = n,
@@ -543,6 +612,7 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
     // Carry over metadata/bookmarks/form fields/source links.
     // Failure here is reported as a warning, not fatal: the
     // facsimile itself is intact.
+    progress::doc_stage("carryover", 0.45);
     match carryover::apply_carryover(in_path, &tmp_path) {
         Ok(c) => report.carryover = Some(c),
         Err(e) => report
@@ -550,6 +620,7 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
             .push(format!("metadata/bookmark/form carry-over failed: {e}")),
     }
 
+    progress::doc_stage("text-layer", 0.55);
     // Selectable-text safety net before verification counts it.
     match rebuild::ensure_selectable_text(&tmp_path, &pages) {
         Ok(n) if n > 0 => report.warnings.push(format!(
@@ -792,6 +863,12 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
             .map(|why| (i, why, pr.warnings.join("; "))))
         .collect();
     for (i, why, flags) in bad_pages {
+        if progress::cancelled() {
+            report.warnings.push("auto-retry skipped: cancelled by user".into());
+            break;
+        }
+        progress::doc_stage(&format!("auto-retry page {}", i + 1), 0.9);
+        progress::log_line(format!("retry/splice: page {} start ({why})", i + 1));
         report.warnings.push(format!(
             "page {} verification poor ({why}); auto-retrying page with flag context", i + 1));
         let r = retry_page(
@@ -801,6 +878,7 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
                 tight bboxes, seals/icons are diagram artwork not badges, \
                 font sizes must fit their bbox."),
             preset);
+        progress::log_line(format!("retry/splice: page {} done ok={}", i + 1, r.ok));
         if r.ok {
             report.warnings.push(format!("page {} auto-retry rebuilt and spliced", i + 1));
         } else {
@@ -853,6 +931,10 @@ pub extern "C" fn pt_ollama_check(url: *const c_char, model: *const c_char) -> *
         "{\"ok\":false,\"error\":\"internal panic in pt_ollama_check\"}".to_string()
     }))
 }
+
+/// Request cancellation of the running conversion/retry.
+#[no_mangle]
+pub extern "C" fn pt_cancel() { progress::request_cancel(); }
 
 /// Live conversion progress JSON (stage/page/fraction/elapsed/
 /// eta/pages_per_min), polled by the UI while pt_convert runs
@@ -1098,7 +1180,9 @@ fn retry_page(
         .ok()
         .flatten()
         .map(|p| p.display().to_string());
+    progress::log_line(format!("retry/splice: splicing page {} into output", page + 1));
     let result = training::splice_page(out_path, &tmp_path, page);
+    progress::log_line(format!("retry/splice: splice result ok={}", result.is_ok()));
     let _ = std::fs::remove_file(&tmp_path);
     match result {
         Ok(()) => RetryReport {

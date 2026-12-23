@@ -417,11 +417,28 @@ class _HomePageState extends State<HomePage>
   Map<String, dynamic>? convertProgress;
   Timer? _progressTimer;
 
+  DateTime? _lastHeartbeatLog;
+  String? _lastStageLogged;
   void _startProgressPolling() {
     _progressTimer?.cancel();
     _progressTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
       final prog = RustBridge.progress();
       if (mounted && prog != null) setState(() => convertProgress = prog);
+      if (prog != null && prog['active'] == true) {
+        final stage = prog['stage']?.toString();
+        final now = DateTime.now();
+        if (stage != _lastStageLogged ||
+            _lastHeartbeatLog == null ||
+            now.difference(_lastHeartbeatLog!).inSeconds >= 5) {
+          _lastStageLogged = stage;
+          _lastHeartbeatLog = now;
+          diag.log('heartbeat stage=$stage page=${prog['page']}/${prog['total']} '
+              'frac=${prog['fraction']} elapsed_ms=${prog['elapsed_ms']} '
+              'stage_ms=${prog['stage_ms']} since_change_ms=${prog['since_change_ms']} '
+              'stalled=${prog['stalled']} detail=${prog['detail']}');
+          diag.flush();
+        }
+      }
     });
   }
 
@@ -455,6 +472,8 @@ class _HomePageState extends State<HomePage>
         'cleanup' => 'Cleaning diagrams',
         'rebuild' => 'Rebuilding PDF',
         'verify' => 'Verifying output',
+        'carryover' => 'Carrying over metadata/bookmarks',
+        'text-layer' => 'Adding selectable text',
         'done' => 'Done',
         'failed' => 'Failed',
         _ => stage,
@@ -467,6 +486,10 @@ class _HomePageState extends State<HomePage>
       label.write(' · ${(fraction * 100).toStringAsFixed(0)}%');
     }
     label.write(' · elapsed ${_fmtDuration(prog?['elapsed_ms'] as num?)}');
+    if (prog?['stalled'] == true) {
+      label.write(' · STALLED — no progress; Cancel is safe, '
+          'completed pages are checkpointed');
+    }
     if (converting || batchRunning) {
       label.write(' · ETA ${_fmtDuration(prog?['eta_ms'] as num?)}');
       if (rate > 0) label.write(' · ${rate.toStringAsFixed(1)} pages/min');
@@ -2994,6 +3017,19 @@ class _HomePageState extends State<HomePage>
           icon: const Icon(Icons.auto_fix_high_outlined),
           label: Text(converting ? 'Converting…' : 'Convert'),
         ),
+        if (converting) ...[
+          const SizedBox(width: 8),
+          OutlinedButton.icon(
+            onPressed: () {
+              diag.log('cancel requested by user');
+              diag.flush();
+              RustBridge.cancel();
+              _appendLog('Cancelling… completed pages are checkpointed.');
+            },
+            icon: const Icon(Icons.stop_circle_outlined),
+            label: const Text('Cancel'),
+          ),
+        ],
         const SizedBox(width: 12),
         Expanded(
           child: Text(

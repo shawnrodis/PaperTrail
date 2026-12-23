@@ -31,8 +31,10 @@ pub struct VisionClient {
 impl VisionClient {
     pub fn new(url: &str, model: &str) -> Result<Self, String> {
         let client = reqwest::blocking::Client::builder()
-            // A dense page on a cold model is minutes, not seconds.
-            .timeout(Duration::from_secs(900))
+            // A dense page is ~35s; 240s is generous. 900s let a
+            // wedged runner hang a conversion invisibly.
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(240))
             .build()
             .map_err(|e| format!("http client: {e}"))?;
         Ok(Self {
@@ -63,12 +65,32 @@ impl VisionClient {
                 "images": [BASE64.encode(png)]
             }]
         });
-        let resp = self
-            .client
-            .post(format!("{}/api/chat", self.url))
-            .json(&body)
-            .send()
-            .map_err(|e| format!("Ollama vision request failed: {e}"))?;
+        // Cancel-aware: request on its own thread; if the user
+        // cancels, unload the model (aborts generation) and
+        // return instead of waiting out the HTTP timeout.
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let client = self.client.clone();
+            let url = format!("{}/api/chat", self.url);
+            std::thread::spawn(move || {
+                let r = client.post(url).json(&body).send()
+                    .map_err(|e| format!("Ollama vision request failed: {e}"));
+                let _ = tx.send(r);
+            });
+        }
+        let resp = loop {
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(r) => break r?,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if crate::progress::cancelled() {
+                        crate::progress::log_line("vision: cancel requested, unloading model to abort".into());
+                        self.unload_model();
+                        return Err("cancelled by user".to_string());
+                    }
+                }
+                Err(e) => return Err(format!("Ollama vision request failed: {e}")),
+            }
+        };
         let status = resp.status();
         let v: serde_json::Value = resp
             .json()
@@ -117,6 +139,9 @@ impl VisionClient {
         let mut notes = Vec::new();
         let mut last_err = String::new();
         for (attempt, &(max_dim, ctx, predict)) in LADDER.iter().enumerate() {
+            if crate::progress::cancelled() { return Err("cancelled by user".into()); }
+            crate::progress::log_line(format!(
+                "vision page {page} attempt {} ctx={ctx} predict={predict}", attempt + 1));
             if attempt > 0 {
                 crate::progress::stage("recovering vision model");
                 self.unload_model();
@@ -236,6 +261,7 @@ impl VisionClient {
 /// Failures worth retrying on the recovery ladder: Ollama 5xx
 /// (incl. CUDA faults in the runner), connection drops, timeouts.
 fn is_transient(err: &str) -> bool {
+    if err.contains("cancelled by user") { return false; }
     let e = err.to_ascii_lowercase();
     e.contains("http 5")
         || e.contains("cuda")

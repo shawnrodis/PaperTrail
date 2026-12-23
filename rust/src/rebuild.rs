@@ -370,7 +370,13 @@ fn draw_text_block(
     let grow_cap = if matches!(block.kind, BlockKind::SectionBar | BlockKind::Badge) {
         (stack_len * 0.62).max(font_size)
     } else { font_size * 1.5 };
-    loop {
+    // Bounded: shrink/grow can oscillate when wrapping changes
+    // line count across the thresholds — that loop hung a
+    // conversion at "Rebuilding PDF 97%" forever. Cap iterations
+    // and never revisit a size already tried.
+    let mut seen_sizes = std::collections::HashSet::new();
+    for _ in 0..40 {
+        if !seen_sizes.insert((font_size * 100.0) as i64) { break; }
         let lines = wrap(font_size);
         let need = lines.len() as f32 * font_size * 1.22;
         if need > stack_len && font_size > 3.5 { font_size *= 0.92; continue; }
