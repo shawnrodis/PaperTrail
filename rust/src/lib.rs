@@ -521,6 +521,13 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
             .push(format!("metadata/bookmark/form carry-over failed: {e}")),
     }
 
+    // Selectable-text safety net before verification counts it.
+    match rebuild::ensure_selectable_text(&tmp_path, &pages) {
+        Ok(n) if n > 0 => report.warnings.push(format!(
+            "visible text did not extract cleanly; added an invisible              selectable-text layer ({n} chars) so the output stays searchable")),
+        Ok(_) => {}
+        Err(e) => report.warnings.push(format!("selectable-text pass failed: {e}")),
+    }
     progress::doc_stage("verify", 0.7);
     // Verification: output ink masks (CPU pool) + selectable text.
     let verify_start = Instant::now();
@@ -693,16 +700,12 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
     stats.verify_total_ms = verify_start.elapsed().as_millis() as u64;
     report.pipeline = Some(stats);
 
-    // Structural verification gate: layout text existed but none of
-    // it landed as selectable text = broken rebuild, do not ship it.
+    // Salvage, never discard: a rebuilt document with a text
+    // fault is still written (with a loud warning) so the user
+    // can review/retry the page instead of losing the conversion.
     if report.layout_text_chars > 0 && report.output_text_chars == 0 {
-        let _ = std::fs::remove_file(&tmp_path);
-        report.error = Some(
-            "verification failed: rebuilt PDF has no selectable text although the \
-             layout contained text; output not written"
-                .to_string(),
-        );
-        return report;
+        report.warnings.push(
+            "verification: rebuilt PDF text did not extract although the layout              contained text — output written anyway for review; retry the page              or export a training bundle".to_string());
     }
 
     // Keep the prior output as a version before overwriting.

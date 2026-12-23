@@ -2117,20 +2117,25 @@ class _HomePageState extends State<HomePage>
 
   // ------------------------------------------------- review / training
 
-  int get _reviewPageCount =>
-      (lastResult?['pages'] as num?)?.toInt() ??
-      (lastResult?['output_pages'] as num?)?.toInt() ??
-      0;
+  int get _reviewPageCount {
+    final out = (lastResult?['pages'] as num?)?.toInt() ??
+        (lastResult?['output_pages'] as num?)?.toInt() ??
+        0;
+    if (out > 0) return out;
+    // Failed/salvaged run: still review the source pages.
+    return (lastResult?['input_pages'] as num?)?.toInt() ?? 0;
+  }
 
   Future<void> _loadReviewPage() async {
     final input = inputPath;
     final output = _outputController.text.trim();
-    if (input == null || output.isEmpty || _reviewPageCount == 0) return;
+    if (input == null || _reviewPageCount == 0) return;
     setState(() => reviewLoading = true);
     try {
       final src = await RustBridge.renderPagePng(path: input, page: reviewPage);
-      final out =
-          await RustBridge.renderPagePng(path: output, page: reviewPage);
+      final out = output.isEmpty
+          ? const <String, dynamic>{'ok': false, 'error': 'no output yet'}
+          : await RustBridge.renderPagePng(path: output, page: reviewPage);
       if (!mounted) return;
       setState(() {
         reviewSourcePng = src['ok'] == true
@@ -2143,7 +2148,7 @@ class _HomePageState extends State<HomePage>
       if (src['ok'] != true) {
         _appendLog('Review render (source): ${src['error']}');
       }
-      if (out['ok'] != true) {
+      if (out['ok'] != true && output.isNotEmpty) {
         _appendLog('Review render (output): ${out['error']}');
       }
     } catch (e) {

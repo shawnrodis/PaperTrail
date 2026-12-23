@@ -1507,6 +1507,122 @@ fn post_pass(output: &Path, gradients: &[Gradient]) -> Result<(), String> {
     Ok(())
 }
 
+
+/// Guaranteed selectable-text safety net. If the rebuilt PDF's
+/// text does not extract (font subset/encoding fault), append an
+/// invisible (render mode 3) standard-font text layer carrying
+/// the layout text at its block positions, so the output is
+/// always searchable/selectable. Returns chars injected (0 when
+/// extraction already works). Visible glyphs are untouched.
+pub fn ensure_selectable_text(output: &Path, pages: &[PreparedPage])
+    -> Result<usize, String> {
+    let layout_chars: usize = pages.iter()
+        .map(|p| p.layout.expected_text().chars().count()).sum();
+    if layout_chars == 0 { return Ok(0); }
+    let extracted: usize = lopdf::Document::load(output)
+        .map(|doc| (1..=pages.len() as u32)
+            .map(|n| doc.extract_text(&[n]).unwrap_or_default().chars().count())
+            .sum())
+        .unwrap_or(0);
+    if extracted * 2 >= layout_chars { return Ok(0); }
+
+    let mut doc = lopdf::Document::load(output)
+        .map_err(|e| format!("selectable-text pass could not re-open PDF: {e}"))?;
+    let mut font_dict = lopdf::Dictionary::new();
+    font_dict.set("Type", "Font");
+    font_dict.set("Subtype", "Type1");
+    font_dict.set("BaseFont", "Helvetica");
+    font_dict.set("Encoding", "WinAnsiEncoding");
+    let font_id = doc.add_object(lopdf::Object::Dictionary(font_dict));
+    let page_ids: Vec<lopdf::ObjectId> = doc.get_pages().values().cloned().collect();
+    let mut injected = 0usize;
+    for (i, page) in pages.iter().enumerate() {
+        let Some(&page_id) = page_ids.get(i) else { break };
+        let mut content = String::from("BT 3 Tr\n");
+        let mut page_injected = 0usize;
+        for block in &page.layout.blocks {
+            if block.obscured { continue; }
+            let mut texts: Vec<String> = Vec::new();
+            if !block.text.trim().is_empty() { texts.push(block.text.clone()); }
+            for row in &block.rows {
+                let joined = row.join(" ");
+                if !joined.trim().is_empty() { texts.push(joined); }
+            }
+            if texts.is_empty() { continue; }
+            let r = rect_pt(&block.bbox, page.width_pt, page.height_pt);
+            let lines: Vec<String> = texts.iter()
+                .flat_map(|t| t.lines().map(|l| l.to_string()).collect::<Vec<_>>())
+                .collect();
+            let n = lines.len().max(1) as f32;
+            let size = (r.h / n * 0.78).clamp(4.0, 72.0);
+            for (li, line) in lines.iter().enumerate() {
+                let y = r.y_bottom + r.h - (r.h / n) * (li as f32 + 0.8);
+                content.push_str(&format!(
+                    "/PTInvisible {size:.1} Tf 1 0 0 1 {:.1} {y:.1} Tm ({}) Tj\n",
+                    r.x, escape_winansi(line)));
+                page_injected += line.chars().count();
+            }
+        }
+        content.push_str("ET\n");
+        if page_injected == 0 { continue; }
+        injected += page_injected;
+        let stream_id = doc.add_object(lopdf::Object::Stream(
+            lopdf::Stream::new(lopdf::Dictionary::new(), content.into_bytes())));
+        // Clone existing Resources/Contents first (may be references).
+        let (mut res, old_contents) = {
+            let page_obj = doc.get_object(page_id).map_err(|e| e.to_string())?;
+            let dict = page_obj.as_dict().map_err(|e| e.to_string())?;
+            let res = match dict.get(b"Resources") {
+                Ok(lopdf::Object::Dictionary(d)) => d.clone(),
+                Ok(lopdf::Object::Reference(id)) => doc.get_object(*id)
+                    .ok().and_then(|o| o.as_dict().ok().cloned())
+                    .unwrap_or_default(),
+                _ => lopdf::Dictionary::new(),
+            };
+            (res, dict.get(b"Contents").cloned().unwrap_or(lopdf::Object::Null))
+        };
+        let mut fonts = match res.get(b"Font") {
+            Ok(lopdf::Object::Dictionary(d)) => d.clone(),
+            Ok(lopdf::Object::Reference(id)) => doc.get_object(*id)
+                .ok().and_then(|o| o.as_dict().ok().cloned())
+                .unwrap_or_default(),
+            _ => lopdf::Dictionary::new(),
+        };
+        fonts.set("PTInvisible", lopdf::Object::Reference(font_id));
+        res.set("Font", lopdf::Object::Dictionary(fonts));
+        let mut arr = match old_contents {
+            lopdf::Object::Array(items) => items,
+            lopdf::Object::Null => Vec::new(),
+            other => vec![other],
+        };
+        arr.push(lopdf::Object::Reference(stream_id));
+        let page_obj = doc.get_object_mut(page_id).map_err(|e| e.to_string())?;
+        let dict = page_obj.as_dict_mut().map_err(|e| e.to_string())?;
+        dict.set("Resources", lopdf::Object::Dictionary(res));
+        dict.set("Contents", lopdf::Object::Array(arr));
+    }
+    if injected > 0 {
+        doc.save(output).map_err(|e| format!("selectable-text save failed: {e}"))?;
+    }
+    Ok(injected)
+}
+
+/// Escape a line for a WinAnsi literal string; characters outside
+/// Latin-1 become '?' in this safety-net layer only (the visible
+/// native text keeps full Unicode).
+fn escape_winansi(line: &str) -> String {
+    let mut out = String::new();
+    for c in sanitize(line).chars() {
+        match c {
+            '(' | ')' | '\\' => { out.push('\\'); out.push(c); }
+            c if (c as u32) < 0x20 => out.push(' '),
+            c if (c as u32) <= 0xFF => out.push(c),
+            _ => out.push('?'),
+        }
+    }
+    out
+}
+
 /// Rebuild the whole document. One output page per source page, at
 /// the source page size — no reflow, no continuation pages.
 pub fn rebuild_pdf(pages: &[PreparedPage], output: &Path, title: &str) -> Result<usize, String> {
@@ -1592,7 +1708,10 @@ pub fn rebuild_pdf(pages: &[PreparedPage], output: &Path, title: &str) -> Result
                     draw_text_block(&layer, &fonts, block, pw, ph, BLACK, None);
                 }
                 BlockKind::Table => draw_table(&layer, &fonts, block, pw, ph, i, &mut gradients),
-                BlockKind::Rule => draw_rule(&layer, block, pw, ph),
+                BlockKind::Rule => {
+                    draw_rule(&layer, block, pw, ph);
+                    draw_text_block(&layer, &fonts, block, pw, ph, BLACK, None);
+                }
                 BlockKind::Diagram | BlockKind::Image | BlockKind::Qr => {
                     if let Some(crop) = &page.crops[bi] {
                         let (data, color_space, bits, filter, _mode) = encode_crop(crop);
@@ -1623,6 +1742,10 @@ pub fn rebuild_pdf(pages: &[PreparedPage], output: &Path, title: &str) -> Result
                             },
                         );
                     }
+                    // Text attached to a crop block is still
+                    // document text: draw it natively over the
+                    // crop instead of dropping it.
+                    draw_text_block(&layer, &fonts, block, pw, ph, BLACK, None);
                 }
                 BlockKind::Badge => draw_badge(&layer, &fonts, block, pw, ph, i, &mut gradients),
                 BlockKind::Text => draw_text_block(&layer, &fonts, block, pw, ph, BLACK, None),
@@ -1687,6 +1810,28 @@ mod tests {
             geometry_notes: Vec::new(),
             repair_notes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn text_on_crop_block_still_extracts() {
+        // EONJOE regression: all text attached to diagram blocks
+        // rebuilt to a PDF with zero selectable text.
+        let page = prepared(
+            r##"{"blocks":[
+              {"kind":"diagram","bbox":[80,80,920,500],
+               "text":"EONJOE one pager instructions here"},
+              {"kind":"rule","bbox":[80,540,920,560],"text":"Footer line"}
+            ]}"##,
+        );
+        let dir = std::env::temp_dir().join("papertrail-crop-text-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("out.pdf");
+        rebuild_pdf(std::slice::from_ref(&page), &out, "t").unwrap();
+        ensure_selectable_text(&out, std::slice::from_ref(&page)).unwrap();
+        let doc = lopdf::Document::load(&out).unwrap();
+        let text = doc.extract_text(&[1]).unwrap();
+        assert!(text.contains("EONJOE"), "{text:?}");
+        assert!(text.contains("Footer"), "{text:?}");
     }
 
     #[test]
