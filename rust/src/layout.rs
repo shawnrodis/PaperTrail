@@ -1039,8 +1039,12 @@ pub fn vision_prompt_preset(
          add \"line_width_pt\" if thick.\n\
          - box: a bordered rectangle/panel. Contents inside it are their own \
          blocks. Add \"fill\" and \"stroke\" colours if not white/black.\n\
-         - section_bar: a filled header band. \"text\" is the band's title, \
-         \"fill\" the band colour, \"color\" the title colour.\n\
+         - section_bar: ONLY a visibly filled (solid colour) header band; \
+         \"text\" is the band's short title, \"fill\" the band colour, \
+         \"color\" the title colour. A logo header, a heading on white, \
+         and a body paragraph are NEVER section_bars. Side-by-side column \
+         headings in separate bands are separate section_bars, each bbox \
+         hugging its own column band only, never full page width.\n\
          - badge: ONLY a small filled pill/circle/square marker (a part \
          letter, step number; under ~5% of page width). \"text\" is its \
          short label, \"fill\" its colour. Seals, stamps, logos, icons and \
@@ -1055,7 +1059,11 @@ pub fn vision_prompt_preset(
          specification lists, contents pages); never invent rules.\n\n\
          Rules:\n\
          - Cover EVERYTHING visible: headers, footers, page numbers, warnings, \
-         small print. Nothing may be left out.\n\
+         small print. Nothing may be left out. A blank or nearly blank page \
+         (only scan edges) returns an empty blocks list — never invent a contents \
+         page or any other content for it. Multi-column pages: one block per \
+         column element with that column's bbox; never stack full-width \
+         blocks down the page as a template.\n\
          - Never merge separate columns or distant elements into one block.\n\
          - If any part is cut off, faded, covered, or illegible, still emit the \
          block with its bbox and \"obscured\": true and \"text\": \"\". NEVER guess \

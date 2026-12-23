@@ -1619,7 +1619,23 @@ fn coverage_completion(layout: &mut PageLayout, img: &RgbImage,
     }
     additions.sort_by_key(|a| std::cmp::Reverse(a.0));
     let template = layout.blocks.first().cloned();
+    let existing_boxes: Vec<BBox> = layout.blocks.iter()
+        .filter(|b| b.kind != BlockKind::Box)
+        .map(|b| b.bbox).collect();
     for (count, bbox) in additions.into_iter().take(10) {
+        // A coverage bbox mostly covered by existing blocks
+        // would duplicate content already drawn (miniature
+        // duplicate text columns); the unclaimed ink inside
+        // it is the gaps between those blocks, not a drop.
+        let covered_frac: f32 = existing_boxes.iter()
+            .map(|b| bbox.intersection_area(b)).sum::<f32>()
+            / bbox.area().max(f32::EPSILON);
+        if covered_frac > 0.6 {
+            notes.push(format!(
+                "ink-snap: coverage crop [{:.3},{:.3},{:.3},{:.3}] skipped ({:.0}% already covered by existing blocks)",
+                bbox.x0, bbox.y0, bbox.x1, bbox.y1, covered_frac * 100.0));
+            continue;
+        }
         let Some(mut block) = template.clone() else { break };
         let padded = BBox {
             x0: (bbox.x0 - 0.004).max(0.0),
@@ -1656,12 +1672,66 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
     let mut notes = Vec::new();
     if img.width() < 50 || img.height() < 50 { return notes; }
 
+    // Blank-page hallucination guard: a nearly blank scan
+    // (only edge artefacts) made the model invent a whole
+    // CONTENTS page. If the interior has almost no ink and
+    // no text-line bands, the layout cannot be real —
+    // output a blank page, never invented content.
+    {
+        let (iw, ih) = (img.width(), img.height());
+        let (x_lo, x_hi) = ((iw as f32 * 0.02) as u32, (iw as f32 * 0.98) as u32);
+        let (mut ink, mut total) = (0u64, 0u64);
+        let mut text_bands = 0usize;
+        let mut band_start: Option<u32> = None;
+        let mut last_text_row = 0u32;
+        let mut y = 0u32;
+        while y < ih {
+            let (mut row_ink, mut row_total) = (0u32, 0u32);
+            let mut x = x_lo;
+            while x < x_hi {
+                row_total += 1;
+                if is_ink_any(img.get_pixel(x, y).0) { row_ink += 1; }
+                x += 2;
+            }
+            ink += row_ink as u64;
+            total += row_total as u64;
+            let frac = row_ink as f32 / row_total.max(1) as f32;
+            if (0.008..0.65).contains(&frac) {
+                if band_start.is_none() { band_start = Some(y); }
+                last_text_row = y;
+            } else if let Some(start) = band_start {
+                if y - last_text_row > 4 {
+                    if (last_text_row - start) as f32 / ih as f32 >= 0.006 {
+                        text_bands += 1;
+                    }
+                    band_start = None;
+                }
+            }
+            y += 2;
+        }
+        if let Some(start) = band_start {
+            if (last_text_row - start) as f32 / ih as f32 >= 0.006 {
+                text_bands += 1;
+            }
+        }
+        let inner_ink = ink as f32 / total.max(1) as f32;
+        let layout_chars: usize = layout.blocks.iter()
+            .map(|b| b.text.chars().count()).sum();
+        if layout_chars > 60 && inner_ink < 0.01 && text_bands < 2 {
+            notes.push(format!(
+                "ink-snap: blank page (interior ink {:.3}, {text_bands} text band(s)) but layout claimed {layout_chars} chars; invented layout dropped, page left blank",
+                inner_ink));
+            layout.blocks.clear();
+            return notes;
+        }
+    }
+
     // Section bars: filled colour bands, assigned in order.
     // Side-by-side bars share rows, so each colour band is
     // split into x segments by column projection within it.
     let mut bar_bands: Vec<Band> = Vec::new();
     for band in row_bands(img, 0.0, 1.0, is_coloured, 0.18, 0.002) {
-        if !(0.02..=0.14).contains(&(band.y1 - band.y0)) { continue; }
+        if !(0.008..=0.14).contains(&(band.y1 - band.y0)) { continue; }
         let (w, h) = (img.width(), img.height());
         let (y_lo, y_hi) = ((band.y0 * h as f32) as u32,
                             ((band.y1 * h as f32) as u32).min(h));
@@ -1682,12 +1752,12 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
             while x < w {
                 if col_hit(x) { gap = 0; } else {
                     gap += 2;
-                    if gap > w / 50 { break; }
+                    if gap > (w / 120).max(4) { break; }
                 }
                 x += 2;
             }
             let end = x.saturating_sub(gap);
-            if (end - start) as f32 / w as f32 > 0.18 {
+            if (end - start) as f32 / w as f32 > 0.12 {
                 bar_bands.push(Band {
                     y0: band.y0, y1: band.y1,
                     x0: start as f32 / w as f32,
@@ -1696,24 +1766,202 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
             }
         }
     }
+    // A wide continuous strip can carry several column titles
+    // (three languages on one navy band). Split it at the
+    // light-glyph clusters so each title gets its own segment;
+    // unmatched clusters later become coverage crops.
+    {
+        let mut split_bands: Vec<Band> = Vec::new();
+        for band in bar_bands.into_iter() {
+            if band.x1 - band.x0 <= 0.5 {
+                split_bands.push(band);
+                continue;
+            }
+            let (iw, ih) = (img.width() as f32, img.height() as f32);
+            let (y_lo, y_hi) = ((band.y0 * ih) as u32,
+                                ((band.y1 * ih) as u32).min(img.height()));
+            let mut clusters: Vec<(f32, f32)> = Vec::new();
+            let mut start: Option<u32> = None;
+            let mut last = 0u32;
+            let mut gap = 0u32;
+            for x in 0..img.width() {
+                let (mut light, mut total) = (0u32, 0u32);
+                let mut y = y_lo;
+                while y < y_hi {
+                    total += 1;
+                    if lum(img.get_pixel(x, y).0) > 190 { light += 1; }
+                    y += 2;
+                }
+                if total > 0 && light as f32 / total as f32 > 0.15 {
+                    if start.is_none() { start = Some(x); }
+                    gap = 0;
+                    last = x;
+                } else if start.is_some() {
+                    gap += 1;
+                    if gap as f32 > iw * 0.025 {
+                        clusters.push((start.unwrap() as f32 / iw,
+                                       last as f32 / iw));
+                        start = None;
+                    }
+                }
+            }
+            if let Some(st) = start {
+                clusters.push((st as f32 / iw, last as f32 / iw));
+            }
+            clusters.retain(|(a, b)| b - a > 0.03
+                && !((*a < 0.01 || *b > 0.99) && b - a < 0.06));
+            if clusters.len() < 2 {
+                split_bands.push(band);
+                continue;
+            }
+            for (ci, (a, b)) in clusters.iter().enumerate() {
+                let x0 = if ci == 0 { band.x0 }
+                    else { (clusters[ci - 1].1 + a) / 2.0 };
+                let x1 = if ci + 1 == clusters.len() { band.x1 }
+                    else { (b + clusters[ci + 1].0) / 2.0 };
+                split_bands.push(Band { y0: band.y0, y1: band.y1, x0, x1 });
+            }
+        }
+        bar_bands = split_bands;
+    }
     let bar_idx: Vec<usize> = layout.blocks.iter().enumerate()
         .filter(|(_, b)| b.kind == BlockKind::SectionBar)
         .map(|(i, _)| i).collect();
-    if !bar_bands.is_empty() && bar_bands.len() >= bar_idx.len() {
-        // Pair each bar with the nearest band by centre distance.
-        let mut used = vec![false; bar_bands.len()];
-        for &bi in &bar_idx {
-            let c = layout.blocks[bi].bbox;
-            let (cx, cy) = ((c.x0 + c.x1) / 2.0, (c.y0 + c.y1) / 2.0);
-            let best = bar_bands.iter().enumerate()
-                .filter(|(i, _)| !used[*i])
-                .min_by_key(|(_, b)| {
-                    let d = ((b.x0 + b.x1) / 2.0 - cx).powi(2)
-                        + ((b.y0 + b.y1) / 2.0 - cy).powi(2);
-                    (d * 1e6) as i64
-                });
-            if let Some((i, b)) = best {
-                used[i] = true;
+    // A section_bar is only a bar if a real filled band backs
+    // it. The model sometimes emits a stacked full-width
+    // template of bars (logo header, three column titles,
+    // body paragraphs) — with more bars than real bands the
+    // old all-or-nothing snap did nothing and giant navy
+    // slabs covered the page. Now: long-text bars demote to
+    // text outright; remaining bars align to real band
+    // segments in reading order (sequence alignment, skips
+    // allowed); unmatched invented bars demote to text so
+    // text ink-snap places them on real ink. A tight model
+    // bbox with no coloured band (e.g. a black bar) is kept.
+    let demote_bar = |layout: &mut PageLayout, notes: &mut Vec<String>,
+                          bi: usize, why: &str| {
+        let b = &mut layout.blocks[bi];
+        b.kind = BlockKind::Text;
+        b.fill = None;
+        b.fill2 = None;
+        b.gradient_stops = Vec::new();
+        b.shape = None;
+        b.font_size_pt = None;
+        if is_near_white(b.color) { b.color = None; }
+        notes.push(format!(
+            "ink-snap: section_bar {bi} demoted to text ({why})"));
+    };
+    let mut bar_candidates: Vec<usize> = Vec::new();
+    for &bi in &bar_idx {
+        let chars = layout.blocks[bi].text.trim().chars().count();
+        if chars > 60 {
+            demote_bar(layout, &mut notes, bi,
+                       "title too long for a filled band; body/heading text");
+        } else {
+            bar_candidates.push(bi);
+        }
+    }
+    // Light-glyph width per band segment (title ink extent),
+    // for title-length fit in the alignment cost.
+    let seg_light_width: Vec<Option<f32>> = bar_bands.iter().map(|b| {
+        let (iw, ih) = (img.width() as f32, img.height() as f32);
+        let (x_lo, x_hi) = ((b.x0 * iw) as u32, ((b.x1 * iw) as u32).min(img.width()));
+        let (y_lo, y_hi) = ((b.y0 * ih) as u32, ((b.y1 * ih) as u32).min(img.height()));
+        let (mut mn, mut mx, mut light, mut total) = (u32::MAX, 0u32, 0u64, 0u64);
+        let mut y = y_lo;
+        while y < y_hi {
+            let mut x = x_lo;
+            while x < x_hi {
+                total += 1;
+                if lum(img.get_pixel(x, y).0) > 190 {
+                    light += 1;
+                    mn = mn.min(x); mx = mx.max(x);
+                }
+                x += 2;
+            }
+            y += 2;
+        }
+        if total == 0 || light as f32 / total as f32 > 0.55 || mx <= mn {
+            None
+        } else {
+            Some((mx - mn) as f32 / iw)
+        }
+    }).collect();
+    let match_cost = |bi: usize, si: usize| -> Option<f32> {
+        let c = layout.blocks[bi].bbox;
+        let b = &bar_bands[si];
+        let dy = ((c.y0 + c.y1) / 2.0 - (b.y0 + b.y1) / 2.0).abs();
+        if dy > 0.22 { return None; }
+        let dx = ((c.x0 + c.x1) / 2.0 - (b.x0 + b.x1) / 2.0).abs();
+        let mut cost = dy * 1.5 + dx * 0.3;
+        if let Some(light_w) = seg_light_width[si] {
+            let chars = layout.blocks[bi].text.trim().chars().count().max(1) as f32;
+            let char_w = (b.y1 - b.y0) * page_h_pt * 0.62 * 0.52
+                / page_w_pt.max(1.0);
+            if char_w > 0.0 {
+                let ratio = light_w / (chars * char_w);
+                cost += (0.7 * ratio.max(0.05).ln().abs()).min(1.5);
+            }
+        }
+        Some(cost)
+    };
+    let (nb, ns) = (bar_candidates.len(), bar_bands.len());
+    let inf = f32::INFINITY;
+    let mut dp = vec![vec![inf; ns + 1]; nb + 1];
+    // choice: 0 skip segment, 1 skip bar, 2 match.
+    let mut choice = vec![vec![0u8; ns + 1]; nb + 1];
+    dp[0][0] = 0.0;
+    for i in 0..=nb {
+        for j in 0..=ns {
+            if i == 0 && j == 0 { continue; }
+            let mut best = inf;
+            let mut best_choice = 0u8;
+            if j > 0 && dp[i][j - 1] + 0.10 < best {
+                best = dp[i][j - 1] + 0.10;
+                best_choice = 0;
+            }
+            if i > 0 && dp[i - 1][j] + 0.55 < best {
+                best = dp[i - 1][j] + 0.55;
+                best_choice = 1;
+            }
+            if i > 0 && j > 0 {
+                if let Some(mc) = match_cost(bar_candidates[i - 1], j - 1) {
+                    if dp[i - 1][j - 1] + mc < best {
+                        best = dp[i - 1][j - 1] + mc;
+                        best_choice = 2;
+                    }
+                }
+            }
+            dp[i][j] = best;
+            choice[i][j] = best_choice;
+        }
+    }
+    let mut bar_pairs: Vec<(usize, usize)> = Vec::new();
+    let (mut i, mut j) = (nb, ns);
+    while i > 0 || j > 0 {
+        match choice[i][j] {
+            2 => { bar_pairs.push((bar_candidates[i - 1], j - 1)); i -= 1; j -= 1; }
+            1 => { i -= 1; }
+            _ => { j -= 1; }
+        }
+    }
+    bar_pairs.reverse();
+    let matched: std::collections::HashSet<usize> =
+        bar_pairs.iter().map(|(bi, _)| *bi).collect();
+    for &bi in &bar_candidates {
+        if matched.contains(&bi) { continue; }
+        let c = layout.blocks[bi].bbox;
+        let invented = c.width() > 0.9 || c.height() > 0.14
+            || !bar_bands.is_empty();
+        if invented {
+            demote_bar(layout, &mut notes, bi,
+                       "no filled band in source backs it");
+        }
+    }
+    {
+        for &(bi, si) in &bar_pairs {
+            let b = &bar_bands[si];
+            {
                 let old = layout.blocks[bi].bbox;
                 layout.blocks[bi].bbox = BBox { x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 };
                 if (old.x0 - b.x0).abs() > 0.02 || (old.y0 - b.y0).abs() > 0.02 {
@@ -3428,7 +3676,12 @@ mod snap_real {
     fn uniform_body_and_paired_bar_title_sizes() {
         // Bundle 49f69f6c: per-line font estimates varied
         // (9.8..12.3pt body), paired ribbon titles differed.
-        let img = RgbImage::from_pixel(1200, 800, image::Rgb([255, 255, 255]));
+        let mut img = RgbImage::from_pixel(1200, 800, image::Rgb([255, 255, 255]));
+        for i in 0..12u32 {
+            for y in (200 + i * 40)..(220 + i * 40) {
+                for x in 100..1100 { img.put_pixel(x, y, image::Rgb([0, 0, 0])); }
+            }
+        }
         let mut l = parse_layout(r##"{"blocks":[
           {"kind":"section_bar","bbox":[48,31,461,125],"text":"Instructions for Use","shape":"ribbon","fill":"#8cb727"},
           {"kind":"section_bar","bbox":[545,31,957,125],"text":"EONJOE Product Warranty Card","shape":"ribbon","fill":"#89b627"},
@@ -3452,5 +3705,91 @@ mod snap_real {
             "paired titles share size: {bars:?}");
         assert!(notes.iter().any(|n| n.contains("normalized")),
             "normalization logged: {notes:?}");
+    }
+
+    #[test]
+    fn template_bars_align_to_real_bands_and_demote_rest() {
+        // Soft-Tex bundle e3fd6467: model emitted stacked
+        // full-width bars (logo, 3 column titles, body) over
+        // three thin navy column strips. Titles must snap to
+        // their strips; logo/body demote to text.
+        let mut img = RgbImage::from_pixel(1200, 1600, image::Rgb([255, 255, 255]));
+        let navy = image::Rgb([5, 47, 101]);
+        let black = image::Rgb([0, 0, 0]);
+        let white = image::Rgb([255, 255, 255]);
+        let rect = |img: &mut RgbImage, x0: u32, y0: u32, x1: u32, y1: u32, c: image::Rgb<u8>| {
+            for y in y0..y1 { for x in x0..x1 { img.put_pixel(x, y, c); } }
+        };
+        // Logo ink top-left, address lines top-right.
+        rect(&mut img, 20, 20, 300, 70, black);
+        for i in 0..3u32 { rect(&mut img, 700, 25 + i * 18, 1150, 35 + i * 18, black); }
+        // Three navy strips with light title glyphs.
+        for (x0, x1, glyph_w) in [(10u32, 390u32, 330u32), (410, 790, 340), (810, 1190, 300)] {
+            rect(&mut img, x0, 140, x1, 168, navy);
+            // Title glyph strokes (not a solid white block).
+            let mut gx = x0 + 20;
+            while gx < x0 + 20 + glyph_w {
+                rect(&mut img, gx, 148, gx + 6, 160, white);
+                gx += 13;
+            }
+        }
+        // Body text lines in three columns.
+        for col in 0..3u32 {
+            for i in 0..10u32 {
+                rect(&mut img, 20 + col * 400, 220 + i * 26,
+                     380 + col * 400, 234 + i * 26, black);
+            }
+        }
+        let mut l = parse_layout(r##"{"blocks":[
+          {"kind":"section_bar","bbox":[0,0,1000,100],"text":"SOFT-TEX","fill":"#052f65","color":"#ffffff"},
+          {"kind":"section_bar","bbox":[0,100,1000,150],"text":"MANUFACTURER WARRANTY CARD","fill":"#052f65","color":"#ffffff"},
+          {"kind":"section_bar","bbox":[0,150,1000,200],"text":"TARJETA DE GARANTIA DEL FABRICANTE","fill":"#052f65","color":"#ffffff"},
+          {"kind":"section_bar","bbox":[0,200,1000,250],"text":"CARTE DE GARANTIE DU FABRICANT","fill":"#052f65","color":"#ffffff"},
+          {"kind":"section_bar","bbox":[0,250,1000,450],"text":"LIMITED WARRANTY COVERAGE: this limited warranty covers any manufacturing defect that is present prior to the time of use and any abnormal deterioration","fill":"#052f65","color":"#ffffff"}
+        ]}"##).unwrap();
+        let notes = snap_layout_to_ink(&mut l, &img, 598.0, 790.0);
+        assert_eq!(l.blocks[0].kind, BlockKind::Text, "logo demoted: {notes:?}");
+        assert_eq!(l.blocks[4].kind, BlockKind::Text, "body demoted");
+        for (i, expect_x) in [(1usize, 0.0f32), (2, 0.34), (3, 0.67)] {
+            assert_eq!(l.blocks[i].kind, BlockKind::SectionBar, "title {i} stays bar: {notes:?}");
+            assert!((l.blocks[i].bbox.x0 - expect_x).abs() < 0.04,
+                "title {i} snapped to its strip: {:?} {notes:?}", l.blocks[i].bbox);
+            assert!(l.blocks[i].bbox.height() < 0.03,
+                "title {i} thin strip: {:?}", l.blocks[i].bbox);
+        }
+    }
+
+    #[test]
+    fn blank_page_hallucination_dropped() {
+        // Soft-Tex page 4: blank scan, model invented CONTENTS.
+        let mut img = RgbImage::from_pixel(1200, 1600, image::Rgb([255, 255, 255]));
+        let black = image::Rgb([0, 0, 0]);
+        for x in 0..1200 { img.put_pixel(x, 0, black); img.put_pixel(x, 1, black); }
+        let mut l = parse_layout(r##"{"blocks":[
+          {"kind":"section_bar","bbox":[0,0,1000,100],"text":"CONTENTS","fill":"#0000ff","color":"#ffffff"},
+          {"kind":"text","bbox":[0,100,1000,150],"text":"1. INTRODUCTION"},
+          {"kind":"text","bbox":[0,150,1000,200],"text":"2. OVERVIEW AND INSTALLATION"},
+          {"kind":"text","bbox":[0,200,1000,250],"text":"3. SYSTEM REQUIREMENTS GUIDE"}
+        ]}"##).unwrap();
+        let notes = snap_layout_to_ink(&mut l, &img, 598.0, 790.0);
+        assert!(l.blocks.is_empty(), "invented layout dropped: {notes:?}");
+        assert!(notes.iter().any(|n| n.contains("blank page")));
+    }
+
+    #[test]
+    fn tight_black_bar_without_coloured_band_kept() {
+        let mut img = RgbImage::from_pixel(1200, 1600, image::Rgb([255, 255, 255]));
+        let black = image::Rgb([0, 0, 0]);
+        for y in 140..168 { for x in 10..600 { img.put_pixel(x, y, black); } }
+        for i in 0..6u32 {
+            for y in (220 + i * 26)..(234 + i * 26) {
+                for x in 20..700 { img.put_pixel(x, y, black); }
+            }
+        }
+        let mut l = parse_layout(r##"{"blocks":[
+          {"kind":"section_bar","bbox":[8,87,500,105],"text":"PARTS LIST","fill":"#000000","color":"#ffffff"}
+        ]}"##).unwrap();
+        snap_layout_to_ink(&mut l, &img, 598.0, 790.0);
+        assert_eq!(l.blocks[0].kind, BlockKind::SectionBar);
     }
 }

@@ -148,6 +148,9 @@ impl PageVerification {
             + self.extra_ink_cells as f32 * 0.5
             + (1.0 - self.text_token_recall) * 50.0
             + self.overlaps.len() as f32 * 10.0
+            + if self.ink_ratio > 0.0 {
+                self.ink_ratio.ln().abs() * 20.0
+            } else { 0.0 }
     }
     pub fn needs_retry(&self) -> Option<String> {
         if self.ink_grid_mae > 0.18 {
@@ -161,6 +164,17 @@ impl PageVerification {
         }
         if self.overlaps.len() >= 2 {
             return Some(format!("{} text overlaps", self.overlaps.len()));
+        }
+        // Invented content on a sparse/blank page has low MAE
+        // (most cells are white in both) but a wild ink ratio
+        // and many extra-ink cells — that shipped a hallucinated
+        // CONTENTS page as "accept" once.
+        if self.extra_ink_cells > 24 {
+            return Some(format!("{} extra-ink cells", self.extra_ink_cells));
+        }
+        if self.source_ink_fraction > 0.002
+            && !(0.4..=1.8).contains(&self.ink_ratio) {
+            return Some(format!("ink ratio {:.2} outside 0.4-1.8", self.ink_ratio));
         }
         None
     }
