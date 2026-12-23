@@ -586,6 +586,11 @@ class _HomePageState extends State<HomePage>
   // content (not the viewport), so Capture all saves one tall PNG
   // per tab. See _captureAllTabs.
   final List<GlobalKey> _tabShotKeys = [GlobalKey(), GlobalKey(), GlobalKey()];
+  // The app header (title + tab pills) lives in the AppBar, outside
+  // every tab's boundary, so Capture all renders it separately and
+  // composites it on top of each tall tab image — otherwise the
+  // screenshots have no header/tabs at all.
+  final GlobalKey _headerShotKey = GlobalKey();
   final List<ScrollController> _tabScrolls = [
     ScrollController(),
     ScrollController(),
@@ -1898,7 +1903,34 @@ class _HomePageState extends State<HomePage>
         final boundary = _tabShotKeys[i].currentContext?.findRenderObject()
             as RenderRepaintBoundary?;
         if (boundary == null) continue;
-        final image = await boundary.toImage(pixelRatio: 2.0);
+        final tabImage = await boundary.toImage(pixelRatio: 2.0);
+        // Composite the real header (title + tab pills, with this
+        // tab selected) above the full scrolling tab content.
+        var image = tabImage;
+        final headerBoundary = _headerShotKey.currentContext
+            ?.findRenderObject() as RenderRepaintBoundary?;
+        if (headerBoundary != null) {
+          final headerImage = await headerBoundary.toImage(pixelRatio: 2.0);
+          final width = tabImage.width > headerImage.width
+              ? tabImage.width
+              : headerImage.width;
+          final recorder = ui.PictureRecorder();
+          final canvas = ui.Canvas(recorder);
+          canvas.drawRect(
+              ui.Rect.fromLTWH(0, 0, width.toDouble(),
+                  (headerImage.height + tabImage.height).toDouble()),
+              ui.Paint()..color = navyBg);
+          canvas.drawImage(headerImage, ui.Offset.zero, ui.Paint());
+          canvas.drawImage(tabImage,
+              ui.Offset(0, headerImage.height.toDouble()), ui.Paint());
+          image = await recorder
+              .endRecording()
+              .toImage(width, headerImage.height + tabImage.height);
+          headerImage.dispose();
+          tabImage.dispose();
+        }
+        diag.log('capture all: ${names[i]} ${image.width}x${image.height} '
+            '(header included)');
         final data = await image.toByteData(format: ui.ImageByteFormat.png);
         if (data == null) continue;
         await File(p.join(dir.path, names[i]))
@@ -1937,22 +1969,31 @@ class _HomePageState extends State<HomePage>
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('PaperTrail'),
-        bottom: PreferredSize(
-          preferredSize: const Size.fromHeight(40),
-          child: Center(
-            child: SizedBox(
-              width: 360,
-              child: TabBar(
-                controller: _tabs,
-                indicatorPadding:
-                    const EdgeInsets.symmetric(vertical: 5, horizontal: 5),
-                tabs: const [
-                  Tab(text: 'Convert'),
-                  Tab(text: 'Settings'),
-                  Tab(text: 'About'),
-                ],
+      appBar: PreferredSize(
+        // toolbarHeight (44) + tab strip (40); wrapped in a
+        // RepaintBoundary so Capture all can composite the real
+        // header on top of each tall tab screenshot.
+        preferredSize: const Size.fromHeight(84),
+        child: RepaintBoundary(
+          key: _headerShotKey,
+          child: AppBar(
+            title: const Text('PaperTrail'),
+            bottom: PreferredSize(
+              preferredSize: const Size.fromHeight(40),
+              child: Center(
+                child: SizedBox(
+                  width: 360,
+                  child: TabBar(
+                    controller: _tabs,
+                    indicatorPadding:
+                        const EdgeInsets.symmetric(vertical: 5, horizontal: 5),
+                    tabs: const [
+                      Tab(text: 'Convert'),
+                      Tab(text: 'Settings'),
+                      Tab(text: 'About'),
+                    ],
+                  ),
+                ),
               ),
             ),
           ),
@@ -3340,7 +3381,7 @@ class _HomePageState extends State<HomePage>
       ]),
       _sectionCard('Screenshots', Icons.photo_camera_outlined, [
         const Text(
-            'Capture all saves the full scrolling content of each '
+            'Capture all saves the header plus the full scrolling content of each '
             'tab (Convert, Settings, About) as one tall PNG per '
             'tab in your Downloads folder, overwriting previous '
             'captures.'),
