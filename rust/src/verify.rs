@@ -145,14 +145,21 @@ impl PageVerification {
     /// the page with flag context, never ship silently.
     pub fn score(&self) -> f32 {
         self.ink_grid_mae * 100.0 + self.missing_ink_cells as f32
-            + self.extra_ink_cells as f32 * 0.5
+            + self.extra_ink_cells as f32 * 1.0
             + (1.0 - self.text_token_recall) * 50.0
-            + self.overlaps.len() as f32 * 10.0
+            + self.overlaps.len() as f32 * 25.0
             + if self.ink_ratio > 0.0 {
                 self.ink_ratio.ln().abs() * 20.0
             } else { 0.0 }
     }
     pub fn needs_retry(&self) -> Option<String> {
+        // A blank scan rebuilt blank is correct, not a failure:
+        // ink ratio 0 on it triggered a retry that salvaged a
+        // full-page crop of nothing (bundle e1c99082 page 4).
+        if self.source_ink_fraction < 0.01
+            && self.output_ink_fraction < 0.002 {
+            return None;
+        }
         if self.ink_grid_mae > 0.18 {
             return Some(format!("ink grid MAE {:.3} > 0.18", self.ink_grid_mae));
         }
@@ -397,5 +404,17 @@ mod tests {
         assert!(v.missing_ink_cells > 24);
         assert!(v.text_token_recall < 0.92);
         assert!(!v.warnings.is_empty());
+    }
+
+    #[test]
+    fn blank_page_rebuilt_blank_needs_no_retry() {
+        let v = PageVerification {
+            source_ink_fraction: 0.006,
+            output_ink_fraction: 0.0,
+            ink_ratio: 0.0,
+            missing_ink_cells: 21,
+            ..Default::default()
+        };
+        assert!(v.needs_retry().is_none());
     }
 }

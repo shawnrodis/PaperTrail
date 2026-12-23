@@ -1064,7 +1064,11 @@ pub fn vision_prompt_preset(
          page or any other content for it. Multi-column pages: one block per \
          column element with that column's bbox; never stack full-width \
          blocks down the page as a template.\n\
-         - Never merge separate columns or distant elements into one block.\n\
+         - Never merge separate columns or distant elements into one block. \
+         On a multi-column or multi-language page, count the columns first, \
+         then transcribe EVERY column in full, one column at a time, each \
+         block's bbox inside its own column; never combine the columns' \
+         text into one block and never skip a column.\n\
          - If any part is cut off, faded, covered, or illegible, still emit the \
          block with its bbox and \"obscured\": true and \"text\": \"\". NEVER guess \
          or invent text you cannot actually read.\n\

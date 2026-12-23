@@ -723,6 +723,111 @@ fn line_positions(img: &RgbImage, vertical: bool, min_frac: f32) -> Vec<f32> {
     out
 }
 
+
+/// Column regions from boundary x positions (0..1): valid only
+/// when every resulting column is a plausible text column.
+fn regions_from_boundaries(bounds: &[f32]) -> Option<Vec<BBox>> {
+    if bounds.is_empty() || bounds.len() > 3 { return None; }
+    let mut edges = vec![0.0f32];
+    edges.extend_from_slice(bounds);
+    edges.push(1.0);
+    let regions: Vec<BBox> = edges.windows(2).map(|w| BBox {
+        x0: w[0], y0: 0.0, x1: w[1], y1: 1.0,
+    }).collect();
+    if regions.iter().all(|r| (0.16..=0.60).contains(&r.width())) {
+        Some(regions)
+    } else { None }
+}
+
+/// Multi-column page detection (Soft-Tex trilingual card,
+/// bundle e1c99082): three text columns separated by printed
+/// divider/panel borders, so there is no empty gutter to find
+/// and the old widest-gutter split made two regions — one
+/// holding two columns, whose line segments merged across the
+/// divider and every paragraph stretched full width,
+/// overlapping its neighbours. Columns come from, in order:
+/// long vertical divider lines in the source ink; a narrow
+/// panel tiled across the page (its width is one column);
+/// side-by-side snapped section bars; model text-block centre
+/// clusters (equal columns — model x is often compressed).
+fn column_regions(img: &RgbImage, layout: &PageLayout) -> Option<Vec<BBox>> {
+    let mut bounds: Vec<f32> = line_positions(img, true, 0.22)
+        .into_iter().filter(|x| (0.15..=0.85).contains(x)).collect();
+    bounds.dedup_by(|a, b| (*a - *b).abs() < 0.15);
+    if let Some(r) = regions_from_boundaries(&bounds) { return Some(r); }
+    // Narrow panel = one column; tile it across the page.
+    for b in layout.blocks.iter().filter(|b| b.kind == BlockKind::Box) {
+        let w = b.bbox.width();
+        if (0.20..=0.45).contains(&w) && b.bbox.area() > 0.04 {
+            let mut tiled = Vec::new();
+            let mut x = b.bbox.x0;
+            while x > 0.01 { x -= w; }
+            while x < 0.99 {
+                tiled.push(BBox { x0: x.max(0.0), y0: 0.0,
+                                  x1: (x + w).min(1.0), y1: 1.0 });
+                x += w;
+            }
+            if (2..=4).contains(&tiled.len())
+                && tiled.iter().all(|r| r.width() > 0.14) {
+                return Some(tiled);
+            }
+        }
+    }
+    // Side-by-side section bars mark the columns.
+    let mut bars: Vec<BBox> = layout.blocks.iter()
+        .filter(|b| b.kind == BlockKind::SectionBar
+            && (0.15..=0.60).contains(&b.bbox.width()))
+        .map(|b| b.bbox).collect();
+    bars.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+    bars.dedup_by(|a, b| ((a.x0 + a.x1) - (b.x0 + b.x1)).abs() < 0.30);
+    if bars.len() >= 2 {
+        let bounds: Vec<f32> = bars.windows(2)
+            .map(|w| (w[0].x1 + w[1].x0) / 2.0).collect();
+        if let Some(r) = regions_from_boundaries(&bounds) { return Some(r); }
+    }
+    // Model text centres cluster per column.
+    let mut centres: Vec<f32> = layout.blocks.iter()
+        .filter(|b| b.kind == BlockKind::Text && b.bbox.width() < 0.62
+            && !b.text.trim().is_empty())
+        .map(|b| (b.bbox.x0 + b.bbox.x1) / 2.0).collect();
+    centres.sort_by(|a, b| a.total_cmp(b));
+    let mut clusters: Vec<Vec<f32>> = Vec::new();
+    for c in centres {
+        match clusters.last_mut() {
+            Some(last) if c - *last.last().unwrap() < 0.12 => last.push(c),
+            _ => clusters.push(vec![c]),
+        }
+    }
+    let clusters: Vec<_> = clusters.into_iter()
+        .filter(|c| c.len() >= 3).collect();
+    if (2..=4).contains(&clusters.len()) {
+        let n = clusters.len() as f32;
+        let bounds: Vec<f32> = (1..clusters.len())
+            .map(|i| i as f32 / n).collect();
+        if let Some(r) = regions_from_boundaries(&bounds) { return Some(r); }
+    }
+    None
+}
+
+/// Column-major model order: a new group starts when a text
+/// block's y jumps back up (next column). Full-width template
+/// bboxes carry no column signal in their centre, but the
+/// group sequence does.
+fn text_column_groups(layout: &PageLayout, text_idx: &[usize])
+    -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut prev_y = f32::MIN;
+    for &bi in text_idx {
+        let y = layout.blocks[bi].bbox.y0;
+        if groups.is_empty() || y < prev_y - 0.05 {
+            groups.push(Vec::new());
+        }
+        groups.last_mut().unwrap().push(bi);
+        prev_y = y;
+    }
+    groups
+}
+
 /// Connected ink components (bbox + pixel count + coloured
 /// pixel count) on a 2x downsampled mask, largest first.
 fn ink_components(img: &RgbImage) -> Vec<(BBox, usize, usize)> {
@@ -1211,7 +1316,9 @@ fn text_segments_masked(img: &RgbImage, region: BBox,
         let band_h_pt = (by1 - by0) as f32 / ih * page_h_pt;
         if !(3.5..=34.0).contains(&band_h_pt) { continue; }
         let col_has = |x: u32| (by0..by1).step_by(2).any(|yy| candidate(x, yy));
-        let gap_px = (iw * 0.024) as u32;
+        // Column divider gap is ~0.02 of page width; a wider
+        // merge gap fused neighbouring columns into one segment.
+        let gap_px = (iw * 0.017) as u32;
         let mut x = x_lo;
         while x < x_hi {
             if !col_has(x) { x += 2; continue; }
@@ -2573,9 +2680,27 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
     // border hues cannot paint captions and headings.
     {
         // Regions: sizeable boxes (panels), else gutter columns.
-        let mut regions: Vec<BBox> = layout.blocks.iter()
+        // A narrow panel is one column of a multi-column page,
+        // not the whole text region: assigning every block to
+        // it (nearest-region fallback) snapped all columns into
+        // the middle one. Only full-width panels are regions;
+        // otherwise real columns win, then panels, then gutter.
+        let panel_regions: Vec<BBox> = layout.blocks.iter()
             .filter(|b| b.kind == BlockKind::Box && b.bbox.area() > 0.04)
             .map(|b| b.bbox).collect();
+        let panels_tile = panel_regions.len() >= 2
+            && panel_regions.iter().map(|r| r.width()).sum::<f32>() > 0.8;
+        let mut regions: Vec<BBox> =
+            if panels_tile
+                || panel_regions.iter().any(|r| r.width() > 0.45) {
+                panel_regions.clone()
+            } else if let Some(cols) = column_regions(img, layout) {
+                notes.push(format!(
+                    "ink-snap: {} text column(s) detected", cols.len()));
+                cols
+            } else {
+                panel_regions.clone()
+            };
         regions.sort_by(|a, b| a.x0.total_cmp(&b.x0).then(a.y0.total_cmp(&b.y0)));
         regions.dedup_by(|a, b| {
             (a.x0 - b.x0).abs() < 0.01 && (a.y0 - b.y0).abs() < 0.01
@@ -2633,7 +2758,23 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
                 && b.rotation_deg.abs() < 5.0)
             .map(|(i, _)| i).collect();
         let mut by_region: Vec<Vec<usize>> = vec![Vec::new(); regions.len()];
+        // Full-width template blocks: assign by column-major
+        // group order when the group count matches the columns.
+        let groups = text_column_groups(layout, &text_idx);
+        let group_assign: std::collections::HashMap<usize, usize> =
+            if regions.len() > 1 && groups.len() == regions.len()
+                && groups.iter().all(|g| g.len() >= 2) {
+                groups.iter().enumerate()
+                    .flat_map(|(ri, g)| g.iter().map(move |&bi| (bi, ri)))
+                    .collect()
+            } else { Default::default() };
         for &bi in &text_idx {
+            if layout.blocks[bi].bbox.width() > 0.75 {
+                if let Some(&ri) = group_assign.get(&bi) {
+                    by_region[ri].push(bi);
+                    continue;
+                }
+            }
             let b = &layout.blocks[bi].bbox;
             let (cx, cy) = ((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0);
             let containing = regions.iter().enumerate()
@@ -2829,7 +2970,10 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
                 } else {
                     0.5 * font_pitch + 0.5 * font_width
                 }
-                    .clamp(font_base * 0.75, font_base * 1.5)
+                    // Ink width is an upper bound, not an estimate:
+                    // a short word on a long segment must not grow
+                    // past its line pitch.
+                    .clamp(font_base * 0.75, font_pitch * 1.08)
                     .clamp(5.0, 40.0);
                 layout.blocks[bi].font_size_pt = Some(font);
                 layout.blocks[bi].bbox = new_bbox;
@@ -3791,5 +3935,32 @@ mod snap_real {
         ]}"##).unwrap();
         snap_layout_to_ink(&mut l, &img, 598.0, 790.0);
         assert_eq!(l.blocks[0].kind, BlockKind::SectionBar);
+    }
+
+    #[test]
+    fn three_columns_from_divider_lines() {
+        // Soft-Tex bundle e1c99082: trilingual columns split by
+        // printed dividers, model blocks full-width template.
+        let mut img = RgbImage::from_pixel(1200, 1600, image::Rgb([255, 255, 255]));
+        let black = image::Rgb([0, 0, 0]);
+        for x in [355, 780] {
+            for y in 100..1500 { img.put_pixel(x, y, black); img.put_pixel(x + 1, y, black); }
+        }
+        let l = parse_layout(r#"{"blocks":[
+          {"kind":"text","bbox":[0,100,1000,200],"text":"left one"},
+          {"kind":"text","bbox":[0,200,1000,300],"text":"left two"},
+          {"kind":"text","bbox":[0,100,1000,200],"text":"mid one"},
+          {"kind":"text","bbox":[0,200,1000,300],"text":"mid two"},
+          {"kind":"text","bbox":[0,100,1000,200],"text":"right one"},
+          {"kind":"text","bbox":[0,200,1000,300],"text":"right two"}
+        ]}"#).unwrap();
+        let cols = column_regions(&img, &l).expect("three columns");
+        assert_eq!(cols.len(), 3, "{cols:?}");
+        assert!((cols[0].x1 - 0.296).abs() < 0.02);
+        assert!((cols[1].x1 - 0.65).abs() < 0.02);
+        let idx: Vec<usize> = (0..6).collect();
+        let groups = text_column_groups(&l, &idx);
+        assert_eq!(groups, vec![vec![0, 1], vec![2, 3], vec![4, 5]]);
+        assert!(regions_from_boundaries(&[0.05]).is_none());
     }
 }
