@@ -1,5 +1,9 @@
 # PaperTrail
 
+<p align="center">
+  <img src="assets/icon-readme.png?v=2" alt="PaperTrail app icon" width="120">
+</p>
+
 Rebuilds scanned documents — manuals, forms, letters, reports,
 books, anything scanned — into native-looking PDFs that keep the
 original page design: real selectable text you can search and copy,
