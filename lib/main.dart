@@ -706,6 +706,7 @@ class _HomePageState extends State<HomePage>
       if (coreLog is List) {
         for (final line in coreLog) {
           _appendLog(line.toString());
+          diag.log('core: $line');
         }
       }
       if (result['ok'] == true) {

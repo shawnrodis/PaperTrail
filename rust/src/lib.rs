@@ -204,6 +204,7 @@ struct PageReport {
     repair_notes: Vec<String>,
     /// Per-block boxes + effective confidence for the heatmap overlay.
     block_boxes: Vec<BlockBoxJson>,
+    detail_log: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -403,6 +404,9 @@ fn convert_preset(
     for pr in &report.page_reports {
         for w in &pr.warnings {
             log.push(format!("page {}: {w}", pr.page));
+        }
+        for d in &pr.detail_log {
+            log.push(format!("page {}: {d}", pr.page));
         }
     }
     log.extend(report.warnings.iter().cloned());
@@ -635,6 +639,32 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
                 "vision model reported no blocks on this page; page rebuilt blank".to_string(),
             );
         }
+        let mut detail_log = vec![format!(
+            "verify: mae {:.3} ink_ratio {:.2} recall {:.0}% precision {:.0}% \
+             missing_cells {} extra_cells {} overlaps {} miscrops {} \
+             timings render {}ms vision {}ms cleanup {}ms verify {}ms",
+            verification.ink_grid_mae, verification.ink_ratio,
+            verification.text_token_recall * 100.0,
+            verification.text_precision * 100.0,
+            verification.missing_ink_cells, verification.extra_ink_cells,
+            verification.overlaps.len(), verification.miscrops.len(),
+            page.timings.render_ms, page.timings.vision_ms,
+            page.timings.cleanup_ms, page.timings.verify_ms)];
+        if let Some(why) = verification.needs_retry() {
+            detail_log.push(format!("retry decision: auto-retry ({why})"));
+        } else {
+            detail_log.push("retry decision: accept".to_string());
+        }
+        for (bi, b) in page.layout.blocks.iter().enumerate() {
+            let slot_pt = b.bbox.height() * page.height_pt
+                / b.text.lines().count().max(1) as f32;
+            detail_log.push(format!(
+                "block {bi} {} bbox [{:.3},{:.3},{:.3},{:.3}] chars {} \
+                 font_pt {:?} slot_pt {:.1} conf {:?}{}",
+                b.kind.as_str(), b.bbox.x0, b.bbox.y0, b.bbox.x1, b.bbox.y1,
+                b.text.chars().count(), b.font_size_pt, slot_pt,
+                b.confidence, if b.obscured { " obscured" } else { "" }));
+        }
         report.page_reports.push(PageReport {
             page: (i + 1) as u32,
             width_pt: page.width_pt,
@@ -665,6 +695,7 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
             warnings,
             geometry_notes: page.geometry_notes.clone(),
             repair_notes: page.repair_notes.clone(),
+            detail_log,
             block_boxes: page
                 .layout
                 .blocks
