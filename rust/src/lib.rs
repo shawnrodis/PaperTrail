@@ -32,15 +32,25 @@
 //!   char* pt_ollama_check(const char* url, const char* model)  -> JSON
 //!   char* pt_convert(const char* input, const char* output,
 //!                    const char* url, const char* model)       -> JSON
+//!   char* pt_convert_ex(..., const char* preset)  manual|receipt|form|book
+//!   char* pt_render_page_png(path, page, dpi)     review rendering
+//!   char* pt_retry_page(in, out, page, url, model, flags, preset)
+//!   char* pt_undo_page(output, page) / pt_list_versions(output)
+//!   char* pt_export_training_bundle(spec_json, zip_path)
+//!   char* pt_benchmark(manifest_path, url, model)
 //! NULL/empty url or model means the defaults below. Nothing here
 //! panics across the FFI boundary; failures come back as JSON with
 //! `"ok": false` and an `"error"` message, and no output file is
 //! written or left behind.
 
+mod carryover;
 mod cleanup;
+mod geometry;
 mod layout;
 mod pipeline;
 mod rebuild;
+mod repair;
+mod training;
 mod render;
 mod verify;
 mod vision;
@@ -188,6 +198,22 @@ struct PageReport {
     timings: PageTimingsJson,
     verification: Option<verify::PageVerification>,
     warnings: Vec<String>,
+    geometry_notes: Vec<String>,
+    repair_notes: Vec<String>,
+    /// Per-block boxes + effective confidence for the heatmap overlay.
+    block_boxes: Vec<BlockBoxJson>,
+}
+
+#[derive(Serialize)]
+struct BlockBoxJson {
+    kind: String,
+    bbox: [f32; 4],
+    /// Vision confidence when reported.
+    vision_confidence: Option<f32>,
+    /// Effective confidence: vision value, else a heuristic
+    /// penalized for obscured/miscrop/overlap signals.
+    confidence: f32,
+    obscured: bool,
 }
 
 #[derive(Serialize)]
@@ -219,6 +245,11 @@ struct ConvertReport {
     ollama_pages_cleaned: usize,
     page_reports: Vec<PageReport>,
     pipeline: Option<pipeline::PipelineStats>,
+    /// Clickable link annotations recreated from vision/URL text.
+    link_annotations: usize,
+    preset: String,
+    /// Metadata/bookmarks/form fields/source links carried over.
+    carryover: Option<carryover::CarryOver>,
     /// Human-readable lines for the UI log pane.
     log: Vec<String>,
     warnings: Vec<String>,
@@ -251,6 +282,9 @@ impl ConvertReport {
             ollama_pages_cleaned: 0,
             page_reports: Vec::new(),
             pipeline: None,
+            link_annotations: 0,
+            preset: "manual".to_string(),
+            carryover: None,
             log: Vec::new(),
             warnings: Vec::new(),
             renderer_note: format!(
@@ -264,7 +298,18 @@ impl ConvertReport {
 }
 
 fn convert(input: &str, output: &str, url: &str, model: &str) -> ConvertReport {
-    let mut report = convert_inner(input, output, url, model);
+    convert_preset(input, output, url, model, layout::Preset::Manual)
+}
+
+fn convert_preset(
+    input: &str,
+    output: &str,
+    url: &str,
+    model: &str,
+    preset: layout::Preset,
+) -> ConvertReport {
+    let mut report = convert_inner(input, output, url, model, preset);
+    report.preset = preset.as_str().to_string();
     report.pages = report.output_pages;
     let mut log = Vec::new();
     if report.ok {
@@ -305,6 +350,24 @@ fn convert(input: &str, output: &str, url: &str, model: &str) -> ConvertReport {
                 }
             ));
         }
+        if report.link_annotations > 0 {
+            log.push(format!(
+                "{} clickable link annotation(s) recreated",
+                report.link_annotations
+            ));
+        }
+        if let Some(c) = &report.carryover {
+            if c.bookmarks + c.form_fields + c.source_links + c.metadata_fields > 0 {
+                log.push(format!(
+                    "carried over: {} metadata field(s){}, {} bookmark(s), {} form field(s), {} source link(s)",
+                    c.metadata_fields,
+                    if c.xmp_metadata { " + XMP" } else { "" },
+                    c.bookmarks,
+                    c.form_fields,
+                    c.source_links
+                ));
+            }
+        }
         if report.obscured_blocks > 0 {
             log.push(format!(
                 "{} obscured block(s) left blank and flagged — not guessed",
@@ -325,7 +388,7 @@ fn convert(input: &str, output: &str, url: &str, model: &str) -> ConvertReport {
     report
 }
 
-fn convert_inner(input: &str, output: &str, url: &str, model: &str) -> ConvertReport {
+fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layout::Preset) -> ConvertReport {
     let mut report = ConvertReport::new(input, output, model);
     let in_path = Path::new(input);
     let out_path = Path::new(output);
@@ -365,7 +428,7 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str) -> ConvertRe
     }
 
     // Render -> vision -> cleanup, in parallel (see pipeline).
-    let pipeline_out = match pipeline::run_pipeline(in_path, &sizes, url, model) {
+    let pipeline_out = match pipeline::run_pipeline_preset(in_path, &sizes, url, model, preset) {
         Ok(o) => o,
         Err(e) => {
             report.error = Some(e);
@@ -409,6 +472,17 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str) -> ConvertRe
             report.output_pages, report.input_pages
         ));
         return report;
+    }
+
+    report.link_annotations = rebuild::count_links(&pages);
+    // Carry over metadata/bookmarks/form fields/source links.
+    // Failure here is reported as a warning, not fatal: the
+    // facsimile itself is intact.
+    match carryover::apply_carryover(in_path, &tmp_path) {
+        Ok(c) => report.carryover = Some(c),
+        Err(e) => report
+            .warnings
+            .push(format!("metadata/bookmark/form carry-over failed: {e}")),
     }
 
     // Verification: output ink masks (CPU pool) + selectable text.
@@ -481,6 +555,8 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str) -> ConvertRe
             .filter_map(|(bi, c)| c.as_ref().map(|c| (bi.to_string(), c.mode.to_string())))
             .collect();
         let mut warnings = page.layout.warnings.clone();
+        warnings.extend(page.geometry_notes.iter().cloned());
+        warnings.extend(page.repair_notes.iter().cloned());
         warnings.extend(verification.warnings.iter().cloned());
         if empty {
             warnings.push(
@@ -513,8 +589,41 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str) -> ConvertRe
                 cleanup_ms: page.timings.cleanup_ms,
                 verify_ms: page.timings.verify_ms,
             },
-            verification: Some(verification),
+            verification: Some(verification.clone()),
             warnings,
+            geometry_notes: page.geometry_notes.clone(),
+            repair_notes: page.repair_notes.clone(),
+            block_boxes: page
+                .layout
+                .blocks
+                .iter()
+                .enumerate()
+                .map(|(bi, b)| {
+                    let mut confidence = b.confidence.unwrap_or(0.85);
+                    if b.obscured {
+                        confidence = confidence.min(0.1);
+                    }
+                    if let Some(crop) = &page.crops[bi] {
+                        if crop.edge_ink_fraction > 0.12 {
+                            confidence = confidence.min(0.45);
+                        }
+                    }
+                    if verification
+                        .overlaps
+                        .iter()
+                        .any(|o| o.contains(&format!(" {bi}")) || o.contains(&format!("({bi}/")))
+                    {
+                        confidence = confidence.min(0.5);
+                    }
+                    BlockBoxJson {
+                        kind: b.kind.as_str().to_string(),
+                        bbox: [b.bbox.x0, b.bbox.y0, b.bbox.x1, b.bbox.y1],
+                        vision_confidence: b.confidence,
+                        confidence,
+                        obscured: b.obscured,
+                    }
+                })
+                .collect(),
         });
     }
     stats.verify_total_ms = verify_start.elapsed().as_millis() as u64;
@@ -532,6 +641,12 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str) -> ConvertRe
         return report;
     }
 
+    // Keep the prior output as a version before overwriting.
+    if let Err(e) = training::snapshot_version(out_path) {
+        report
+            .warnings
+            .push(format!("could not snapshot prior output version: {e}"));
+    }
     if let Err(e) = std::fs::rename(&tmp_path, out_path) {
         // Cross-device or locked destination: copy then remove.
         if let Err(e2) = std::fs::copy(&tmp_path, out_path) {
@@ -602,6 +717,371 @@ pub extern "C" fn pt_convert(
         "{\"ok\":false,\"error\":\"internal panic in pt_convert\"}".to_string()
     }))
 }
+
+// ------------------------------------------------- review / training FFI
+
+#[derive(Serialize)]
+struct RenderPageReport {
+    ok: bool,
+    page: usize,
+    width: u32,
+    height: u32,
+    png_base64: String,
+    error: Option<String>,
+}
+
+/// Render one page (0-based) to PNG for the side-by-side review UI.
+fn render_page_png(path: &str, page: usize, dpi: f32) -> RenderPageReport {
+    let fail = |e: String| RenderPageReport {
+        ok: false,
+        page,
+        width: 0,
+        height: 0,
+        png_base64: String::new(),
+        error: Some(e),
+    };
+    let sizes = match render::page_sizes(Path::new(path)) {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    let Some(size) = sizes.get(page) else {
+        return fail(format!(
+            "page {} out of range ({} pages)",
+            page + 1,
+            sizes.len()
+        ));
+    };
+    let dpi = dpi.clamp(36.0, 300.0);
+    match render::render_page(Path::new(path), page, size.width_pt, size.height_pt, dpi)
+        .and_then(|img| {
+            let (w, h) = (img.width(), img.height());
+            render::encode_png(&img).map(|png| (w, h, png))
+        }) {
+        Ok((width, height, png)) => {
+            use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+            RenderPageReport {
+                ok: true,
+                page,
+                width,
+                height,
+                png_base64: BASE64.encode(png),
+                error: None,
+            }
+        }
+        Err(e) => fail(e),
+    }
+}
+
+/// JSON: {ok, page, width, height, png_base64, error}
+#[no_mangle]
+pub extern "C" fn pt_render_page_png(
+    path: *const c_char,
+    page: i32,
+    dpi: i32,
+) -> *mut c_char {
+    let result = std::panic::catch_unwind(|| {
+        let Some(path) = cstr_to_string(path) else {
+            return "{\"ok\":false,\"error\":\"path required\"}".to_string();
+        };
+        json_string(&render_page_png(
+            &path,
+            page.max(0) as usize,
+            if dpi > 0 { dpi as f32 } else { 150.0 },
+        ))
+    });
+    to_c_string(result.unwrap_or_else(|_| {
+        "{\"ok\":false,\"error\":\"internal panic in pt_render_page_png\"}".to_string()
+    }))
+}
+
+#[derive(Serialize)]
+struct RetryReport {
+    ok: bool,
+    page: usize,
+    blocks: usize,
+    repair_notes: Vec<String>,
+    geometry_notes: Vec<String>,
+    /// Prior output version kept for undo, when one existed.
+    version_path: Option<String>,
+    log: Vec<String>,
+    error: Option<String>,
+}
+
+/// Auto-retry one page: re-run vision on that source page with the
+/// reviewer's flag context in the prompt, rebuild it, and splice
+/// it into the output PDF in place.
+fn retry_page(
+    input: &str,
+    output: &str,
+    page: usize,
+    url: &str,
+    model: &str,
+    flag_context: &str,
+    preset: layout::Preset,
+) -> RetryReport {
+    let fail = |e: String| RetryReport {
+        ok: false,
+        page,
+        blocks: 0,
+        repair_notes: Vec::new(),
+        geometry_notes: Vec::new(),
+        version_path: None,
+        log: vec![format!("retry failed: {e}")],
+        error: Some(e),
+    };
+    let in_path = Path::new(input);
+    let out_path = Path::new(output);
+    let sizes = match render::page_sizes(in_path) {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    let Some(size) = sizes.get(page) else {
+        return fail(format!("page {} out of range", page + 1));
+    };
+    let check = ollama_check(url, model);
+    if !check.reachable || !check.model_present {
+        return fail(format!(
+            "{} Retry stopped: the vision model is required.",
+            check.error.as_deref().unwrap_or("Ollama unavailable.")
+        ));
+    }
+    let rendered = match render::render_page(
+        in_path,
+        page,
+        size.width_pt,
+        size.height_pt,
+        render::RENDER_DPI,
+    ) {
+        Ok(img) => img,
+        Err(e) => return fail(e),
+    };
+    let (image, geometry) = geometry::correct_geometry_with(&rendered, preset.auto_crop());
+    let width_pt = image.width() as f32 * 72.0 / render::RENDER_DPI;
+    let height_pt = image.height() as f32 * 72.0 / render::RENDER_DPI;
+    let png = match render::encode_png(&image) {
+        Ok(p) => p,
+        Err(e) => return fail(e),
+    };
+    let client = match vision::VisionClient::new(url, model) {
+        Ok(c) => c,
+        Err(e) => return fail(e),
+    };
+    let mut layout = match client.layout_for_page_with_context(
+        (page + 1) as u32,
+        sizes.len(),
+        width_pt,
+        height_pt,
+        &png,
+        Some(flag_context),
+        preset,
+    ) {
+        Ok(l) => l,
+        Err(e) => return fail(e),
+    };
+    let repair_notes = repair::repair_layout(&mut layout);
+    let crops = cleanup::prepare_crops_with(&image, &mut layout, preset.grey_wash_min_fraction());
+    let blocks = layout.blocks.len();
+    let prepared = cleanup::PreparedPage {
+        index: page,
+        width_pt,
+        height_pt,
+        layout,
+        crops,
+        source_mask: render::ink_mask(&image),
+        timings: cleanup::PageTimings::default(),
+        geometry_notes: geometry.notes.clone(),
+        repair_notes: repair_notes.clone(),
+    };
+    let tmp_path: PathBuf = {
+        let mut s = out_path.as_os_str().to_os_string();
+        s.push(format!(".papertrail-retry-page{}.pdf", page + 1));
+        PathBuf::from(s)
+    };
+    if let Err(e) = rebuild::rebuild_pdf(&[prepared], &tmp_path, "PaperTrail retry") {
+        let _ = std::fs::remove_file(&tmp_path);
+        return fail(e);
+    }
+    // Keep the pre-retry output as a version (undo source).
+    let version = training::snapshot_version(out_path)
+        .ok()
+        .flatten()
+        .map(|p| p.display().to_string());
+    let result = training::splice_page(out_path, &tmp_path, page);
+    let _ = std::fs::remove_file(&tmp_path);
+    match result {
+        Ok(()) => RetryReport {
+            ok: true,
+            page,
+            blocks,
+            repair_notes,
+            geometry_notes: geometry.notes,
+            version_path: version,
+            log: vec![format!(
+                "page {} rebuilt with flag context ({blocks} blocks) and spliced into the output",
+                page + 1
+            )],
+            error: None,
+        },
+        Err(e) => fail(e),
+    }
+}
+
+/// JSON RetryReport. `flag_context` is the reviewer's flags for
+/// this page as plain text (category + note + position lines).
+#[no_mangle]
+pub extern "C" fn pt_retry_page(
+    input: *const c_char,
+    output: *const c_char,
+    page: i32,
+    url: *const c_char,
+    model: *const c_char,
+    flag_context: *const c_char,
+    preset: *const c_char,
+) -> *mut c_char {
+    let result = std::panic::catch_unwind(|| {
+        let (Some(input), Some(output)) = (cstr_to_string(input), cstr_to_string(output))
+        else {
+            return "{\"ok\":false,\"error\":\"input and output paths are required\"}"
+                .to_string();
+        };
+        json_string(&retry_page(
+            &input,
+            &output,
+            page.max(0) as usize,
+            &norm_url(cstr_to_string(url)),
+            &norm_model(cstr_to_string(model)),
+            &cstr_to_string(flag_context).unwrap_or_default(),
+            layout::Preset::parse(&cstr_to_string(preset).unwrap_or_default()),
+        ))
+    });
+    to_c_string(result.unwrap_or_else(|_| {
+        "{\"ok\":false,\"error\":\"internal panic in pt_retry_page\"}".to_string()
+    }))
+}
+
+/// JSON BundleReport. Spec JSON: {source, output, flags, report, log}.
+#[no_mangle]
+pub extern "C" fn pt_export_training_bundle(
+    spec_json: *const c_char,
+    zip_path: *const c_char,
+) -> *mut c_char {
+    let result = std::panic::catch_unwind(|| {
+        let (Some(spec), Some(zip)) = (cstr_to_string(spec_json), cstr_to_string(zip_path))
+        else {
+            return "{\"ok\":false,\"error\":\"spec JSON and zip path are required\"}"
+                .to_string();
+        };
+        json_string(&training::export_training_bundle(&spec, Path::new(&zip)))
+    });
+    to_c_string(result.unwrap_or_else(|_| {
+        "{\"ok\":false,\"error\":\"internal panic in pt_export_training_bundle\"}".to_string()
+    }))
+}
+
+/// JSON BenchmarkReport for a manifest of local pairs.
+#[no_mangle]
+pub extern "C" fn pt_benchmark(
+    manifest_path: *const c_char,
+    url: *const c_char,
+    model: *const c_char,
+) -> *mut c_char {
+    let result = std::panic::catch_unwind(|| {
+        let Some(manifest) = cstr_to_string(manifest_path) else {
+            return "{\"ok\":false,\"error\":\"manifest path required\"}".to_string();
+        };
+        let url = norm_url(cstr_to_string(url));
+        let model = norm_model(cstr_to_string(model));
+        let report = training::run_benchmark(Path::new(&manifest), |source, output| {
+            let r = convert(
+                &source.to_string_lossy(),
+                &output.to_string_lossy(),
+                &url,
+                &model,
+            );
+            if r.ok {
+                Ok(())
+            } else {
+                Err(r.error.unwrap_or_else(|| "conversion failed".to_string()))
+            }
+        });
+        json_string(&report)
+    });
+    to_c_string(result.unwrap_or_else(|_| {
+        "{\"ok\":false,\"error\":\"internal panic in pt_benchmark\"}".to_string()
+    }))
+}
+
+
+/// pt_convert with a document preset (manual|receipt|form|book).
+#[no_mangle]
+pub extern "C" fn pt_convert_ex(
+    input: *const c_char,
+    output: *const c_char,
+    url: *const c_char,
+    model: *const c_char,
+    preset: *const c_char,
+) -> *mut c_char {
+    let result = std::panic::catch_unwind(|| {
+        let (Some(input), Some(output)) = (cstr_to_string(input), cstr_to_string(output))
+        else {
+            return "{\"ok\":false,\"error\":\"input and output paths are required\"}"
+                .to_string();
+        };
+        json_string(&convert_preset(
+            &input,
+            &output,
+            &norm_url(cstr_to_string(url)),
+            &norm_model(cstr_to_string(model)),
+            layout::Preset::parse(&cstr_to_string(preset).unwrap_or_default()),
+        ))
+    });
+    to_c_string(result.unwrap_or_else(|_| {
+        "{\"ok\":false,\"error\":\"internal panic in pt_convert_ex\"}".to_string()
+    }))
+}
+
+/// JSON: {ok, versions:[paths], error}
+#[no_mangle]
+pub extern "C" fn pt_list_versions(output: *const c_char) -> *mut c_char {
+    let result = std::panic::catch_unwind(|| {
+        let Some(output) = cstr_to_string(output) else {
+            return "{\"ok\":false,\"error\":\"output path required\"}".to_string();
+        };
+        let versions: Vec<String> = training::list_versions(Path::new(&output))
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        json_string(&serde_json::json!({"ok": true, "versions": versions}))
+    });
+    to_c_string(result.unwrap_or_else(|_| {
+        "{\"ok\":false,\"error\":\"internal panic in pt_list_versions\"}".to_string()
+    }))
+}
+
+/// Undo a per-page re-run from the latest prior version.
+/// JSON: {ok, page, version_path, error}
+#[no_mangle]
+pub extern "C" fn pt_undo_page(output: *const c_char, page: i32) -> *mut c_char {
+    let result = std::panic::catch_unwind(|| {
+        let Some(output) = cstr_to_string(output) else {
+            return "{\"ok\":false,\"error\":\"output path required\"}".to_string();
+        };
+        let page = page.max(0) as usize;
+        match training::undo_page(Path::new(&output), page) {
+            Ok(version) => json_string(&serde_json::json!({
+                "ok": true, "page": page,
+                "version_path": version.display().to_string(),
+            })),
+            Err(e) => json_string(&serde_json::json!({
+                "ok": false, "page": page, "error": e,
+            })),
+        }
+    });
+    to_c_string(result.unwrap_or_else(|_| {
+        "{\"ok\":false,\"error\":\"internal panic in pt_undo_page\"}".to_string()
+    }))
+}
+
 
 #[cfg(test)]
 mod tests {

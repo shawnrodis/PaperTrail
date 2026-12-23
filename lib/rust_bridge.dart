@@ -65,6 +65,25 @@ typedef _PtOllamaCheckNative = ffi.Pointer<Utf8> Function(
     ffi.Pointer<Utf8>, ffi.Pointer<Utf8>);
 typedef _PtOllamaCheckDart = ffi.Pointer<Utf8> Function(
     ffi.Pointer<Utf8>, ffi.Pointer<Utf8>);
+typedef _PtRenderPageNative = ffi.Pointer<Utf8> Function(
+    ffi.Pointer<Utf8>, ffi.Int32, ffi.Int32);
+typedef _PtRenderPageDart = ffi.Pointer<Utf8> Function(
+    ffi.Pointer<Utf8>, int, int);
+typedef _PtRetryNative = ffi.Pointer<Utf8> Function(
+    ffi.Pointer<Utf8>,
+    ffi.Pointer<Utf8>,
+    ffi.Int32,
+    ffi.Pointer<Utf8>,
+    ffi.Pointer<Utf8>,
+    ffi.Pointer<Utf8>,
+    ffi.Pointer<Utf8>);
+typedef _PtRetryDart = ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>,
+    ffi.Pointer<Utf8>, int, ffi.Pointer<Utf8>, ffi.Pointer<Utf8>,
+    ffi.Pointer<Utf8>, ffi.Pointer<Utf8>);
+typedef _PtFiveNative = ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>,
+    ffi.Pointer<Utf8>, ffi.Pointer<Utf8>, ffi.Pointer<Utf8>, ffi.Pointer<Utf8>);
+typedef _PtFiveDart = ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>,
+    ffi.Pointer<Utf8>, ffi.Pointer<Utf8>, ffi.Pointer<Utf8>, ffi.Pointer<Utf8>);
 typedef _PtFreeNative = ffi.Void Function(ffi.Pointer<Utf8>);
 typedef _PtFreeDart = void Function(ffi.Pointer<Utf8>);
 
@@ -142,15 +161,80 @@ class RustBridge {
     required String output,
     required String ollamaUrl,
     required String model,
+    String preset = 'manual',
   }) async {
-    final json =
-        await Isolate.run(() => _convertIsolate((input, output, ollamaUrl, model)));
+    final json = await Isolate.run(
+        () => _convertIsolate((input, output, ollamaUrl, model, preset)));
     return _decode(json);
   }
 
   /// Check the local Ollama server and whether [model] is usable
   /// (pt_ollama_check). Returns the decoded JSON result, same
   /// ok/error convention as [convert].
+  /// Render one PDF page to PNG (base64 in JSON) for review.
+  static Future<Map<String, dynamic>> renderPagePng({
+    required String path,
+    required int page,
+    int dpi = 150,
+  }) async {
+    final json =
+        await Isolate.run(() => _renderPageIsolate((path, page, dpi)));
+    return _decode(json);
+  }
+
+  /// Auto-retry one page with reviewer flag context; splices the
+  /// rebuilt page into [output] in place.
+  static Future<Map<String, dynamic>> retryPage({
+    required String input,
+    required String output,
+    required int page,
+    required String ollamaUrl,
+    required String model,
+    required String flagContext,
+    String preset = 'manual',
+  }) async {
+    final json = await Isolate.run(() => _retryIsolate(
+        (input, output, page, ollamaUrl, model, flagContext, preset)));
+    return _decode(json);
+  }
+
+  /// Prior output versions kept for undo.
+  static Future<Map<String, dynamic>> listVersions(String output) async {
+    final json = await Isolate.run(() => _versionsIsolate(output));
+    return _decode(json);
+  }
+
+  /// Undo a per-page re-run from the latest prior version.
+  static Future<Map<String, dynamic>> undoPage({
+    required String output,
+    required int page,
+  }) async {
+    final json = await Isolate.run(() => _undoIsolate((output, page)));
+    return _decode(json);
+  }
+
+  /// Export a redacted training bundle zip. [specJson] carries
+  /// source/output paths, flags, report, and log.
+  static Future<Map<String, dynamic>> exportTrainingBundle({
+    required String specJson,
+    required String zipPath,
+  }) async {
+    final json =
+        await Isolate.run(() => _bundleIsolate((specJson, zipPath)));
+    return _decode(json);
+  }
+
+  /// Run a regression benchmark manifest of local pairs.
+  static Future<Map<String, dynamic>> benchmark({
+    required String manifestPath,
+    required String ollamaUrl,
+    required String model,
+  }) async {
+    final json = await Isolate.run(
+        () => _benchmarkIsolate((manifestPath, ollamaUrl, model)));
+    return _decode(json);
+  }
+
   static Future<Map<String, dynamic>> ollamaCheck({
     required String ollamaUrl,
     required String model,
@@ -165,23 +249,21 @@ class RustBridge {
 // arguments and results must be sendable, so these take plain
 // string records and return the Rust JSON string).
 
-String _convertIsolate((String, String, String, String) args) {
-  final (input, output, ollamaUrl, model) = args;
+String _convertIsolate((String, String, String, String, String) args) {
+  final (input, output, ollamaUrl, model, preset) = args;
   final lib = RustBridge._open();
   final fn =
-      lib.lookupFunction<_PtConvertNative, _PtConvertDart>('pt_convert');
-  final inputPtr = input.toNativeUtf8();
-  final outputPtr = output.toNativeUtf8();
-  final urlPtr = ollamaUrl.toNativeUtf8();
-  final modelPtr = model.toNativeUtf8();
+      lib.lookupFunction<_PtFiveNative, _PtFiveDart>('pt_convert_ex');
+  final ptrs = [input, output, ollamaUrl, model, preset]
+      .map((s) => s.toNativeUtf8())
+      .toList();
   try {
     return RustBridge._readAndFree(
-        lib, fn(inputPtr, outputPtr, urlPtr, modelPtr));
+        lib, fn(ptrs[0], ptrs[1], ptrs[2], ptrs[3], ptrs[4]));
   } finally {
-    malloc.free(inputPtr);
-    malloc.free(outputPtr);
-    malloc.free(urlPtr);
-    malloc.free(modelPtr);
+    for (final ptr in ptrs) {
+      malloc.free(ptr);
+    }
   }
 }
 
@@ -197,5 +279,102 @@ String _ollamaCheckIsolate((String, String) args) {
   } finally {
     malloc.free(urlPtr);
     malloc.free(modelPtr);
+  }
+}
+
+
+String _renderPageIsolate((String, int, int) args) {
+  final (path, page, dpi) = args;
+  final lib = RustBridge._open();
+  final fn = lib.lookupFunction<_PtRenderPageNative, _PtRenderPageDart>(
+      'pt_render_page_png');
+  final pathPtr = path.toNativeUtf8();
+  try {
+    return RustBridge._readAndFree(lib, fn(pathPtr, page, dpi));
+  } finally {
+    malloc.free(pathPtr);
+  }
+}
+
+String _retryIsolate(
+    (String, String, int, String, String, String, String) args) {
+  final (input, output, page, url, model, context, preset) = args;
+  final lib = RustBridge._open();
+  final fn =
+      lib.lookupFunction<_PtRetryNative, _PtRetryDart>('pt_retry_page');
+  final ptrs = [input, output, url, model, context, preset]
+      .map((s) => s.toNativeUtf8())
+      .toList();
+  try {
+    return RustBridge._readAndFree(lib,
+        fn(ptrs[0], ptrs[1], page, ptrs[2], ptrs[3], ptrs[4], ptrs[5]));
+  } finally {
+    for (final ptr in ptrs) {
+      malloc.free(ptr);
+    }
+  }
+}
+
+String _bundleIsolate((String, String) args) {
+  final (specJson, zipPath) = args;
+  final lib = RustBridge._open();
+  final fn = lib.lookupFunction<_PtOllamaCheckNative, _PtOllamaCheckDart>(
+      'pt_export_training_bundle');
+  final specPtr = specJson.toNativeUtf8();
+  final zipPtr = zipPath.toNativeUtf8();
+  try {
+    return RustBridge._readAndFree(lib, fn(specPtr, zipPtr));
+  } finally {
+    malloc.free(specPtr);
+    malloc.free(zipPtr);
+  }
+}
+
+String _benchmarkIsolate((String, String, String) args) {
+  final (manifestPath, url, model) = args;
+  final lib = RustBridge._open();
+  final fn = lib.lookupFunction<
+      ffi.Pointer<Utf8> Function(
+          ffi.Pointer<Utf8>, ffi.Pointer<Utf8>, ffi.Pointer<Utf8>),
+      ffi.Pointer<Utf8> Function(
+          ffi.Pointer<Utf8>, ffi.Pointer<Utf8>, ffi.Pointer<Utf8>)>(
+      'pt_benchmark');
+  final manifestPtr = manifestPath.toNativeUtf8();
+  final urlPtr = url.toNativeUtf8();
+  final modelPtr = model.toNativeUtf8();
+  try {
+    return RustBridge._readAndFree(lib, fn(manifestPtr, urlPtr, modelPtr));
+  } finally {
+    malloc.free(manifestPtr);
+    malloc.free(urlPtr);
+    malloc.free(modelPtr);
+  }
+}
+
+
+String _versionsIsolate(String output) {
+  final lib = RustBridge._open();
+  final fn = lib.lookupFunction<
+      ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>),
+      ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>)>('pt_list_versions');
+  final ptr = output.toNativeUtf8();
+  try {
+    return RustBridge._readAndFree(lib, fn(ptr));
+  } finally {
+    malloc.free(ptr);
+  }
+}
+
+String _undoIsolate((String, int) args) {
+  final (output, page) = args;
+  final lib = RustBridge._open();
+  final fn2 = lib.lookupFunction<
+      ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>, ffi.Int32),
+      ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>, int)>('pt_undo_page');
+  final ptr = output.toNativeUtf8();
+  try {
+    return RustBridge._readAndFree(lib, fn2(ptr, page));
+  } finally {
+    malloc.free(ptr);
   }
 }

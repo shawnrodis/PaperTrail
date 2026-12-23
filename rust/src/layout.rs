@@ -144,6 +144,18 @@ pub struct Block {
     /// The model could not read this block. Flagged, never guessed.
     pub obscured: bool,
     pub confidence: Option<f32>,
+    /// Explicit link target (vision "link"/"url"/"href"); URL/e-mail
+    /// text is also auto-detected at rebuild time.
+    pub link_url: Option<String>,
+    /// Second gradient stop for section bars / boxes ("fill2" /
+    /// "gradient_end"); None = flat fill.
+    pub fill2: Option<(f32, f32, f32)>,
+    /// Gradient direction in degrees (0 = left-to-right, 90 = top-to-bottom).
+    pub gradient_angle_deg: f32,
+    /// Panel corner radius in points when the model reports it.
+    pub corner_radius_pt: Option<f32>,
+    /// Badge shape: circle|ellipse|rect|rounded|pill|diamond|triangle|hexagon.
+    pub shape: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -226,11 +238,21 @@ struct RawBlock {
     obscured: Option<bool>,
     #[serde(default)]
     confidence: Option<f32>,
+    #[serde(default, alias = "url", alias = "href")]
+    link: Option<String>,
+    #[serde(default, alias = "gradient_end", alias = "fill_end")]
+    fill2: Option<serde_json::Value>,
+    #[serde(default)]
+    gradient_angle_deg: Option<f32>,
+    #[serde(default, alias = "corner_radius")]
+    corner_radius_pt: Option<f32>,
+    #[serde(default)]
+    shape: Option<String>,
 }
 
 fn parse_kind(s: &str) -> Result<BlockKind, String> {
     match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
-        "text" | "paragraph" | "heading" | "caption" | "label" => Ok(BlockKind::Text),
+        "text" | "paragraph" | "heading" | "caption" | "label" | "link" => Ok(BlockKind::Text),
         "diagram" | "drawing" | "figure" | "illustration" | "line_art" => Ok(BlockKind::Diagram),
         "image" | "photo" | "picture" | "logo" | "icon" => Ok(BlockKind::Image),
         "rule" | "line" | "divider" | "hr" => Ok(BlockKind::Rule),
@@ -471,6 +493,11 @@ pub fn parse_layout(content: &str) -> Result<PageLayout, String> {
             grid: rb.grid.unwrap_or(true),
             obscured,
             confidence: rb.confidence.filter(|c| (0.0..=1.0).contains(c)),
+            link_url: rb.link.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()),
+            fill2: parse_color(&rb.fill2),
+            gradient_angle_deg: rb.gradient_angle_deg.filter(|a| a.is_finite()).unwrap_or(0.0),
+            corner_radius_pt: rb.corner_radius_pt.filter(|r| *r >= 0.0 && *r < 200.0),
+            shape: rb.shape.map(|x| x.trim().to_ascii_lowercase()).filter(|x| !x.is_empty()),
         });
     }
     Ok(layout)
@@ -509,13 +536,73 @@ fn extract_json_object(content: &str) -> Option<String> {
     None
 }
 
+/// Document preset: prompt guidance + cleanup/geometry params.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Preset {
+    #[default]
+    Manual,
+    Receipt,
+    Form,
+    Book,
+}
+
+impl Preset {
+    pub fn parse(s: &str) -> Preset {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "receipt" => Preset::Receipt,
+            "form" => Preset::Form,
+            "book" => Preset::Book,
+            _ => Preset::Manual,
+        }
+    }
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Preset::Manual => "manual",
+            Preset::Receipt => "receipt",
+            Preset::Form => "form",
+            Preset::Book => "book",
+        }
+    }
+    pub fn auto_crop(&self) -> bool {
+        matches!(self, Preset::Manual | Preset::Receipt)
+    }
+    /// Mid-grey fraction above which a crop keeps its grey wash.
+    pub fn grey_wash_min_fraction(&self) -> f64 {
+        match self {
+            Preset::Receipt => 0.10, // receipts: crisper bilevel
+            Preset::Book => 0.02,    // books: preserve halftones
+            _ => 0.04,
+        }
+    }
+    pub fn prompt_guidance(&self) -> &'static str {
+        match self {
+            Preset::Manual => "This is a manual/guide page: section bars, numbered steps, warnings, diagrams and tables matter; keep step numbers and badge markers exact.",
+            Preset::Receipt => "This is a receipt: keep EVERY line, amount, tax and total exactly as printed, including faint thermal-print lines (mark truly illegible ones obscured). Store logos are image blocks. Do not merge item rows.",
+            Preset::Form => "This is a form: every field label, blank field box, checkbox (badge/box), and instruction line must be its own block at its exact position; blank fields stay blank boxes, never filled or dropped.",
+            Preset::Book => "This is a book page: preserve chapter headings, body columns, footnotes, running heads and page numbers at their positions; do not merge columns; halftone illustrations are image blocks.",
+        }
+    }
+}
+
 /// The per-page vision prompt. Kept exhaustive and literal: the
 /// rebuilder can only draw what is listed here, at the bbox given.
+#[allow(dead_code)] // default-preset wrapper, used by tests
 pub fn vision_prompt(page: u32, page_count: usize, width_pt: f32, height_pt: f32) -> String {
+    vision_prompt_preset(page, page_count, width_pt, height_pt, Preset::Manual)
+}
+
+pub fn vision_prompt_preset(
+    page: u32,
+    page_count: usize,
+    width_pt: f32,
+    height_pt: f32,
+    preset: Preset,
+) -> String {
+    let guidance = preset.prompt_guidance();
     format!(
         "You are analysing page {page} of {page_count} of a scanned document \
          (page size {width_pt:.0} x {height_pt:.0} pt) so it can be rebuilt as a \
-         native PDF that looks like the original. Return ONLY one JSON object, \
+         native PDF that looks like the original. {guidance} Return ONLY one JSON object, \
          no markdown fences, no commentary:\n\
          {{\"blocks\":[ ... ]}}\n\n\
          Each block is one visible element, in reading order, with fields:\n\
@@ -565,13 +652,18 @@ pub fn vision_prompt(page: u32, page_count: usize, width_pt: f32, height_pt: f32
          - Screenshots, forms, and labelled product photos are single \
          \"image\" blocks: do not transcribe or redraw the text inside them. \
          Small icons (social, mail, warning symbols) are \"image\" blocks too.\n\
-         - Links/URLs: text block with its colour and \"underline\": true. \
+         - Links/URLs: text block with its colour, \"underline\": true, and \
+         \"link\": the full target URL (https://... or mailto:...). \
          Contents entries keep their dotted leaders and page numbers.\n\
          - Ignore binder/punch holes and scan edge artefacts: never emit \
          blocks for them. Text hidden under a hole or clipped by the page \
          edge is obscured (above), even if context makes it guessable.\n\
-         - For a gradient section bar, report its dominant flat colour as \
-         \"fill\". Numbered circle/pill markers are \"badge\" blocks."
+         - For a gradient section bar or box, report the start colour as \
+         \"fill\", the end colour as \"fill2\", and \"gradient_angle_deg\" \
+         (0 = left-to-right, 90 = top-to-bottom). For a rounded panel add \
+         \"corner_radius_pt\". Badges: add \"shape\" (circle, ellipse, rect, \
+         rounded, pill, diamond, triangle, or hexagon). Numbered \
+         circle/pill markers are \"badge\" blocks."
     )
 }
 
@@ -637,6 +729,16 @@ mod tests {
         assert!(parse_layout(r#"{"blocks":[{"kind":"text","bbox":[500,500,500,900],"text":"x"}]}"#)
             .is_err());
         assert!(parse_layout("no json here").is_err());
+    }
+
+    #[test]
+    fn presets_parse_and_guide() {
+        assert_eq!(Preset::parse("receipt"), Preset::Receipt);
+        assert_eq!(Preset::parse("nonsense"), Preset::Manual);
+        assert!(!Preset::Book.auto_crop());
+        assert!(Preset::Receipt.auto_crop());
+        assert!(vision_prompt_preset(1, 1, 612.0, 792.0, Preset::Form)
+            .contains("checkbox"));
     }
 
     #[test]

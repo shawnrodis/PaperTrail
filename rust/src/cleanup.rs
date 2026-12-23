@@ -2,9 +2,16 @@
 //!
 //! - diagram/image: cropped from the 300 dpi render at the layout
 //!   bbox and cleaned onto a pure-white (255,255,255) background.
-//!   Near-grayscale crops (line art) become bilevel black-on-white
-//!   via Otsu threshold + despeckle; colour crops keep their colour
-//!   with only the paper background forced to pure white.
+//!   Near-grayscale line art becomes bilevel black-on-white via
+//!   Otsu threshold + despeckle; grayscale art with real mid-grey
+//!   washes keeps them (level-stretched, paper forced to white,
+//!   ink to black) instead of thresholding the wash away; colour
+//!   crops are white-balanced from the paper colour and the
+//!   background forced to pure white.
+//! - miscrop repair: a crop whose edge carries ink is expanded
+//!   outward (and the block bbox with it) until the edge is clean
+//!   or the page edge is reached, so artwork cut by a tight vision
+//!   bbox is recovered instead of merely flagged.
 //! - qr: cropped and embedded *untouched* — no threshold, no
 //!   despeckle, no contrast change — so the code stays scannable.
 //!   The only check is whether ink touches the crop edge (missing
@@ -49,6 +56,10 @@ pub struct PreparedPage {
     pub crops: Vec<Option<CropImage>>,
     pub source_mask: InkMask,
     pub timings: PageTimings,
+    /// Geometry correction notes (deskew/auto-crop/sideways).
+    pub geometry_notes: Vec<String>,
+    /// Auto-repair notes applied to the layout.
+    pub repair_notes: Vec<String>,
 }
 
 fn luminance(p: [u8; 3]) -> u32 {
@@ -169,9 +180,26 @@ fn despeckle(ink: &mut [bool], w: usize, h: usize, min_blob: usize) {
     }
 }
 
+fn percentile_luminance(hist: &[u64; 256], total: u64, q: f64) -> u32 {
+    let target = (total as f64 * q) as u64;
+    let mut acc = 0u64;
+    for (i, c) in hist.iter().enumerate() {
+        acc += c;
+        if acc >= target {
+            return i as u32;
+        }
+    }
+    255
+}
+
 /// Clean a diagram/image crop onto pure white. Returns the cleaned
 /// image and the mode used.
+#[allow(dead_code)] // default-preset wrapper, used by tests
 pub fn clean_diagram(crop: &RgbImage) -> (RgbImage, &'static str) {
+    clean_diagram_with(crop, 0.04)
+}
+
+pub fn clean_diagram_with(crop: &RgbImage, grey_wash_min_fraction: f64) -> (RgbImage, &'static str) {
     let (w, h) = (crop.width(), crop.height());
     let mut hist = [0u64; 256];
     let mut saturation_sum = 0u64;
@@ -184,6 +212,25 @@ pub fn clean_diagram(crop: &RgbImage) -> (RgbImage, &'static str) {
     let mean_saturation = saturation_sum as f64 / total as f64;
 
     if mean_saturation < 14.0 {
+        // Mid-grey wash present? Count pixels well between ink and
+        // paper. Shaded diagrams (fairings, halftones, grey panels)
+        // would lose the wash to a bilevel threshold, so keep a
+        // level-stretched grayscale instead: paper -> white,
+        // darkest ink -> black, wash preserved in between.
+        let mid: u64 = hist[70..210].iter().sum();
+        if mid as f64 / total as f64 > grey_wash_min_fraction {
+            let paper = percentile_luminance(&hist, total, 0.97).max(180) as f32;
+            let ink_lo = percentile_luminance(&hist, total, 0.01).min(90) as f32;
+            let span = (paper - ink_lo).max(1.0);
+            let mut out = RgbImage::new(w, h);
+            for (i, p) in crop.pixels().enumerate() {
+                let lum = luminance(p.0) as f32;
+                let v = ((lum - ink_lo) / span * 255.0).clamp(0.0, 255.0);
+                let v = if v > 248.0 { 255 } else { v.round() as u8 };
+                out.put_pixel(i as u32 % w, i as u32 / w, image::Rgb([v, v, v]));
+            }
+            return (out, "grayscale-wash");
+        }
         // Line art: bilevel. Background is exactly white, ink
         // exactly black — no grey paper, no JPEG-ish halo.
         let t = otsu_threshold(&hist, total) as u32;
@@ -199,10 +246,27 @@ pub fn clean_diagram(crop: &RgbImage) -> (RgbImage, &'static str) {
         }
         (out, "bilevel")
     } else {
-        // Colour: keep the picture, force near-white paper to pure
-        // white so the crop blends into the rebuilt page.
+        // Colour: white-balance from the paper colour (per-channel
+        // 97th percentile = paper), so a yellowed scan's colours
+        // are corrected, not just its background; then force
+        // near-white paper to pure white so the crop blends into
+        // the rebuilt page.
+        let mut gains = [1.0f32; 3];
+        for c in 0..3 {
+            let mut ch = [0u64; 256];
+            for p in crop.pixels() {
+                ch[p.0[c] as usize] += 1;
+            }
+            let paper = percentile_luminance(&ch, total, 0.97) as f32;
+            if paper > 120.0 {
+                gains[c] = (255.0 / paper).clamp(1.0, 1.35);
+            }
+        }
         let mut out = crop.clone();
         for p in out.pixels_mut() {
+            for c in 0..3 {
+                p.0[c] = (p.0[c] as f32 * gains[c]).clamp(0.0, 255.0).round() as u8;
+            }
             let mn = *p.0.iter().min().unwrap();
             if mn >= 235 || luminance(p.0) >= 244 {
                 *p = image::Rgb([255, 255, 255]);
@@ -213,38 +277,91 @@ pub fn clean_diagram(crop: &RgbImage) -> (RgbImage, &'static str) {
 }
 
 /// Prepare every crop block on a page. QR pixels pass through
-/// byte-for-byte; diagram/image pixels are cleaned.
-pub fn prepare_crops(page: &RgbImage, layout: &PageLayout) -> Vec<Option<CropImage>> {
-    layout
-        .blocks
-        .iter()
-        .map(|block| {
-            if !block.kind.is_crop() {
-                return None;
-            }
-            let (x, y, w, h) = block.bbox.to_pixels(page.width(), page.height());
+/// byte-for-byte; diagram/image pixels are cleaned. A crop with
+/// ink on its edge is expanded (bbox mutated to match, so the
+/// rebuild places the recovered artwork correctly) up to 4 steps
+/// of 1.5% of page size, stopping at the page edge. QR crops get
+/// a white quiet-zone pad instead of expansion when ink touches
+/// the edge and expansion is impossible (page edge).
+#[allow(dead_code)] // default-preset wrapper, used by tests
+pub fn prepare_crops(page: &RgbImage, layout: &mut PageLayout) -> Vec<Option<CropImage>> {
+    prepare_crops_with(page, layout, 0.04)
+}
+
+pub fn prepare_crops_with(
+    page: &RgbImage,
+    layout: &mut PageLayout,
+    grey_wash_min_fraction: f64,
+) -> Vec<Option<CropImage>> {
+    let (pw, ph) = (page.width(), page.height());
+    let mut out = Vec::with_capacity(layout.blocks.len());
+    let mut notes: Vec<String> = Vec::new();
+    for block in layout.blocks.iter_mut() {
+        if !block.kind.is_crop() {
+            out.push(None);
+            continue;
+        }
+        let limit = if block.kind == BlockKind::Qr { 0.01 } else { 0.12 };
+        for _ in 0..4 {
+            let (x, y, w, h) = block.bbox.to_pixels(pw, ph);
             let raw = crop_rgb(page, x, y, w, h);
-            let edge = edge_ink_fraction(&raw);
-            if block.kind == BlockKind::Qr {
-                Some(CropImage {
-                    width: w,
-                    height: h,
-                    rgb: raw.into_raw(),
-                    mode: "qr-untouched",
-                    edge_ink_fraction: edge,
-                })
-            } else {
-                let (cleaned, mode) = clean_diagram(&raw);
-                Some(CropImage {
-                    width: w,
-                    height: h,
-                    rgb: cleaned.into_raw(),
-                    mode,
-                    edge_ink_fraction: edge,
-                })
+            if edge_ink_fraction(&raw) <= limit {
+                break;
             }
-        })
-        .collect()
+            let step_x = 0.015;
+            let step_y = 0.015 * pw as f32 / ph.max(1) as f32;
+            let before = block.bbox;
+            block.bbox.x0 = (block.bbox.x0 - step_x).max(0.0);
+            block.bbox.y0 = (block.bbox.y0 - step_y).max(0.0);
+            block.bbox.x1 = (block.bbox.x1 + step_x).min(1.0);
+            block.bbox.y1 = (block.bbox.y1 + step_y).min(1.0);
+            if block.bbox == before {
+                break; // already at the page edge
+            }
+            let note = format!(
+                "{} crop expanded to recover edge ink (miscrop repair)",
+                block.kind.as_str()
+            );
+            if !notes.contains(&note) {
+                notes.push(note);
+            }
+        }
+        let (x, y, w, h) = block.bbox.to_pixels(pw, ph);
+        let raw = crop_rgb(page, x, y, w, h);
+        let edge = edge_ink_fraction(&raw);
+        if block.kind == BlockKind::Qr {
+            // Ink still on the edge at the page boundary: pad a
+            // white quiet zone so the code can scan. The bbox is
+            // unchanged; rebuild scales the padded crop into it.
+            let (rgb, cw, ch) = if edge > limit {
+                let pad = (w.min(h) / 12).max(8);
+                let mut padded =
+                    RgbImage::from_pixel(w + pad * 2, h + pad * 2, image::Rgb([255, 255, 255]));
+                image::imageops::overlay(&mut padded, &raw, pad as i64, pad as i64);
+                (padded.into_raw(), w + pad * 2, h + pad * 2)
+            } else {
+                (raw.into_raw(), w, h)
+            };
+            out.push(Some(CropImage {
+                width: cw,
+                height: ch,
+                rgb,
+                mode: "qr-untouched",
+                edge_ink_fraction: edge,
+            }));
+        } else {
+            let (cleaned, mode) = clean_diagram_with(&raw, grey_wash_min_fraction);
+            out.push(Some(CropImage {
+                width: w,
+                height: h,
+                rgb: cleaned.into_raw(),
+                mode,
+                edge_ink_fraction: edge,
+            }));
+        }
+    }
+    layout.warnings.extend(notes);
+    out
 }
 
 #[cfg(test)]
@@ -279,7 +396,65 @@ mod tests {
         let (out, mode) = clean_diagram(&img);
         assert_eq!(mode, "colour-white-bg");
         assert_eq!(out.get_pixel(0, 0).0, [255, 255, 255]);
-        assert_eq!(out.get_pixel(10, 10).0, [200, 40, 40]);
+        let red = out.get_pixel(10, 10).0;
+        assert!(red[0] > 190 && red[1] < 60 && red[2] < 60, "colour kept (white-balanced): {red:?}");
+    }
+
+    #[test]
+    fn grey_wash_is_preserved_not_thresholded() {
+        // Black line, mid-grey shaded panel, grey paper.
+        let mut img = RgbImage::from_pixel(60, 60, image::Rgb([238, 238, 238]));
+        for y in 10..50 {
+            for x in 10..50 {
+                img.put_pixel(x, y, image::Rgb([160, 160, 160]));
+            }
+        }
+        for x in 5..55 {
+            img.put_pixel(x, 5, image::Rgb([0, 0, 0]));
+        }
+        let (out, mode) = clean_diagram(&img);
+        assert_eq!(mode, "grayscale-wash");
+        let wash = out.get_pixel(30, 30).0[0];
+        assert!(wash > 80 && wash < 220, "wash kept mid-grey, got {wash}");
+        assert_eq!(out.get_pixel(0, 0).0, [255, 255, 255]);
+    }
+
+    #[test]
+    fn colour_crop_is_white_balanced() {
+        // Yellowed paper (255,240,200), red block.
+        let mut img = RgbImage::from_pixel(30, 30, image::Rgb([250, 238, 196]));
+        for y in 8..22 {
+            for x in 8..22 {
+                img.put_pixel(x, y, image::Rgb([180, 60, 50]));
+            }
+        }
+        let (out, mode) = clean_diagram(&img);
+        assert_eq!(mode, "colour-white-bg");
+        assert_eq!(out.get_pixel(0, 0).0, [255, 255, 255]);
+        // Blue channel gained the most: yellow cast reduced.
+        let red = out.get_pixel(15, 15).0;
+        assert!(red[2] > 50, "blue lifted by white balance: {red:?}");
+    }
+
+    #[test]
+    fn miscrop_expansion_recovers_edge_ink() {
+        // Artwork extends past the vision bbox on every side.
+        let mut page = RgbImage::from_pixel(200, 200, image::Rgb([255, 255, 255]));
+        for y in 40..160 {
+            for x in 40..160 {
+                if x % 20 == 0 || y % 20 == 0 {
+                    page.put_pixel(x, y, image::Rgb([0, 0, 0]));
+                }
+            }
+        }
+        let mut layout = parse_layout(
+            r#"{"blocks":[{"kind":"diagram","bbox":[300,300,700,700]}]}"#,
+        )
+        .unwrap();
+        let crops = prepare_crops(&page, &mut layout);
+        assert!(layout.blocks[0].bbox.x0 < 0.3, "bbox expanded");
+        assert!(crops[0].as_ref().unwrap().width > 80);
+        assert!(!layout.warnings.is_empty());
     }
 
     #[test]
@@ -292,11 +467,11 @@ mod tests {
                 }
             }
         }
-        let layout = parse_layout(
+        let mut layout = parse_layout(
             r#"{"blocks":[{"kind":"qr","bbox":[250,250,750,750]}]}"#,
         )
         .unwrap();
-        let crops = prepare_crops(&page, &layout);
+        let crops = prepare_crops(&page, &mut layout);
         let crop = crops[0].as_ref().unwrap();
         assert_eq!(crop.mode, "qr-untouched");
         let expect = crop_rgb(&page, 25, 25, 50, 50).into_raw();

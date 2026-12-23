@@ -1,15 +1,18 @@
 # PaperTrail
 
-Rebuilds scanned manuals into native-looking PDFs that keep the
+Rebuilds scanned documents — manuals, forms, letters, reports,
+books, anything scanned — into native-looking PDFs that keep the
 original page design: real selectable text you can search and copy,
 vector section bars, boxes, rules and tables, and cleaned diagram
-crops — instead of a blurry page scan. Windows and Mac.
+and photo crops — instead of a blurry page scan. Windows and Mac.
 
 ## How it works
 
 1. **Render.** Every page is rendered at 300 dpi with Pdfium
-   (bundled with the app; nothing to install). CPU worker pools
-   render and encode pages ahead of the vision step.
+   (bundled with the app; nothing to install). Each CPU worker
+   renders through its own Pdfium library copy, so native renders
+   run truly in parallel. Pages are then deskewed, sideways pages
+   rotated upright, and oversized blank margins auto-cropped.
 2. **Layout.** Each rendered page goes to a local
    [Ollama](https://ollama.com) vision model (`qwen2.5vl` by
    default, all GPU layers offloaded, model kept resident across
@@ -19,22 +22,67 @@ crops — instead of a blurry page scan. Windows and Mac.
    hidden under a punch hole, faded out — is flagged *obscured*
    and left blank, never guessed.
 3. **Cleanup.** Diagram and image crops are cleaned onto a
-   pure-white background (line art becomes black-on-white; colour
-   pictures keep their colour). QR codes are cropped untouched so
-   they stay scannable.
-4. **Rebuild.** A fresh PDF at the original page sizes, with native
-   selectable text at the original positions, vector bars/boxes/
-   rules/table grids/badges, and the crops embedded at their
-   original size and place. No reflow.
+   pure-white background: line art becomes black-on-white, grey
+   washes are preserved (level-stretched, not thresholded away),
+   and colour pictures are white-balanced from the paper colour.
+   A crop that cuts through artwork is expanded until its edge is
+   clean. QR codes are cropped untouched (with a white quiet-zone
+   pad when needed) so they stay scannable.
+4. **Rebuild.** A fresh PDF at the corrected page sizes, with
+   native selectable text at the original positions in embedded,
+   subsetted Unicode fonts (Liberation Sans regular/bold/italic
+   plus DejaVu Sans fallback for symbols and scripts Liberation
+   lacks), vector bars/boxes/rules/table grids/badges — gradient
+   bars and panels as real PDF axial shading, reported corner
+   radii and badge shapes honoured — clickable link annotations
+   (vision-reported targets plus URLs/e-mails detected in text),
+   and crops embedded compressed (packed 1-bit for
+   bilevel/QR, JPEG for greyscale/colour) at their original size
+   and place. No reflow. The source document's metadata (Info +
+   XMP), bookmarks, AcroForm fields with values, and link
+   annotations are carried over.
 5. **Verify.** The output is rendered again and compared against
    the source: ink coverage, selectable-text recall, block
-   overlap, and possible miscrops. The JSON report carries
-   per-page results plus stage timings and CPU/GPU utilization
-   (GPU via `nvidia-smi` when available).
+   overlap, and possible miscrops. Deterministic layout defects
+   are auto-repaired before rebuild (duplicate blocks dropped,
+   text moved off QR codes it grazes, absurd font sizes clamped,
+   miscrops expanded); anything that cannot be repaired safely is
+   flagged, never guessed. The JSON report carries per-page
+   results plus stage timings and CPU/GPU utilization (GPU via
+   `nvidia-smi` when available), and the Convert tab shows that
+   utilization after each conversion.
 
 Rendering, cleanup and verification run on CPU pools while the
 vision model works through a bounded queue, so the GPU is not
 waiting on PNG encoding and memory stays bounded on long manuals.
+
+**Presets** (Manual / Receipt / Form / Book, next to Pick PDF)
+tune the vision prompt and cleanup: receipts keep every amount
+and threshold crisper, forms preserve blank field boxes, books
+keep their margins and halftones, manuals auto-crop.
+
+**Review and training.** After a conversion the Convert tab shows
+source and output side by side (or a before/after slider), a
+per-block confidence heatmap overlay, and the per-page
+verification report. Click the output to flag a flaw with a
+category and note; **Re-run page with flags** feeds those flags
+back into the vision prompt and splices the rebuilt page in,
+keeping the prior output in `<output>.versions/` so **Undo page**
+can restore it (whole-output versions are also kept before any
+overwrite). **Export training bundle** writes one zip with
+`source.pdf`, `output.pdf`, `flags.json`, `report.json`, and
+`log.txt` — fixed entry names, source/output paths and file
+names redacted from the report and log. **Benchmark…** runs a
+local manifest of pairs (`{"pairs":[{"name","source","output"?}]}`,
+paths relative to the manifest; a pair without `output` is
+converted first) and reports mean ink ratio / grid MAE / text
+size per pair, writing `<manifest>.benchmark.json`.
+
+**Batch queue.** Drop several PDFs (or Add to batch) and run
+them sequentially — one conversion at a time, since the GPU
+vision queue is the bottleneck. Queue state is persisted after
+each document, so an overnight run that is interrupted resumes
+where it stopped with Run / resume.
 
 Everything is local. Your PDFs never leave your machine; the only
 network traffic is to Ollama on your own computer (and a GitHub
@@ -47,33 +95,31 @@ There is deliberately no text-only fallback: silently reflowing
 extracted text would lose the layout, the diagrams, and every
 scanned page.
 
-## Known gaps
+## Known limitations
 
 - Layout quality is the vision model's: a wrong bbox or a missed
   block lands in the output. Verification flags ink/text/overlap/
-  miscrop mismatches in the report, but nothing auto-repairs them
-  yet — check the warnings.
-- Text is set in Helvetica (regular/bold/italic). The original
-  font is not matched, and characters outside WinAnsi (most
-  non-Latin scripts, symbols like ✉) are dropped from the text
-  layer and reported as missing text.
-- Gradient section bars become a flat colour; panel boxes get a
-  standard corner radius; badge shapes are ellipse-or-rectangle.
-- Diagram cleanup thresholds near-grayscale art to bilevel, so
-  light grey washes can drop out; colour crops keep colour but
-  only the background is forced to pure white.
-- Original page size and blank areas are preserved as-is — no
-  auto-crop, deskew, or rotation of sideways content. A page
-  whose content occupies half a letter sheet stays that way.
-- Links are drawn as coloured underlined text but are not
-  clickable annotations yet. Form fields, bookmarks, and PDF
-  metadata beyond the title are not carried over.
-- Pdfium's native rendering is serialized by its thread-safe
-  bindings; the parallelism win is encode/cleanup/verify
-  overlapping vision, not simultaneous native renders.
-- Output crops are embedded as raw RGB (flate-compressed in
-  release builds), so files with many diagrams are larger than a
-  JPEG-based rebuild would be.
+  miscrop mismatches and the deterministic defects above are
+  auto-repaired, but a block the model never reported cannot be
+  invented — check the warnings.
+- Text is set in Liberation Sans (with DejaVu fallback), not the
+  original typeface. Characters with no glyph in either bundled
+  font — most CJK, Indic, and Thai scripts — are dropped from the
+  text layer and reported as missing text; everything else in the
+  BMP, including Greek, Cyrillic, Hebrew, Arabic (unshaped),
+  Armenian, Georgian, and symbols like ✉ ✓ ★, is carried.
+- Gradient bars/panels use a two-stop axial shading; multi-stop
+  or radial gradients are approximated by their end colours.
+- Sideways-page direction is a heuristic (lighter edge becomes
+  the top); a sideways page with a heavy header can come out
+  upside down, which verification ink checks will not catch —
+  the geometry note in the report says it was rotated.
+- Form fields are recreated with their names, types, positions,
+  and values, but appearance streams are regenerated by the
+  reader (`NeedAppearances`), and signature fields become plain
+  buttons — a signature cannot be carried over.
+- GPU utilization is measured via `nvidia-smi`; on Mac or
+  non-NVIDIA GPUs it is reported as not measured, never guessed.
 
 ## Download
 

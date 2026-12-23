@@ -18,9 +18,13 @@
 //! the caller reports the failure. No page is ever replaced with a
 //! text-only reflow or a placeholder.
 
-use crate::cleanup::{prepare_crops, PageTimings, PreparedPage};
-use crate::layout::PageLayout;
-use crate::render::{encode_png, ink_mask, render_page, InkMask, PageSize, RENDER_DPI};
+use crate::cleanup::{prepare_crops_with, PageTimings, PreparedPage};
+use crate::layout::{PageLayout, Preset};
+use crate::geometry::{correct_geometry_with, GeometryFix};
+use crate::render::{
+    encode_png, ink_mask, parallel_render_available, render_page, InkMask, PageSize, RENDER_DPI,
+};
+use crate::repair::repair_layout;
 use crate::vision::VisionClient;
 use image::RgbImage;
 use serde::Serialize;
@@ -63,6 +67,13 @@ pub struct PipelineStats {
     pub gpu_memory_used_max_mib: Option<u64>,
     pub gpu_samples: usize,
     pub gpu_note: String,
+    /// Native Pdfium renders ran in parallel (per-thread library
+    /// copies) rather than through the serialized bindings.
+    pub parallel_pdfium: bool,
+    pub deskewed_pages: usize,
+    pub autocropped_pages: usize,
+    pub sideways_pages: usize,
+    pub layout_repairs: usize,
 }
 
 struct RenderedPage {
@@ -74,6 +85,7 @@ struct RenderedPage {
     source_mask: InkMask,
     timings: PageTimings,
     enqueued_at: Instant,
+    geometry: GeometryFix,
 }
 
 struct VisionPage {
@@ -168,8 +180,76 @@ impl GpuSampler {
     }
 }
 
-/// Linux process CPU time (user+system) from /proc/self/stat.
+/// Process CPU time (user+system): getrusage on Unix,
+/// GetProcessTimes on Windows, /proc on Linux as a fallback.
 fn process_cpu_ms() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct FileTime {
+            low: u32,
+            high: u32,
+        }
+        extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn GetProcessTimes(
+                process: *mut std::ffi::c_void,
+                creation: *mut FileTime,
+                exit: *mut FileTime,
+                kernel: *mut FileTime,
+                user: *mut FileTime,
+            ) -> i32;
+        }
+        let (mut c, mut e, mut k, mut u) = (
+            FileTime::default(),
+            FileTime::default(),
+            FileTime::default(),
+            FileTime::default(),
+        );
+        let ok = unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &mut c,
+                &mut e,
+                &mut k,
+                &mut u,
+            )
+        };
+        if ok != 0 {
+            let ticks = |t: &FileTime| ((t.high as u64) << 32) | t.low as u64;
+            // FILETIME ticks are 100 ns.
+            return Some((ticks(&k) + ticks(&u)) / 10_000);
+        }
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct Timeval {
+            sec: i64,
+            usec: i64,
+        }
+        #[repr(C)]
+        struct Rusage {
+            utime: Timeval,
+            stime: Timeval,
+            rest: [i64; 14],
+        }
+        extern "C" {
+            fn getrusage(who: i32, usage: *mut Rusage) -> i32;
+        }
+        let mut usage = Rusage {
+            utime: Timeval::default(),
+            stime: Timeval::default(),
+            rest: [0; 14],
+        };
+        if unsafe { getrusage(0, &mut usage) } == 0 {
+            let ms = |t: &Timeval| (t.sec.max(0) as u64) * 1000 + (t.usec.max(0) as u64) / 1000;
+            return Some(ms(&usage.utime) + ms(&usage.stime));
+        }
+    }
     let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
     let after_comm = stat.rsplit(')').next()?;
     let fields: Vec<&str> = after_comm.split_whitespace().collect();
@@ -188,11 +268,22 @@ pub struct PipelineOutput {
 
 /// Run render -> vision -> cleanup for every page. `sizes` comes
 /// from a prior Pdfium pass so workers know each page's geometry.
+#[allow(dead_code)] // default-preset wrapper, used by tests
 pub fn run_pipeline(
     input: &Path,
     sizes: &[PageSize],
     ollama_url: &str,
     model: &str,
+) -> Result<PipelineOutput, String> {
+    run_pipeline_preset(input, sizes, ollama_url, model, Preset::Manual)
+}
+
+pub fn run_pipeline_preset(
+    input: &Path,
+    sizes: &[PageSize],
+    ollama_url: &str,
+    model: &str,
+    preset: Preset,
 ) -> Result<PipelineOutput, String> {
     let wall = Instant::now();
     let cpu_start = process_cpu_ms();
@@ -237,16 +328,21 @@ pub fn run_pipeline(
                     let (w_pt, h_pt) = (sizes[index].width_pt, sizes[index].height_pt);
                     let job = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let t = Instant::now();
-                        let image = render_page(&input_buf, index, w_pt, h_pt, RENDER_DPI)?;
+                        let rendered = render_page(&input_buf, index, w_pt, h_pt, RENDER_DPI)?;
                         let render_ms = t.elapsed().as_millis() as u64;
+                        // Deskew / sideways / auto-crop before
+                        // vision; corrected size travels with page.
+                        let (image, geometry) = correct_geometry_with(&rendered, preset.auto_crop());
+                        let width_pt = image.width() as f32 * 72.0 / RENDER_DPI;
+                        let height_pt = image.height() as f32 * 72.0 / RENDER_DPI;
                         let t = Instant::now();
                         let png = encode_png(&image)?;
                         let png_encode_ms = t.elapsed().as_millis() as u64;
                         let source_mask = ink_mask(&image);
                         Ok::<_, String>(RenderedPage {
                             index,
-                            width_pt: w_pt,
-                            height_pt: h_pt,
+                            width_pt,
+                            height_pt,
                             image,
                             png,
                             source_mask,
@@ -256,6 +352,7 @@ pub fn run_pipeline(
                                 ..Default::default()
                             },
                             enqueued_at: Instant::now(),
+                            geometry,
                         })
                     }));
                     match job {
@@ -315,12 +412,14 @@ pub fn run_pipeline(
                         page.enqueued_at.elapsed().as_millis() as u64;
                     let t = Instant::now();
                     let layout = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        client.layout_for_page(
+                        client.layout_for_page_with_context(
                             (page.index + 1) as u32,
                             page_count,
                             page.width_pt,
                             page.height_pt,
                             &page.png,
+                            None,
+                            preset,
                         )
                     }));
                     page.timings.vision_ms = t.elapsed().as_millis() as u64;
@@ -373,12 +472,16 @@ pub fn run_pipeline(
                 }
                 let page = &mut vision_page.rendered;
                 let t = Instant::now();
+                let layout_ref = &mut vision_page.layout;
+                let image_ref = &page.image;
                 let crops = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    prepare_crops(&page.image, &vision_page.layout)
+                    let repairs = repair_layout(layout_ref);
+                    let crops = prepare_crops_with(image_ref, layout_ref, preset.grey_wash_min_fraction());
+                    (crops, repairs)
                 }));
                 page.timings.cleanup_ms = t.elapsed().as_millis() as u64;
                 match crops {
-                    Ok(crops) => {
+                    Ok((crops, repairs)) => {
                         let prepared = PreparedPage {
                             index: page.index,
                             width_pt: page.width_pt,
@@ -387,6 +490,8 @@ pub fn run_pipeline(
                             crops,
                             source_mask: page.source_mask.clone(),
                             timings: page.timings.clone(),
+                            geometry_notes: page.geometry.notes.clone(),
+                            repair_notes: repairs,
                         };
                         if done_tx.send(prepared).is_err() {
                             return;
@@ -451,6 +556,20 @@ pub fn run_pipeline(
         stats.vision_total_ms += p.timings.vision_ms;
         stats.vision_queue_wait_total_ms += p.timings.vision_queue_wait_ms;
         stats.cleanup_total_ms += p.timings.cleanup_ms;
+    }
+    stats.parallel_pdfium = parallel_render_available();
+    // Geometry/repair counts are in per-page notes.
+    for p in &pages {
+        if p.geometry_notes.iter().any(|n| n.contains("deskewed")) {
+            stats.deskewed_pages += 1;
+        }
+        if p.geometry_notes.iter().any(|n| n.contains("auto-cropped")) {
+            stats.autocropped_pages += 1;
+        }
+        if p.geometry_notes.iter().any(|n| n.contains("sideways")) {
+            stats.sideways_pages += 1;
+        }
+        stats.layout_repairs += p.repair_notes.len();
     }
     let cpu_busy = stats.render_total_ms + stats.png_encode_total_ms + stats.cleanup_total_ms;
     let denom = (stats.wall_ms.max(1) * (workers as u64 * 2)) as f32;

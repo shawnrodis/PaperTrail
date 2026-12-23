@@ -1,0 +1,175 @@
+//! Deterministic auto-repair of vision layout defects, applied
+//! before rebuild (and re-checked by verification afterwards).
+//! Repairs never invent content: they remove duplicates the model
+//! emitted twice, drop a text block wholly contained in an
+//! identical larger one, shrink an absurd font size to its bbox,
+//! and split a text block that overlaps a QR code by moving the
+//! text bbox off the code when it only grazes it. Anything that
+//! cannot be repaired safely stays and is flagged by verification.
+
+use crate::layout::{BlockKind, PageLayout};
+
+fn norm_text(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Repair in place; returns human-readable repair notes (also
+/// appended to layout warnings by the caller).
+pub fn repair_layout(layout: &mut PageLayout) -> Vec<String> {
+    let mut notes = Vec::new();
+
+    // 1. Exact/near duplicates: same kind, same text, bboxes
+    //    overlapping >60% of the smaller. Keep the larger bbox.
+    let mut drop = vec![false; layout.blocks.len()];
+    for i in 0..layout.blocks.len() {
+        if drop[i] {
+            continue;
+        }
+        for j in (i + 1)..layout.blocks.len() {
+            if drop[j] {
+                continue;
+            }
+            let (a, b) = (&layout.blocks[i], &layout.blocks[j]);
+            if a.kind != b.kind || a.obscured || b.obscured {
+                continue;
+            }
+            let same_text = !a.text.trim().is_empty()
+                && norm_text(&a.text) == norm_text(&b.text);
+            let same_crop = a.kind.is_crop();
+            if !same_text && !same_crop {
+                continue;
+            }
+            let inter = a.bbox.intersection_area(&b.bbox);
+            let smaller = a.bbox.area().min(b.bbox.area()).max(f32::EPSILON);
+            if inter / smaller > 0.6 {
+                let victim = if a.bbox.area() >= b.bbox.area() { j } else { i };
+                drop[victim] = true;
+                notes.push(format!(
+                    "auto-repair: dropped duplicate {} block {victim} (same content as block {})",
+                    a.kind.as_str(),
+                    if victim == i { j } else { i }
+                ));
+                if victim == i {
+                    break;
+                }
+            }
+        }
+    }
+    if drop.iter().any(|d| *d) {
+        let mut idx = 0;
+        layout.blocks.retain(|_| {
+            let keep = !drop[idx];
+            idx += 1;
+            keep
+        });
+    }
+
+    // 2. Text grazing a QR code: shrink the text bbox off the code
+    //    (only when the overlap is a graze, <40% of the text area;
+    //    a text block mostly over a QR is left for verification).
+    let qr_boxes: Vec<_> = layout
+        .blocks
+        .iter()
+        .filter(|b| b.kind == BlockKind::Qr)
+        .map(|b| b.bbox)
+        .collect();
+    for block in layout.blocks.iter_mut() {
+        if block.kind != BlockKind::Text {
+            continue;
+        }
+        for qr in &qr_boxes {
+            let inter = block.bbox.intersection_area(qr);
+            if inter <= 0.0 || inter / block.bbox.area().max(f32::EPSILON) > 0.4 {
+                continue;
+            }
+            // Push the nearest text edge out of the QR box.
+            let overlaps_x = block.bbox.x0 < qr.x1 && block.bbox.x1 > qr.x0;
+            let overlaps_y = block.bbox.y0 < qr.y1 && block.bbox.y1 > qr.y0;
+            if overlaps_x && overlaps_y {
+                if block.bbox.x0 < qr.x0 && block.bbox.x1 > qr.x0 {
+                    block.bbox.x1 = qr.x0;
+                } else if block.bbox.x1 > qr.x1 && block.bbox.x0 < qr.x1 {
+                    block.bbox.x0 = qr.x1;
+                } else if block.bbox.y0 < qr.y0 && block.bbox.y1 > qr.y0 {
+                    block.bbox.y1 = qr.y0;
+                } else if block.bbox.y1 > qr.y1 && block.bbox.y0 < qr.y1 {
+                    block.bbox.y0 = qr.y1;
+                }
+                notes.push(
+                    "auto-repair: moved text bbox off QR code it grazed".to_string(),
+                );
+            }
+        }
+    }
+
+    // 3. Absurd font sizes: a reported size whose line height
+    //    exceeds the bbox slot by >2.5x would bury neighbouring
+    //    blocks; clamp to the slot. (Page height unknown here, so
+    //    use relative units: bbox height fraction of a nominal
+    //    792pt page.)
+    for block in layout.blocks.iter_mut() {
+        if let Some(fs) = block.font_size_pt {
+            let lines = block.text.lines().count().max(1) as f32;
+            let slot_pt = block.bbox.height() * 792.0 / lines;
+            if slot_pt > 4.0 && fs > slot_pt * 2.5 {
+                block.font_size_pt = Some((slot_pt * 0.9).clamp(4.0, 144.0));
+                notes.push(format!(
+                    "auto-repair: clamped {} font size {fs:.0}pt to bbox slot",
+                    block.kind.as_str()
+                ));
+            }
+        }
+    }
+    notes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::parse_layout;
+
+    #[test]
+    fn drops_duplicate_text_and_crop_blocks() {
+        let mut l = parse_layout(
+            r#"{"blocks":[
+              {"kind":"text","bbox":[100,100,900,200],"text":"Attach the panel"},
+              {"kind":"text","bbox":[110,105,890,195],"text":"Attach  the panel"},
+              {"kind":"diagram","bbox":[100,300,500,600]},
+              {"kind":"diagram","bbox":[105,305,495,595]},
+              {"kind":"text","bbox":[100,700,900,760],"text":"Different line"}
+            ]}"#,
+        )
+        .unwrap();
+        let notes = repair_layout(&mut l);
+        assert_eq!(l.blocks.len(), 3, "notes: {notes:?}");
+        assert_eq!(notes.len(), 2);
+    }
+
+    #[test]
+    fn moves_text_off_qr_and_clamps_font() {
+        let mut l = parse_layout(
+            r#"{"blocks":[
+              {"kind":"text","bbox":[100,100,760,140],"text":"Scan me","font_size_pt":90},
+              {"kind":"qr","bbox":[700,80,950,330]}
+            ]}"#,
+        )
+        .unwrap();
+        let notes = repair_layout(&mut l);
+        assert!(l.blocks[0].bbox.x1 <= 0.7 + f32::EPSILON);
+        assert!(l.blocks[0].font_size_pt.unwrap() < 90.0);
+        assert_eq!(notes.len(), 2);
+    }
+
+    #[test]
+    fn clean_layout_untouched() {
+        let mut l = parse_layout(
+            r#"{"blocks":[{"kind":"text","bbox":[100,100,900,200],"text":"Hello","font_size_pt":11}]}"#,
+        )
+        .unwrap();
+        assert!(repair_layout(&mut l).is_empty());
+        assert_eq!(l.blocks.len(), 1);
+    }
+}

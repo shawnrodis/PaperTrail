@@ -1,9 +1,10 @@
 // PaperTrail — Flutter UI, Rust core (RustDesk-style).
 //
-// Rebuilds scanned manuals into native-looking PDFs: real
-// selectable text, clean vector rules/boxes, and cleaned line-art
-// crops for diagrams, instead of a blurry page scan with a hidden
-// OCR layer. The conversion pipeline itself (Pdfium 300 dpi
+// Rebuilds scanned documents — manuals, forms, letters, reports,
+// books, anything scanned — into native-looking PDFs: real
+// selectable text, clean vector rules/boxes, and cleaned crops
+// for diagrams and photos, instead of a blurry page scan with a
+// hidden OCR layer. The conversion pipeline itself (Pdfium 300 dpi
 // render, Ollama vision layout, cleanup, rebuild, verify) lives
 // in the Rust core and is
 // called through lib/rust_bridge.dart (pt_version / pt_convert /
@@ -38,6 +39,7 @@
 
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:crypto/crypto.dart' as crypto;
@@ -80,23 +82,28 @@ class Settings {
   // problem can be diagnosed after the fact; Copy log / Open log
   // live next to the toggle. See lib/diagnostics.dart.
   bool diagnosticsLogging;
+  // Document preset: manual | receipt | form | book.
+  String preset;
 
   Settings({
     this.ollamaUrl = 'http://localhost:11434',
     this.model = 'qwen2.5vl',
     this.diagnosticsLogging = true,
+    this.preset = 'manual',
   });
 
   Map<String, dynamic> toJson() => {
         'ollamaUrl': ollamaUrl,
         'model': model,
         'diagnosticsLogging': diagnosticsLogging,
+        'preset': preset,
       };
 
   static Settings fromJson(Map<String, dynamic> j) => Settings(
         ollamaUrl: j['ollamaUrl'] as String? ?? 'http://localhost:11434',
         model: j['model'] as String? ?? 'qwen2.5vl',
         diagnosticsLogging: j['diagnosticsLogging'] as bool? ?? true,
+        preset: j['preset'] as String? ?? 'manual',
       );
 }
 
@@ -407,6 +414,23 @@ class _HomePageState extends State<HomePage>
   final TextEditingController _outputController = TextEditingController();
   bool converting = false;
   final List<String> statusLog = [];
+  // Last conversion's pipeline stats (CPU/GPU utilization etc.)
+  // from the core JSON report; null until a conversion finishes.
+  Map<String, dynamic>? lastPipeline;
+  // Review / training state.
+  Map<String, dynamic>? lastResult;
+  int reviewPage = 0;
+  Uint8List? reviewSourcePng;
+  Uint8List? reviewOutputPng;
+  bool reviewLoading = false;
+  bool showHeatmap = false;
+  bool sliderMode = false;
+  double sliderValue = 0.5;
+  final List<Map<String, dynamic>> flags = [];
+  Map<String, dynamic>? benchmarkResult;
+  // Batch queue: [{input, output, status}] persisted for resume.
+  final List<Map<String, dynamic>> batchQueue = [];
+  bool batchRunning = false;
   final ScrollController _logScroll = ScrollController();
 
   // Ollama setup (Settings card + Convert status strip).
@@ -485,6 +509,7 @@ class _HomePageState extends State<HomePage>
       // throttle), after the persisted update state loads so the
       // patch baseline and per-asset dismiss are known before
       // deciding.
+      await _loadBatchQueue();
       _updateState = await loadUpdateState();
       _checkUpdates();
       // Ollama status on opening too, so Convert/Settings show
@@ -599,7 +624,18 @@ class _HomePageState extends State<HomePage>
         output: output,
         ollamaUrl: settings.ollamaUrl,
         model: settings.model,
+        preset: settings.preset,
       );
+      if (mounted) {
+        setState(() {
+          lastResult = result;
+          reviewPage = 0;
+        });
+      }
+      final pipeline = result['pipeline'];
+      if (pipeline is Map<String, dynamic>) {
+        setState(() => lastPipeline = pipeline);
+      }
       final coreLog = result['log'];
       if (coreLog is List) {
         for (final line in coreLog) {
@@ -612,6 +648,7 @@ class _HomePageState extends State<HomePage>
             '${pages is num ? ' ($pages page(s))' : ''}');
         diag.log('convert ok: ${p.basename(output)}'
             '${pages is num ? ', $pages page(s)' : ''}');
+        await _loadReviewPage();
       } else {
         final error = (result['error'] as String?) ?? 'unknown error';
         _appendLog('Conversion failed: $error');
@@ -1922,6 +1959,702 @@ class _HomePageState extends State<HomePage>
     );
   }
 
+  Widget _utilBar(String label, double? fraction, String value) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Row(children: [
+        SizedBox(width: 92, child: Text(label)),
+        Expanded(
+          child: LinearProgressIndicator(
+            value: fraction?.clamp(0.0, 1.0),
+            minHeight: 8,
+            borderRadius: BorderRadius.circular(4),
+          ),
+        ),
+        const SizedBox(width: 10),
+        SizedBox(
+          width: 150,
+          child: Text(value, style: const TextStyle(color: navyMuted)),
+        ),
+      ]),
+    );
+  }
+
+  /// CPU/GPU utilization + stage timings from the core's JSON
+  /// pipeline stats, shown after a conversion.
+  Widget _utilizationPanel() {
+    final p = lastPipeline;
+    if (p == null) return const SizedBox.shrink();
+    double? num_(String key) => (p[key] as num?)?.toDouble();
+    String ms(String key) {
+      final v = num_(key);
+      if (v == null) return '—';
+      return v >= 1000 ? '${(v / 1000).toStringAsFixed(1)} s' : '${v.round()} ms';
+    }
+
+    final cpuUtil = num_('cpu_pool_utilization');
+    final gpuAvg = num_('gpu_util_avg_pct');
+    final gpuMax = num_('gpu_util_max_pct');
+    final gpuMem = num_('gpu_memory_used_max_mib');
+    final processCpu = num_('process_cpu_ms');
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('Last conversion — CPU / GPU',
+                style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+            const SizedBox(height: 6),
+            _utilBar(
+              'CPU pools',
+              cpuUtil,
+              cpuUtil == null
+                  ? 'not measured'
+                  : '${(cpuUtil * 100).round()}% '
+                      '(${p['cpu_workers_render']}+${p['cpu_workers_cleanup']} workers'
+                      '${p['parallel_pdfium'] == true ? ', parallel Pdfium' : ''})',
+            ),
+            _utilBar(
+              'GPU (vision)',
+              gpuAvg == null ? null : gpuAvg / 100,
+              gpuAvg == null
+                  ? (p['gpu_note']?.toString() ?? 'not measured')
+                  : 'avg ${gpuAvg.round()}%, max ${gpuMax?.round() ?? '—'}%'
+                      '${gpuMem == null ? '' : ', ${gpuMem.round()} MiB'}',
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Wall ${ms('wall_ms')} · render ${ms('render_total_ms')} · '
+              'vision ${ms('vision_total_ms')} · cleanup ${ms('cleanup_total_ms')} · '
+              'rebuild ${ms('rebuild_ms')} · verify ${ms('verify_total_ms')}'
+              '${processCpu == null ? '' : ' · process CPU ${ms('process_cpu_ms')}'}',
+              style: const TextStyle(color: navyMuted),
+            ),
+            if ((p['deskewed_pages'] as num? ?? 0) > 0 ||
+                (p['autocropped_pages'] as num? ?? 0) > 0 ||
+                (p['sideways_pages'] as num? ?? 0) > 0 ||
+                (p['layout_repairs'] as num? ?? 0) > 0)
+              Text(
+                'Geometry/repair: ${p['deskewed_pages'] ?? 0} deskewed, '
+                '${p['sideways_pages'] ?? 0} sideways uprighted, '
+                '${p['autocropped_pages'] ?? 0} auto-cropped, '
+                '${p['layout_repairs'] ?? 0} layout repair(s)',
+                style: const TextStyle(color: navyMuted),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ------------------------------------------------- review / training
+
+  int get _reviewPageCount =>
+      (lastResult?['pages'] as num?)?.toInt() ??
+      (lastResult?['output_pages'] as num?)?.toInt() ??
+      0;
+
+  Future<void> _loadReviewPage() async {
+    final input = inputPath;
+    final output = _outputController.text.trim();
+    if (input == null || output.isEmpty || _reviewPageCount == 0) return;
+    setState(() => reviewLoading = true);
+    try {
+      final src = await RustBridge.renderPagePng(path: input, page: reviewPage);
+      final out =
+          await RustBridge.renderPagePng(path: output, page: reviewPage);
+      if (!mounted) return;
+      setState(() {
+        reviewSourcePng = src['ok'] == true
+            ? base64Decode(src['png_base64'] as String)
+            : null;
+        reviewOutputPng = out['ok'] == true
+            ? base64Decode(out['png_base64'] as String)
+            : null;
+      });
+      if (src['ok'] != true) {
+        _appendLog('Review render (source): ${src['error']}');
+      }
+      if (out['ok'] != true) {
+        _appendLog('Review render (output): ${out['error']}');
+      }
+    } catch (e) {
+      _appendLog('Review render failed: $e');
+    }
+    if (mounted) setState(() => reviewLoading = false);
+  }
+
+  static const _flagCategories = [
+    'missing-text',
+    'wrong-text',
+    'layout-shift',
+    'miscrop',
+    'diagram-damage',
+    'colour',
+    'link',
+    'other',
+  ];
+
+  Future<void> _flagAt(double x, double y) async {
+    var category = _flagCategories.first;
+    final noteController = TextEditingController();
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Flag flaw — page ${reviewPage + 1}'),
+        content: Column(mainAxisSize: MainAxisSize.min, children: [
+          DropdownButtonFormField<String>(
+            value: category,
+            decoration: const InputDecoration(labelText: 'Category'),
+            items: _flagCategories
+                .map((c) => DropdownMenuItem(value: c, child: Text(c)))
+                .toList(),
+            onChanged: (v) => category = v ?? category,
+          ),
+          TextField(
+            controller: noteController,
+            decoration: const InputDecoration(
+                labelText: 'Note (what is wrong here?)'),
+            maxLines: 3,
+          ),
+        ]),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel')),
+          ElevatedButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Flag it')),
+        ],
+      ),
+    );
+    if (saved == true && mounted) {
+      setState(() => flags.add({
+            'page': reviewPage + 1,
+            'x': double.parse(x.toStringAsFixed(3)),
+            'y': double.parse(y.toStringAsFixed(3)),
+            'category': category,
+            'note': noteController.text.trim(),
+          }));
+      _appendLog('Flagged page ${reviewPage + 1} ($category) at '
+          '${(x * 100).round()}%, ${(y * 100).round()}%');
+    }
+  }
+
+  String _flagContextForPage(int page) {
+    final pageFlags = flags.where((f) => f['page'] == page + 1).toList();
+    if (pageFlags.isEmpty) return '';
+    return pageFlags
+        .map((f) => '- [${f['category']}] at x=${f['x']}, y=${f['y']} '
+            '(0-1 page coords): ${f['note']}')
+        .join('\n');
+  }
+
+  Future<void> _retryCurrentPage() async {
+    final input = inputPath;
+    final output = _outputController.text.trim();
+    if (input == null || output.isEmpty || converting) return;
+    setState(() => converting = true);
+    try {
+      final result = await RustBridge.retryPage(
+        input: input,
+        output: output,
+        page: reviewPage,
+        ollamaUrl: settings.ollamaUrl,
+        model: settings.model,
+        flagContext: _flagContextForPage(reviewPage),
+        preset: settings.preset,
+      );
+      final log = result['log'];
+      if (log is List) {
+        for (final line in log) {
+          _appendLog(line.toString());
+        }
+      }
+      if (result['ok'] == true) {
+        _appendLog('Page ${reviewPage + 1} re-run done'
+            '${result['version_path'] != null ? ' (prior version kept for undo)' : ''}.');
+        await _loadReviewPage();
+      } else {
+        _appendLog('Retry failed: ${result['error']}');
+      }
+    } catch (e) {
+      _appendLog('Retry failed: $e');
+    }
+    if (mounted) setState(() => converting = false);
+  }
+
+  Future<void> _undoCurrentPage() async {
+    final output = _outputController.text.trim();
+    if (output.isEmpty) return;
+    try {
+      final result =
+          await RustBridge.undoPage(output: output, page: reviewPage);
+      if (result['ok'] == true) {
+        _appendLog('Page ${reviewPage + 1} restored from '
+            '${p.basename(result['version_path'].toString())} '
+            '(versions are kept; re-run to redo).');
+        await _loadReviewPage();
+      } else {
+        _appendLog('Undo: ${result['error']}');
+      }
+    } catch (e) {
+      _appendLog('Undo failed: $e');
+    }
+  }
+
+  Future<void> _exportBundle() async {
+    final input = inputPath;
+    final output = _outputController.text.trim();
+    if (input == null || output.isEmpty) return;
+    final zipPath = await FilePicker.platform.saveFile(
+      dialogTitle: 'Save training bundle',
+      fileName: 'papertrail-training-bundle.zip',
+      type: FileType.custom,
+      allowedExtensions: ['zip'],
+    );
+    if (zipPath == null) return;
+    try {
+      final spec = jsonEncode({
+        'source': input,
+        'output': output,
+        'flags': flags,
+        'report': lastResult ?? {},
+        'log': statusLog,
+      });
+      final result = await RustBridge.exportTrainingBundle(
+          specJson: spec, zipPath: zipPath);
+      if (result['ok'] == true) {
+        _appendLog('Training bundle saved: ${p.basename(zipPath)} '
+            '(${result['flags']} flag(s), paths redacted).');
+      } else {
+        _appendLog('Bundle export failed: ${result['error']}');
+      }
+    } catch (e) {
+      _appendLog('Bundle export failed: $e');
+    }
+  }
+
+  Future<void> _runBenchmark() async {
+    final picked = await FilePicker.platform.pickFiles(
+      dialogTitle: 'Pick benchmark manifest JSON',
+      type: FileType.custom,
+      allowedExtensions: ['json'],
+    );
+    final manifest = picked?.files.single.path;
+    if (manifest == null) return;
+    _appendLog('Running benchmark ${p.basename(manifest)}…');
+    try {
+      final result = await RustBridge.benchmark(
+        manifestPath: manifest,
+        ollamaUrl: settings.ollamaUrl,
+        model: settings.model,
+      );
+      if (mounted) setState(() => benchmarkResult = result);
+      final pairs = result['pairs'];
+      if (pairs is List) {
+        for (final pair in pairs) {
+          if (pair is Map) {
+            _appendLog('benchmark ${pair['name']}: '
+                'ink ratio ${(pair['mean_ink_ratio'] as num?)?.toStringAsFixed(2)}, '
+                'grid MAE ${(pair['mean_ink_grid_mae'] as num?)?.toStringAsFixed(3)}, '
+                'text ${pair['output_text_chars']} chars'
+                '${pair['error'] != null ? ' — ${pair['error']}' : ''}');
+          }
+        }
+      }
+      if (result['error'] != null) {
+        _appendLog('Benchmark: ${result['error']}');
+      } else {
+        _appendLog('Benchmark done'
+            '${result['report_path'] != null ? ' (report: ${p.basename(result['report_path'].toString())})' : ''}.');
+      }
+    } catch (e) {
+      _appendLog('Benchmark failed: $e');
+    }
+  }
+
+  // ---------------------------------------------------------- batch queue
+
+  Future<File> _batchQueueFile() async {
+    final dir = await getApplicationSupportDirectory();
+    await dir.create(recursive: true);
+    return File(p.join(dir.path, 'papertrail_batch_queue.json'));
+  }
+
+  Future<void> _persistBatchQueue() async {
+    try {
+      final f = await _batchQueueFile();
+      await f.writeAsString(jsonEncode(batchQueue));
+    } catch (_) {}
+  }
+
+  Future<void> _loadBatchQueue() async {
+    try {
+      final f = await _batchQueueFile();
+      if (!await f.exists()) return;
+      final decoded = jsonDecode(await f.readAsString());
+      if (decoded is List && mounted) {
+        setState(() {
+          batchQueue
+            ..clear()
+            ..addAll(decoded
+                .whereType<Map>()
+                .map((e) => e.map((k, v) => MapEntry(k.toString(), v))));
+          // Anything mid-flight when the app closed is resumable.
+          for (final item in batchQueue) {
+            if (item['status'] == 'running') item['status'] = 'pending';
+          }
+        });
+      }
+    } catch (_) {}
+  }
+
+  void _addToBatch(List<String> paths) {
+    setState(() {
+      for (final path in paths) {
+        if (p.extension(path).toLowerCase() != '.pdf') continue;
+        if (batchQueue.any((q) => q['input'] == path)) continue;
+        batchQueue.add({
+          'input': path,
+          'output': p.join(p.dirname(path),
+              '${p.basenameWithoutExtension(path)}-PaperTrail.pdf'),
+          'status': 'pending',
+        });
+      }
+    });
+    _persistBatchQueue();
+  }
+
+  /// Sequential batch: one conversion at a time (the GPU vision
+  /// queue is the bottleneck), state persisted after each item so
+  /// an overnight run can resume where it stopped.
+  Future<void> _runBatch() async {
+    if (batchRunning) return;
+    setState(() => batchRunning = true);
+    var done = 0;
+    var failed = 0;
+    for (final item in batchQueue) {
+      if (item['status'] == 'done') continue;
+      if (!mounted) break;
+      setState(() => item['status'] = 'running');
+      await _persistBatchQueue();
+      _appendLog('Batch: converting ${p.basename(item['input'].toString())}…');
+      try {
+        final result = await RustBridge.convert(
+          input: item['input'].toString(),
+          output: item['output'].toString(),
+          ollamaUrl: settings.ollamaUrl,
+          model: settings.model,
+          preset: settings.preset,
+        );
+        final ok = result['ok'] == true;
+        if (mounted) {
+          setState(() {
+            item['status'] = ok ? 'done' : 'failed';
+            item['error'] = ok ? null : result['error']?.toString();
+            item['pages'] = result['pages'];
+          });
+        }
+        if (ok) {
+          done++;
+        } else {
+          failed++;
+          _appendLog('Batch failed: ${p.basename(item['input'].toString())} '
+              '— ${result['error']}');
+        }
+      } catch (e) {
+        failed++;
+        if (mounted) {
+          setState(() {
+            item['status'] = 'failed';
+            item['error'] = e.toString();
+          });
+        }
+      }
+      await _persistBatchQueue();
+    }
+    _appendLog('Batch finished: $done done, $failed failed, '
+        '${batchQueue.where((q) => q['status'] == 'done').length}/'
+        '${batchQueue.length} total done.');
+    diag.log('batch finished: $done done, $failed failed');
+    diag.flush();
+    if (mounted) setState(() => batchRunning = false);
+  }
+
+  Widget _batchPanel() {
+    if (batchQueue.isEmpty) return const SizedBox.shrink();
+    final pending =
+        batchQueue.where((q) => q['status'] != 'done').length;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            const Expanded(
+              child: Text('Batch queue',
+                  style:
+                      TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+            ),
+            ElevatedButton.icon(
+              onPressed: batchRunning || pending == 0 ? null : _runBatch,
+              icon: const Icon(Icons.play_arrow),
+              label: Text(batchRunning
+                  ? 'Running…'
+                  : 'Run / resume ($pending pending)'),
+            ),
+            const SizedBox(width: 8),
+            TextButton(
+              onPressed: batchRunning
+                  ? null
+                  : () {
+                      setState(() => batchQueue
+                          .removeWhere((q) => q['status'] == 'done'));
+                      _persistBatchQueue();
+                    },
+              child: const Text('Clear done'),
+            ),
+          ]),
+          const SizedBox(height: 6),
+          for (final item in batchQueue)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 2),
+              child: Row(children: [
+                Icon(
+                  item['status'] == 'done'
+                      ? Icons.check_circle_outline
+                      : item['status'] == 'running'
+                          ? Icons.hourglass_top
+                          : item['status'] == 'failed'
+                              ? Icons.error_outline
+                              : Icons.schedule,
+                  size: 16,
+                  color: navyMuted,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '${p.basename(item['input'].toString())} — ${item['status']}'
+                    '${item['error'] != null ? ': ${item['error']}' : ''}',
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ]),
+            ),
+        ]),
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------- review UI
+
+  List<dynamic> get _currentBlockBoxes {
+    final reports = lastResult?['page_reports'];
+    if (reports is List && reviewPage < reports.length) {
+      final boxes = (reports[reviewPage] as Map?)?['block_boxes'];
+      if (boxes is List) return boxes;
+    }
+    return const [];
+  }
+
+  Widget _pageImage(Uint8List? png, String label, {bool flaggable = false}) {
+    return Column(children: [
+      Text(label, style: const TextStyle(color: navyMuted)),
+      const SizedBox(height: 4),
+      Container(
+        height: 420,
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: navyCardBorder),
+        ),
+        child: png == null
+            ? const Center(
+                child: Text('not rendered',
+                    style: TextStyle(color: navyMuted)))
+            : LayoutBuilder(builder: (context, constraints) {
+                final image = Image.memory(png, fit: BoxFit.contain);
+                final stack = Stack(fit: StackFit.expand, children: [
+                  image,
+                  if (flaggable && showHeatmap)
+                    CustomPaint(
+                        painter: _HeatmapPainter(_currentBlockBoxes)),
+                  if (flaggable)
+                    CustomPaint(
+                        painter: _FlagPainter(flags
+                            .where((f) => f['page'] == reviewPage + 1)
+                            .toList())),
+                ]);
+                if (!flaggable) return stack;
+                return GestureDetector(
+                  onTapDown: (details) {
+                    final x = (details.localPosition.dx /
+                            constraints.maxWidth)
+                        .clamp(0.0, 1.0);
+                    final y = (details.localPosition.dy / 420)
+                        .clamp(0.0, 1.0);
+                    _flagAt(x, y);
+                  },
+                  child: stack,
+                );
+              }),
+      ),
+    ]);
+  }
+
+  Widget _reviewPanel() {
+    if (lastResult == null || _reviewPageCount == 0) {
+      return const SizedBox.shrink();
+    }
+    final reports = lastResult?['page_reports'];
+    Map? pageReport;
+    if (reports is List && reviewPage < reports.length) {
+      pageReport = reports[reviewPage] as Map?;
+    }
+    final verification = pageReport?['verification'] as Map?;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            const Expanded(
+              child: Text('Review — click the output to flag a flaw',
+                  style:
+                      TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+            ),
+            IconButton(
+              onPressed: reviewPage > 0
+                  ? () {
+                      setState(() => reviewPage--);
+                      _loadReviewPage();
+                    }
+                  : null,
+              icon: const Icon(Icons.chevron_left),
+            ),
+            Text('Page ${reviewPage + 1} / $_reviewPageCount'),
+            IconButton(
+              onPressed: reviewPage + 1 < _reviewPageCount
+                  ? () {
+                      setState(() => reviewPage++);
+                      _loadReviewPage();
+                    }
+                  : null,
+              icon: const Icon(Icons.chevron_right),
+            ),
+          ]),
+          Wrap(spacing: 8, runSpacing: 4, children: [
+            FilterChip(
+              label: const Text('Confidence heatmap'),
+              selected: showHeatmap,
+              onSelected: (v) => setState(() => showHeatmap = v),
+            ),
+            FilterChip(
+              label: const Text('Before/after slider'),
+              selected: sliderMode,
+              onSelected: (v) => setState(() => sliderMode = v),
+            ),
+            ElevatedButton.icon(
+              onPressed: converting ? null : _retryCurrentPage,
+              icon: const Icon(Icons.replay),
+              label: const Text('Re-run page with flags'),
+            ),
+            OutlinedButton.icon(
+              onPressed: _undoCurrentPage,
+              icon: const Icon(Icons.undo),
+              label: const Text('Undo page'),
+            ),
+            OutlinedButton.icon(
+              onPressed: _exportBundle,
+              icon: const Icon(Icons.archive_outlined),
+              label: Text('Export training bundle (${flags.length} flags)'),
+            ),
+            OutlinedButton.icon(
+              onPressed: _runBenchmark,
+              icon: const Icon(Icons.speed),
+              label: const Text('Benchmark…'),
+            ),
+          ]),
+          const SizedBox(height: 8),
+          if (reviewLoading) const LinearProgressIndicator(),
+          if (sliderMode) ...[
+            SizedBox(
+              height: 460,
+              child: Stack(fit: StackFit.expand, children: [
+                _pageImage(reviewSourcePng, 'Source'),
+                ClipRect(
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    widthFactor: sliderValue,
+                    child: SizedBox(
+                      width: MediaQuery.of(context).size.width,
+                      child: _pageImage(reviewOutputPng, 'Output',
+                          flaggable: true),
+                    ),
+                  ),
+                ),
+              ]),
+            ),
+            Slider(
+              value: sliderValue,
+              onChanged: (v) => setState(() => sliderValue = v),
+            ),
+          ] else
+            Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Expanded(child: _pageImage(reviewSourcePng, 'Source')),
+              const SizedBox(width: 10),
+              Expanded(
+                  child: _pageImage(reviewOutputPng, 'Output (click to flag)',
+                      flaggable: true)),
+            ]),
+          if (verification != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              'Verification page ${reviewPage + 1}: '
+              'ink ratio ${(verification['ink_ratio'] as num?)?.toStringAsFixed(2)}, '
+              'grid MAE ${(verification['ink_grid_mae'] as num?)?.toStringAsFixed(3)}, '
+              'text recall ${(((verification['text_token_recall'] as num?) ?? 0) * 100).round()}%, '
+              '${(verification['overlaps'] as List?)?.length ?? 0} overlap(s), '
+              '${(verification['miscrops'] as List?)?.length ?? 0} miscrop(s), '
+              '${pageReport?['obscured_blocks'] ?? 0} obscured',
+              style: const TextStyle(color: navyMuted),
+            ),
+            for (final w in (pageReport?['warnings'] as List? ?? const []))
+              Text('• $w', style: const TextStyle(color: navyMuted)),
+          ],
+          if (flags.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            const Text('Flags',
+                style: TextStyle(fontWeight: FontWeight.w600)),
+            for (var i = 0; i < flags.length; i++)
+              Row(children: [
+                Expanded(
+                  child: Text('Page ${flags[i]['page']} '
+                      '[${flags[i]['category']}] '
+                      '${flags[i]['note']}'),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.close, size: 16),
+                  onPressed: () => setState(() => flags.removeAt(i)),
+                ),
+              ]),
+          ],
+          if (benchmarkResult != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              'Benchmark: mean ink ratio '
+              '${(benchmarkResult!['mean_ink_ratio'] as num?)?.toStringAsFixed(2)}, '
+              'mean grid MAE '
+              '${(benchmarkResult!['mean_ink_grid_mae'] as num?)?.toStringAsFixed(3)} '
+              'over ${(benchmarkResult!['pairs'] as List?)?.length ?? 0} pair(s)',
+              style: const TextStyle(color: navyMuted),
+            ),
+          ],
+        ]),
+      ),
+    );
+  }
+
   Widget _buildConvertTab() {
     return _tabPage(0, [
       _ollamaStatusStrip(),
@@ -1929,10 +2662,13 @@ class _HomePageState extends State<HomePage>
       DropTarget(
         onDragDone: (detail) {
           final paths = detail.files.map((f) => f.path).toList();
-          if (paths.isNotEmpty) _setInput(paths.first);
-          if (paths.length > 1) {
-            _appendLog('One PDF at a time for now — using the first, '
-                'ignored ${paths.length - 1} other file(s).');
+          if (paths.length == 1) {
+            _setInput(paths.first);
+          } else if (paths.length > 1) {
+            _setInput(paths.first);
+            _addToBatch(paths);
+            _appendLog('${paths.length} PDFs queued in the batch '
+                'queue below (runs sequentially, resumable).');
           }
         },
         child: GestureDetector(
@@ -1995,6 +2731,44 @@ class _HomePageState extends State<HomePage>
                     }),
             child: const Text('Clear'),
           ),
+        const SizedBox(width: 16),
+        const Text('Preset:'),
+        const SizedBox(width: 6),
+        DropdownButton<String>(
+          value: settings.preset,
+          items: const [
+            DropdownMenuItem(value: 'manual', child: Text('Manual')),
+            DropdownMenuItem(value: 'receipt', child: Text('Receipt')),
+            DropdownMenuItem(value: 'form', child: Text('Form')),
+            DropdownMenuItem(value: 'book', child: Text('Book')),
+          ],
+          onChanged: (v) {
+            if (v == null) return;
+            setState(() => settings.preset = v);
+            _save();
+          },
+        ),
+        const SizedBox(width: 16),
+        OutlinedButton.icon(
+          onPressed: () async {
+            final picked = await FilePicker.platform.pickFiles(
+              dialogTitle: 'Add PDFs to batch queue',
+              type: FileType.custom,
+              allowedExtensions: ['pdf'],
+              allowMultiple: true,
+            );
+            final paths = picked?.files
+                .map((f) => f.path)
+                .whereType<String>()
+                .toList();
+            if (paths != null && paths.isNotEmpty) {
+              _addToBatch(paths);
+              _appendLog('${paths.length} PDF(s) added to the batch queue.');
+            }
+          },
+          icon: const Icon(Icons.queue_outlined),
+          label: const Text('Add to batch'),
+        ),
       ]),
       const SizedBox(height: 10),
       Row(children: [
@@ -2033,6 +2807,18 @@ class _HomePageState extends State<HomePage>
       if (converting) ...[
         const SizedBox(height: 10),
         const LinearProgressIndicator(),
+      ],
+      if (lastPipeline != null) ...[
+        const SizedBox(height: 10),
+        _utilizationPanel(),
+      ],
+      if (batchQueue.isNotEmpty) ...[
+        const SizedBox(height: 10),
+        _batchPanel(),
+      ],
+      if (lastResult != null) ...[
+        const SizedBox(height: 10),
+        _reviewPanel(),
       ],
       const SizedBox(height: 12),
       const Text('Progress',
@@ -2350,19 +3136,25 @@ class _HomePageState extends State<HomePage>
                 'the core library is present)'
             : 'Rust core: $coreVersion'),
         const Text(
-            'Rebuilds scanned manuals into native-looking PDFs: '
-            'real selectable text, clean vector rules and boxes, '
-            'and cleaned line-art crops for diagrams — instead of '
-            'a blurry page scan with a hidden OCR layer.'),
+            'Rebuilds scanned documents — manuals, forms, letters, '
+            'reports, books, anything scanned — into native-looking '
+            'PDFs: real selectable text, clean vector rules and '
+            'boxes, and cleaned crops for diagrams and photos — '
+            'instead of a blurry page scan with a hidden OCR layer.'),
         const Text('How it works:\n'
-            '1. Render each scanned page at 300 dpi.\n'
-            '2. Clean up: grayscale, deskew, threshold, despeckle; '
-            'extract diagrams as clean black-on-white line art.\n'
-            '3. Read the text: embedded text layer first, then the '
-            'local Ollama vision model, then Tesseract.\n'
-            '4. Rebuild with native fonts, vector boxes/rules, and '
-            'the cleaned crops.\n'
-            '5. Verify the output page by page.'),
+            '1. Render each page at 300 dpi; deskew, upright '
+            'sideways pages, and auto-crop blank margins.\n'
+            '2. A local Ollama vision model reads the layout: '
+            'text, tables, diagrams, photos, QR codes, links.\n'
+            '3. Clean the crops onto pure white (line art, grey '
+            'washes, and colour photos each handled properly); '
+            'QR codes stay untouched and scannable.\n'
+            '4. Rebuild with embedded Unicode fonts, vector '
+            'shapes and gradients, clickable links, and the '
+            'document\'s bookmarks, form fields, and metadata '
+            'carried over.\n'
+            '5. Verify the output page by page against the '
+            'source, and report CPU/GPU use.'),
         const Text(
             'Everything runs on this machine. The only network '
             'calls are to your local Ollama and the GitHub update '
@@ -2412,4 +3204,69 @@ class _DashedBorderPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+}
+
+
+/// Confidence heatmap: per-block boxes coloured red (low) to
+/// green (high) by effective confidence from the core report.
+class _HeatmapPainter extends CustomPainter {
+  final List<dynamic> boxes;
+  _HeatmapPainter(this.boxes);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    for (final entry in boxes) {
+      if (entry is! Map) continue;
+      final bbox = entry['bbox'];
+      if (bbox is! List || bbox.length != 4) continue;
+      final conf = (entry['confidence'] as num?)?.toDouble() ?? 0.5;
+      final color = Color.lerp(
+          const Color(0xFFFF3B30), const Color(0xFF34C759), conf.clamp(0, 1))!;
+      final rect = Rect.fromLTRB(
+        (bbox[0] as num).toDouble() * size.width,
+        (bbox[1] as num).toDouble() * size.height,
+        (bbox[2] as num).toDouble() * size.width,
+        (bbox[3] as num).toDouble() * size.height,
+      );
+      canvas.drawRect(
+          rect, Paint()..color = color.withOpacity(0.28));
+      canvas.drawRect(
+          rect,
+          Paint()
+            ..color = color.withOpacity(0.9)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.2);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _HeatmapPainter oldDelegate) =>
+      oldDelegate.boxes != boxes;
+}
+
+/// Reviewer flag markers on the output page.
+class _FlagPainter extends CustomPainter {
+  final List<Map<String, dynamic>> pageFlags;
+  _FlagPainter(this.pageFlags);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()..color = const Color(0xFFFF9500);
+    final ring = Paint()
+      ..color = const Color(0xFFFF9500)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2;
+    for (final flag in pageFlags) {
+      final center = Offset(
+        ((flag['x'] as num?)?.toDouble() ?? 0) * size.width,
+        ((flag['y'] as num?)?.toDouble() ?? 0) * size.height,
+      );
+      canvas.drawCircle(center, 7, ring);
+      canvas.drawCircle(center, 2.5, paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _FlagPainter oldDelegate) =>
+      oldDelegate.pageFlags != pageFlags;
 }

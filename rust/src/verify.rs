@@ -277,6 +277,8 @@ mod tests {
             crops,
             source_mask: mask(true),
             timings: PageTimings::default(),
+            geometry_notes: Vec::new(),
+            repair_notes: Vec::new(),
         };
         let v = verify_page(&page, &mask(false), "Hello world");
         assert!(!v.overlaps.is_empty(), "text/text overlap flagged");

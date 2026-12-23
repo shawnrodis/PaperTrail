@@ -13,13 +13,16 @@ crate-type = ["cdylib", "rlib"]
 base64 = "0.22"
 # image 0.25 is the version pdfium-render 0.9.8's image_api returns,
 # so rendered pages flow through without a second image crate copy.
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# Per-thread Pdfium copies are dlopen-ed directly (see render.rs);
+# pdfium-render alone can only bind one serialized instance.
+libloading = "0.9"
 lopdf = "0.34"
 # Pinned: 0.9.8 binds the Pdfium 8179 API (its pdfium_latest feature).
 # The CI workflows bundle the matching bblanchon/pdfium-binaries
 # chromium/8179 build (SHA-256 pinned there); bump both together.
 pdfium-render = "=0.9.8"
-printpdf = "0.7"
+printpdf = { version = "0.7", features = ["font_subsetting"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

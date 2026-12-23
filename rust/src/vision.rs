@@ -8,7 +8,7 @@
 //! the validation error fed back; a second failure is a hard error
 //! naming the page. No layout is ever invented locally.
 
-use crate::layout::{parse_layout, vision_prompt, PageLayout};
+use crate::layout::{parse_layout, vision_prompt_preset, PageLayout, Preset};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use std::time::Duration;
 
@@ -81,6 +81,7 @@ impl VisionClient {
     }
 
     /// Layout for one rendered page, with one repair retry.
+    #[allow(dead_code)] // default-preset wrapper, used by tests
     pub fn layout_for_page(
         &self,
         page: u32,
@@ -89,7 +90,30 @@ impl VisionClient {
         height_pt: f32,
         png: &[u8],
     ) -> Result<PageLayout, String> {
-        let prompt = vision_prompt(page, page_count, width_pt, height_pt);
+        self.layout_for_page_with_context(page, page_count, width_pt, height_pt, png, None, Preset::Manual)
+    }
+
+    /// Layout with reviewer flag context from a previous attempt
+    /// (auto-retry): the flags are fed into the prompt so the model
+    /// fixes the specific flaws a human flagged.
+    pub fn layout_for_page_with_context(
+        &self,
+        page: u32,
+        page_count: usize,
+        width_pt: f32,
+        height_pt: f32,
+        png: &[u8],
+        flag_context: Option<&str>,
+        preset: Preset,
+    ) -> Result<PageLayout, String> {
+        let mut prompt = vision_prompt_preset(page, page_count, width_pt, height_pt, preset);
+        if let Some(context) = flag_context.filter(|c| !c.trim().is_empty()) {
+            prompt.push_str(&format!(
+                "\n\nA human reviewer flagged these flaws in the previous \
+                 rebuild of THIS page. Pay special attention to fixing \
+                 them; everything else must still be covered exactly:\n{context}"
+            ));
+        }
         let first = self
             .chat(&prompt, png)
             .map_err(|e| format!("page {page}: {e}"))?;
