@@ -10,6 +10,14 @@ original page design: real selectable text you can search and copy,
 vector section bars, boxes, rules and tables, and cleaned diagram
 and photo crops — instead of a blurry page scan. Windows and Mac.
 
+## Screenshots
+
+![Convert](docs/screenshots/papertrail-convert-v1.png)
+
+![Settings](docs/screenshots/papertrail-settings-v1.png)
+
+![About](docs/screenshots/papertrail-about-v1.png)
+
 ## How it works
 
 1. **Render.** Every page is rendered at 300 dpi with Pdfium
