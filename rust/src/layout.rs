@@ -600,10 +600,7 @@ fn salvage_offpage_crop(v: &serde_json::Value) -> Option<BBox> {
 /// anything structurally wrong is an error naming the block.
 pub fn parse_layout(content: &str) -> Result<PageLayout, String> { parse_layout_aspect(content, None) }
 pub fn parse_layout_aspect(content: &str, aspect: Option<f32>) -> Result<PageLayout, String> {
-    let json = extract_json_object(content)
-        .ok_or_else(|| "vision reply contains no JSON object".to_string())?;
-    let raw: RawLayout = serde_json::from_str(&json)
-        .map_err(|e| format!("vision layout JSON does not match the schema: {e}"))?;
+    let raw: RawLayout = parse_raw_layout(content)?;
 
     let mut layout = PageLayout::default();
     for (i, rb) in raw.blocks.into_iter().enumerate() {
@@ -763,6 +760,140 @@ pub fn parse_layout_aspect(content: &str, aspect: Option<f32>) -> Result<PageLay
         ));
     }
     Ok(layout)
+}
+
+
+/// Parse the raw layout, repairing the ways vision replies
+/// actually break (Soft-Tex p3: no JSON twice, conversion
+/// stopped): prose/fences around the object, a bare blocks
+/// array, trailing commas, smart quotes, and — most often —
+/// a reply truncated at the token limit mid-object, where
+/// every COMPLETE block object is salvaged instead of
+/// discarding the page.
+fn parse_raw_layout(content: &str) -> Result<RawLayout, String> {
+    let cleaned = content
+        .replace(['\u{201c}', '\u{201d}'], "\"")
+        .replace('\u{2019}', "'");
+    // 1. Every balanced {...} candidate, not just the first
+    //    (prose may contain braces before the real object).
+    let mut last_err = String::new();
+    for cand in balanced_objects(&cleaned) {
+        for attempt in [cand.clone(), strip_trailing_commas(&cand)] {
+            match serde_json::from_str::<RawLayout>(&attempt) {
+                Ok(raw) if !raw.blocks.is_empty() => return Ok(raw),
+                Ok(_) => last_err = "layout has no blocks".into(),
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+    }
+    // 2. Bare array of blocks.
+    if let Some(arr) = balanced_array(&cleaned) {
+        if let Ok(blocks) = serde_json::from_str::<Vec<RawBlock>>(
+            &strip_trailing_commas(&arr)) {
+            if !blocks.is_empty() { return Ok(RawLayout { blocks }); }
+        }
+    }
+    // 3. Truncated reply: salvage every complete block object
+    //    inside the blocks array.
+    let blocks = salvage_block_objects(&cleaned);
+    if !blocks.is_empty() {
+        return Ok(RawLayout { blocks });
+    }
+    Err(if cleaned.trim().is_empty() {
+        "vision reply was empty (no JSON object)".to_string()
+    } else if !cleaned.contains('{') {
+        format!("vision reply contains no JSON object ({} chars of prose)",
+                cleaned.chars().count())
+    } else {
+        format!("vision layout JSON does not match the schema: {last_err}")
+    })
+}
+
+fn strip_trailing_commas(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes: Vec<char> = s.chars().collect();
+    let mut in_str = false; let mut esc = false;
+    for (i, c) in bytes.iter().enumerate() {
+        if in_str {
+            if esc { esc = false; } else if *c == '\\' { esc = true; }
+            else if *c == '"' { in_str = false; }
+            out.push(*c); continue;
+        }
+        if *c == '"' { in_str = true; out.push(*c); continue; }
+        if *c == ',' {
+            let next = bytes[i+1..].iter().find(|c| !c.is_whitespace());
+            if matches!(next, Some('}') | Some(']')) { continue; }
+        }
+        out.push(*c);
+    }
+    out
+}
+
+/// Balanced {...} substrings starting at each '{' (string-aware),
+/// largest first so the outer object wins over nested ones.
+fn balanced_objects(content: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (start, _) in content.match_indices('{') {
+        if let Some(obj) = balanced_from(content, start, '{', '}') {
+            out.push(obj);
+        }
+        if out.len() > 64 { break; }
+    }
+    out.sort_by_key(|o| std::cmp::Reverse(o.len()));
+    out.dedup();
+    out
+}
+
+fn balanced_array(content: &str) -> Option<String> {
+    let start = content.find('[')?;
+    balanced_from(content, start, '[', ']')
+}
+
+fn balanced_from(content: &str, start: usize, open: char, close: char)
+    -> Option<String> {
+    let mut depth = 0i32; let mut in_str = false; let mut esc = false;
+    for (i, c) in content[start..].char_indices() {
+        if in_str {
+            if esc { esc = false; } else if c == '\\' { esc = true; }
+            else if c == '"' { in_str = false; }
+            continue;
+        }
+        if c == '"' { in_str = true; }
+        else if c == open { depth += 1; }
+        else if c == close {
+            depth -= 1;
+            if depth == 0 { return Some(content[start..=start+i].to_string()); }
+        }
+    }
+    None
+}
+
+/// Complete block objects from a truncated reply: locate the
+/// blocks array, then take each balanced {...} that parses as
+/// a block, in order, until the truncation point.
+fn salvage_block_objects(content: &str) -> Vec<RawBlock> {
+    let Some(blocks_at) = content.find("\"blocks\"") else {
+        return Vec::new();
+    };
+    let Some(arr_at) = content[blocks_at..].find('[')
+        .map(|i| blocks_at + i) else { return Vec::new(); };
+    let mut blocks = Vec::new();
+    let mut pos = arr_at + 1;
+    while pos < content.len() {
+        let Some(rel) = content[pos..].find('{') else { break; };
+        let start = pos + rel;
+        // A ']' before the next '{' ends the array cleanly.
+        if content[pos..start].contains(']') { break; }
+        let Some(obj) = balanced_from(content, start, '{', '}') else {
+            break; // truncated mid-block: keep what we have
+        };
+        pos = start + obj.len();
+        if let Ok(block) = serde_json::from_str::<RawBlock>(
+            &strip_trailing_commas(&obj)) {
+            blocks.push(block);
+        }
+    }
+    blocks
 }
 
 /// First balanced `{...}` object in the reply, string-aware.
@@ -993,6 +1124,27 @@ mod tests {
         assert!((l.blocks[7].row_y[1] - 0.5).abs() < 0.001);
         assert!(l.expected_text().contains("Hello"));
         assert!(l.expected_text().contains("PARTS"));
+    }
+
+    #[test]
+    fn salvages_truncated_prose_and_array_replies() {
+        // Soft-Tex p3: no JSON twice killed the document.
+        // Truncated at token limit: complete blocks survive.
+        let truncated = r##"{"blocks":[
+          {"kind":"text","bbox":[80,80,920,140],"text":"First"},
+          {"kind":"text","bbox":[80,160,920,220],"text":"Second"},
+          {"kind":"text","bbox":[80,240,920,300],"text":"Third cut off mid"##;
+        let l = parse_layout(truncated).unwrap();
+        assert_eq!(l.blocks.len(), 2);
+        assert!(l.expected_text().contains("Second"));
+        // Prose with braces before the object, trailing commas.
+        let prose = "Here is {the} layout:\n```json\n{\"blocks\":[{\"kind\":\"text\",\"bbox\":[0,0,500,100],\"text\":\"Hi\",},]}\n```";
+        assert_eq!(parse_layout(prose).unwrap().blocks.len(), 1);
+        // Bare array.
+        let arr = r##"[{"kind":"text","bbox":[0,0,500,100],"text":"Hi"}]"##;
+        assert_eq!(parse_layout(arr).unwrap().blocks.len(), 1);
+        // Pure prose still errors (vision retries/salvages).
+        assert!(parse_layout("I cannot read this page.").is_err());
     }
 
     #[test]

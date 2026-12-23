@@ -102,6 +102,12 @@ impl VisionClient {
                 .unwrap_or("no error detail");
             return Err(format!("Ollama vision request failed: HTTP {status}: {msg}"));
         }
+        if let Some(reason) = v.get("done_reason").and_then(|r| r.as_str()) {
+            if reason != "stop" {
+                crate::progress::log_line(format!(
+                    "vision: done_reason={reason} (reply may be truncated)"));
+            }
+        }
         v.get("message")
             .and_then(|m| m.get("content"))
             .and_then(|c| c.as_str())
@@ -243,12 +249,34 @@ impl VisionClient {
                 recovery_notes.extend(notes);
                 match parse_layout_aspect(&second, aspect) {
                     Ok(layout) => layout,
-                    Err(e) => return Err(format!(
-                        "page {page}: vision model ({}) returned an invalid layout \
-                         twice (first: {first_err}; second: {e}). Conversion stopped; \
-                         no fallback layout was substituted.",
-                        self.model
-                    )),
+                    Err(second_err) => {
+                        // Third attempt, radically simpler ask:
+                        // dense pages (Soft-Tex p3) return prose
+                        // or truncate under the full schema.
+                        let simple = format!(
+                            "{prompt}\n\nIMPORTANT: reply with ONLY a JSON \
+                             object, no prose, no markdown. Keep it compact: \
+                             only kind, bbox and text per block; omit every \
+                             optional field. Start with {{ and end with }}.");
+                        let third = self.chat_resilient(page, &simple, png);
+                        match third {
+                            Ok((reply, notes)) => {
+                                recovery_notes.push(format!(
+                                    "vision simplified-retry response: {} bytes, fnv1a {:016x}",
+                                    reply.len(), fnv1a(reply.as_bytes())));
+                                recovery_notes.extend(notes);
+                                match parse_layout_aspect(&reply, aspect) {
+                                    Ok(layout) => layout,
+                                    Err(e) => salvage_page_layout(
+                                        page, &first_err, &second_err, &e,
+                                        &mut recovery_notes),
+                                }
+                            }
+                            Err(e) => salvage_page_layout(
+                                page, &first_err, &second_err, &e,
+                                &mut recovery_notes),
+                        }
+                    }
                 }
             }
         };
@@ -257,6 +285,30 @@ impl VisionClient {
     }
 }
 
+
+/// Last-resort page salvage: vision failed three times, but
+/// one bad page must never kill the document (Soft-Tex 4p).
+/// The page is carried as a single cleaned full-page diagram
+/// crop — visually faithful, no invented text — flagged in
+/// warnings, NOT checkpointed (pipeline checks the marker),
+/// and verification (0% text recall) auto-retries it; a
+/// re-run resumes every other page from checkpoint and
+/// redoes only this one.
+fn salvage_page_layout(
+    page: u32, first: &str, second: &str, third: &str,
+    notes: &mut Vec<String>,
+) -> PageLayout {
+    notes.push(format!(
+        "SALVAGED page {page}: vision returned no usable layout in \
+         three attempts (first: {first}; second: {second}; third: {third}); \
+         page carried as a cleaned full-page crop, no text invented; \
+         re-run to retry this page (other pages resume from checkpoint)"));
+    crate::progress::log_line(format!(
+        "vision page {page}: SALVAGED as full-page crop after 3 failed attempts"));
+    parse_layout_aspect(
+        r#"{"blocks":[{"kind":"diagram","bbox":[0,0,1000,1000]}]}"#, None)
+        .expect("synthetic salvage layout parses")
+}
 
 /// Failures worth retrying on the recovery ladder: Ollama 5xx
 /// (incl. CUDA faults in the runner), connection drops, timeouts.

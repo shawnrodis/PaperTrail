@@ -825,12 +825,20 @@ pub fn run_pipeline_preset(
                                 crate::progress::vision_done_resumed();
                             } else {
                                 crate::progress::vision_done();
+                                // Salvaged pages are never
+                                // checkpointed: a re-run must
+                                // retry vision on them while
+                                // resuming every good page.
+                                let salvaged = layout.warnings.iter()
+                                    .any(|w| w.contains("SALVAGED page"));
                                 if let Some(dir) = &checkpoint {
+                                    if !salvaged {
                                     if let Err(e) = checkpoint_save(
                                         dir, page.index, page.width_pt,
                                         page.height_pt, &layout) {
                                         layout.warnings.push(format!(
                                             "checkpoint save failed: {e}"));
+                                    }
                                     }
                                 }
                             }
