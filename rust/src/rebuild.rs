@@ -421,8 +421,15 @@ fn draw_text_block(
     // Fit wrapped text into bbox height; grow modestly when the
     // model size leaves the box mostly empty, but never to slot
     // scale for plain text (that made 40pt headings).
+    // An explicit bar/badge size is measured/shared upstream
+    // (paired ribbon titles); growing it back to slot scale
+    // undid the sharing — short title huge, long title small.
     let grow_cap = if matches!(block.kind, BlockKind::SectionBar | BlockKind::Badge) {
-        (stack_len * 0.62).max(font_size)
+        if block.font_size_pt.is_some() {
+            font_size
+        } else {
+            (stack_len * 0.62).max(font_size)
+        }
     } else { font_size * 1.5 };
     // Bounded: shrink/grow can oscillate when wrapping changes
     // line count across the thresholds — that loop hung a
@@ -446,7 +453,11 @@ fn draw_text_block(
                            block.typeface, block.bold, block.italic)
         }).fold(0.0f32, f32::max);
         if max_em > 0.0 {
-            font_size = font_size.min(line_len * 0.96 / max_em);
+            // Allow the Tz squeeze (down to ~72) to absorb
+            // width before shrinking the font: printed titles
+            // are often condensed, and shrinking made paired
+            // titles different heights.
+            font_size = font_size.min(line_len * 0.96 / (max_em * 0.72));
         }
         font_size = font_size.max(3.0);
     }
@@ -508,10 +519,11 @@ fn draw_text_block(
             (r.x, r.y_bottom + r.h - drop)
         };
         // A leading bullet stays black even when the heading
-        // text is coloured (printed bullet + red heading).
+        // text is coloured (printed bullet + red heading),
+        // and draws as a solid disc: the font's bullet glyph
+        // renders far smaller than the printed disc.
         let bullet_split = if i == 0 && !rotated
-            && matches!(align, Align::Left)
-            && (style.color.0 + style.color.1 + style.color.2) > 0.35 {
+            && matches!(align, Align::Left) {
             let trimmed = line.trim_start();
             trimmed.strip_prefix(['\u{25cf}', '\u{2022}'])
                 .map(|rest| (trimmed.chars().next().unwrap(), rest))
@@ -520,13 +532,24 @@ fn draw_text_block(
         };
         if let Some((bullet, rest)) = bullet_split {
             let bullet_text = bullet.to_string();
-            let bullet_w = fonts.width_em(
-                &shape_line(&bullet_text), block.typeface,
-                block.bold, block.italic) * font_size;
+            let disc = font_size * 0.58;
+            let bullet_w = disc + font_size * 0.30;
             let mut bullet_style = LineStyle::from_block(block, BLACK);
             bullet_style.color = BLACK;
+            // Glyph first (keeps the bullet selectable), disc
+            // over it at printed size.
             draw_line(layer, fonts, &bullet_text, origin, bullet_w,
                       font_size, &bullet_style, Align::Left);
+            let (cx, cy) = (origin.0 + disc / 2.0,
+                            origin.1 + font_size * 0.32);
+            layer.set_fill_color(rgb(BLACK));
+            let mut poly = Polygon::from_iter((0..24).map(|k| {
+                let a = k as f32 / 24.0 * std::f32::consts::TAU;
+                (Point::new(pt_to_mm(cx + disc / 2.0 * a.cos()),
+                            pt_to_mm(cy + disc / 2.0 * a.sin())), false)
+            }));
+            poly.mode = PaintMode::Fill;
+            layer.add_polygon(poly);
             draw_line(layer, fonts, rest,
                       (origin.0 + bullet_w, origin.1),
                       (line_len - bullet_w).max(1.0),
@@ -1856,7 +1879,7 @@ pub fn rebuild_pdf(pages: &[PreparedPage], output: &Path, title: &str) -> Result
                 let base = b.font_size_pt
                     .unwrap_or_else(|| (r.h * 0.62).clamp(5.0, 72.0));
                 let fit = if max_em > 0.0 {
-                    base.min(avail * 0.96 / max_em)
+                    base.min(avail * 0.96 / (max_em * 0.72))
                 } else {
                     base
                 };

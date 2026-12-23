@@ -2797,6 +2797,98 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
         }
     }
 
+    // Uniform type sizes. Per-line font estimates from ink
+    // bands vary line to line (a short last line like
+    // "refund." measured small, the next line large), but
+    // printed body text is one size. Snap every text block
+    // near the dominant size to that size exactly; headings
+    // well above it keep theirs, and a larger, dense line
+    // is a bold heading even when density alone was under
+    // the bold threshold. Paired section bars likewise
+    // share one title size: the short title used to grow
+    // to bar height while the long one shrank to fit width.
+    {
+        let mut fonts: Vec<f32> = layout.blocks.iter()
+            .filter(|b| b.kind == BlockKind::Text && !b.obscured)
+            .filter_map(|b| b.font_size_pt)
+            .collect();
+        if fonts.len() >= 4 {
+            fonts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let median = fonts[fonts.len() / 2];
+            let mut changed = 0usize;
+            for (bi, block) in layout.blocks.iter_mut().enumerate() {
+                if block.kind != BlockKind::Text || block.obscured { continue; }
+                if let Some(f) = block.font_size_pt {
+                    if (f / median - 1.0).abs() <= 0.18 && (f - median).abs() > 0.05 {
+                        block.font_size_pt = Some(median);
+                        changed += 1;
+                    } else if f >= median * 1.12 && !block.bold
+                        && block.text.chars().count() <= 64
+                        && ink_density(img, block.bbox) > 0.24 {
+                        block.bold = true;
+                        notes.push(format!(
+                            "ink-snap: text {bi} bold heading (larger than body, dense ink)"));
+                    }
+                }
+            }
+            if changed > 0 {
+                notes.push(format!(
+                    "ink-snap: normalized {changed} text block(s) to dominant body size {median:.1}pt"));
+            }
+        }
+        // Section-bar title size from the light glyph ink
+        // inside the bar, capped so the longest title fits
+        // its body at a sane horizontal squeeze; bars on
+        // the same row share the smallest candidate.
+        let (iw, ih) = (img.width() as f32, img.height() as f32);
+        let mut candidates: Vec<(usize, f32, f32)> = Vec::new();
+        for (bi, block) in layout.blocks.iter().enumerate() {
+            if block.kind != BlockKind::SectionBar
+                || block.text.trim().is_empty() { continue; }
+            let b = block.bbox;
+            let x_lo = ((b.x0 + b.width() * 0.12) * iw) as u32;
+            let x_hi = (((b.x1 - b.width() * 0.12) * iw) as u32)
+                .min(img.width());
+            let y_lo = (b.y0 * ih) as u32;
+            let y_hi = ((b.y1 * ih) as u32).min(img.height());
+            let (mut top, mut bottom) = (u32::MAX, 0u32);
+            let mut y = y_lo;
+            while y < y_hi {
+                let mut light = 0u32;
+                let mut x = x_lo;
+                while x < x_hi {
+                    if lum(img.get_pixel(x, y).0) > 190 { light += 1; }
+                    x += 2;
+                }
+                if light >= 3 {
+                    top = top.min(y);
+                    bottom = bottom.max(y);
+                }
+                y += 1;
+            }
+            let measured = if bottom > top {
+                (bottom - top) as f32 / ih * page_h_pt / 0.82
+            } else {
+                b.height() * page_h_pt * 0.62
+            };
+            let body_w = b.width() * page_w_pt
+                * if block.shape.as_deref() == Some("ribbon") { 0.82 } else { 0.94 };
+            let chars = block.text.trim().chars().count().max(1) as f32;
+            let fit = body_w / (chars * 0.52 * 0.72);
+            let cy = (b.y0 + b.y1) / 2.0;
+            candidates.push((bi, cy, measured.min(fit).clamp(6.0, 72.0)));
+        }
+        for &(bi, cy, cand) in &candidates {
+            let shared = candidates.iter()
+                .filter(|(_, other_cy, _)| (other_cy - cy).abs() < 0.03)
+                .map(|(_, _, c)| *c)
+                .fold(cand, f32::min);
+            layout.blocks[bi].font_size_pt = Some(shared);
+            notes.push(format!(
+                "ink-snap: section_bar {bi} title size {shared:.1}pt (measured, paired bars share)"));
+        }
+    }
+
     // Nothing silently drops: unclaimed ink becomes a crop.
     coverage_completion(layout, img, &mut notes);
     notes
@@ -3332,4 +3424,33 @@ mod snap_real {
         }
     }
 
+    #[test]
+    fn uniform_body_and_paired_bar_title_sizes() {
+        // Bundle 49f69f6c: per-line font estimates varied
+        // (9.8..12.3pt body), paired ribbon titles differed.
+        let img = RgbImage::from_pixel(1200, 800, image::Rgb([255, 255, 255]));
+        let mut l = parse_layout(r##"{"blocks":[
+          {"kind":"section_bar","bbox":[48,31,461,125],"text":"Instructions for Use","shape":"ribbon","fill":"#8cb727"},
+          {"kind":"section_bar","bbox":[545,31,957,125],"text":"EONJOE Product Warranty Card","shape":"ribbon","fill":"#89b627"},
+          {"kind":"text","bbox":[558,321,948,357],"text":"Glass products are fragile please","font_size_pt":10.4},
+          {"kind":"text","bbox":[558,361,950,423],"text":"defects caused by any reason please","font_size_pt":11.8},
+          {"kind":"text","bbox":[560,693,621,722],"text":"refund.","font_size_pt":9.8},
+          {"kind":"text","bbox":[558,720,948,755],"text":"Thank you for your understanding","font_size_pt":12.3},
+          {"kind":"text","bbox":[558,587,948,622],"text":"You can still contact us for","font_size_pt":10.9}
+        ]}"##).unwrap();
+        let notes = snap_layout_to_ink(&mut l, &img, 596.0, 397.0);
+        let body: Vec<f32> = l.blocks.iter()
+            .filter(|b| b.kind == BlockKind::Text)
+            .map(|b| b.font_size_pt.unwrap()).collect();
+        assert!(body.iter().all(|f| (f - body[0]).abs() < 0.01),
+            "body sizes uniform: {body:?}");
+        let bars: Vec<f32> = l.blocks.iter()
+            .filter(|b| b.kind == BlockKind::SectionBar)
+            .map(|b| b.font_size_pt.unwrap()).collect();
+        assert_eq!(bars.len(), 2);
+        assert!((bars[0] - bars[1]).abs() < 0.01,
+            "paired titles share size: {bars:?}");
+        assert!(notes.iter().any(|n| n.contains("normalized")),
+            "normalization logged: {notes:?}");
+    }
 }
