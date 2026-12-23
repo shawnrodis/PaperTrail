@@ -17,7 +17,9 @@ and photo crops — instead of a blurry page scan. Windows and Mac.
    [Ollama](https://ollama.com) vision model (`qwen2.5vl` by
    default, all GPU layers offloaded, model kept resident across
    pages). It returns layout JSON: text, diagram, image, rule, box,
-   table, badge, QR and section-bar blocks with bounding boxes.
+   table, badge, QR and section-bar blocks with bounding boxes,
+   plus per-block typeface classification, gradient stops,
+   rotation, and tracking where present.
    Anything it cannot actually read — clipped by the page edge,
    hidden under a punch hole, faded out — is flagged *obscured*
    and left blank, never guessed.
@@ -30,17 +32,30 @@ and photo crops — instead of a blurry page scan. Windows and Mac.
    pad when needed) so they stay scannable.
 4. **Rebuild.** A fresh PDF at the corrected page sizes, with
    native selectable text at the original positions in embedded,
-   subsetted Unicode fonts (Liberation Sans regular/bold/italic
-   plus DejaVu Sans fallback for symbols and scripts Liberation
-   lacks), vector bars/boxes/rules/table grids/badges — gradient
-   bars and panels as real PDF axial shading, reported corner
-   radii and badge shapes honoured — clickable link annotations
-   (vision-reported targets plus URLs/e-mails detected in text),
-   and crops embedded compressed (packed 1-bit for
-   bilevel/QR, JPEG for greyscale/colour) at their original size
-   and place. No reflow. The source document's metadata (Info +
-   XMP), bookmarks, AcroForm fields with values, and link
-   annotations are carried over.
+   subsetted Unicode fonts. The vision model classifies each
+   block's typeface (serif / sans / mono / condensed) and text is
+   set in the matching family (Liberation Serif/Sans/Mono, Noto
+   Sans Condensed, each with bold/italic), with per-script Noto
+   fallback for CJK (Sans and Serif faces), the Indic scripts,
+   Thai/Lao/Khmer/Myanmar, Arabic, Hebrew, Ethiopic, Tibetan,
+   Mongolian and more, plus DejaVu/Noto Symbols/Noto Emoji for
+   symbols and emoji. Arabic is shaped (contextual letter forms,
+   lam-alef ligatures, right-to-left visual order), Indic
+   pre-base vowel signs are reordered, and rotated text, letter
+   tracking, underline and strikethrough are honoured. Vector
+   bars/boxes/rules/table grids/badges are redrawn — gradients
+   (multi-stop, axial or radial) as real PDF shading clipped to
+   the shape, reported corner radii and badge shapes honoured —
+   with clickable link annotations (vision-reported targets
+   plus URLs/e-mails detected in text), and crops embedded
+   compressed (packed 1-bit for bilevel/QR, lossless Flate for
+   small greyscale/colour crops, JPEG for large photos) at
+   their original size and place. No reflow. The source
+   document's metadata (Info + XMP), bookmarks (with destination
+   coordinates), AcroForm fields with values and appearance
+   streams — signature fields recreated as real signable /Sig
+   fields — link and other annotations, embedded files, page
+   labels, and viewer preferences are carried over.
 5. **Verify.** The output is rendered again and compared against
    the source: ink coverage, selectable-text recall, block
    overlap, and possible miscrops. Deterministic layout defects
@@ -49,8 +64,9 @@ and photo crops — instead of a blurry page scan. Windows and Mac.
    miscrops expanded); anything that cannot be repaired safely is
    flagged, never guessed. The JSON report carries per-page
    results plus stage timings and CPU/GPU utilization (GPU via
-   `nvidia-smi` when available), and the Convert tab shows that
-   utilization after each conversion.
+   NVML loaded directly from the driver library, falling back to
+   `nvidia-smi`, AMD sysfs, or macOS IOAccelerator), and the
+   Convert tab shows that utilization after each conversion.
 
 Rendering, cleanup and verification run on CPU pools while the
 vision model works through a bounded queue, so the GPU is not
@@ -102,24 +118,32 @@ scanned page.
   miscrop mismatches and the deterministic defects above are
   auto-repaired, but a block the model never reported cannot be
   invented — check the warnings.
-- Text is set in Liberation Sans (with DejaVu fallback), not the
-  original typeface. Characters with no glyph in either bundled
-  font — most CJK, Indic, and Thai scripts — are dropped from the
-  text layer and reported as missing text; everything else in the
-  BMP, including Greek, Cyrillic, Hebrew, Arabic (unshaped),
-  Armenian, Georgian, and symbols like ✉ ✓ ★, is carried.
-- Gradient bars/panels use a two-stop axial shading; multi-stop
-  or radial gradients are approximated by their end colours.
-- Sideways-page direction is a heuristic (lighter edge becomes
-  the top); a sideways page with a heavy header can come out
-  upside down, which verification ink checks will not catch —
-  the geometry note in the report says it was rotated.
-- Form fields are recreated with their names, types, positions,
-  and values, but appearance streams are regenerated by the
-  reader (`NeedAppearances`), and signature fields become plain
-  buttons — a signature cannot be carried over.
-- GPU utilization is measured via `nvidia-smi`; on Mac or
-  non-NVIDIA GPUs it is reported as not measured, never guessed.
+- Typeface matching is by class, not identity: the model reports
+  serif/sans/mono/condensed and the closest bundled family is
+  used, so a Times-like original comes back in Liberation Serif,
+  not Times. Script text uses the bundled Noto face for that
+  script; CJK uses the Simplified-Chinese regional forms
+  (Japanese/Korean variant glyph shapes may differ in style).
+  Arabic shaping covers contextual forms and lam-alef; Indic
+  shaping covers pre-base vowel reordering, but complex
+  conjunct ligatures that need OpenType GSUB substitution are
+  drawn with the font's default glyphs. A character with no
+  glyph in any bundled font is reported as missing text by
+  verification, never silently substituted.
+- A cryptographic signature cannot survive a rebuild (its
+  ByteRange covers the original file bytes), so a signed
+  signature field is recreated unsigned and signable, and the
+  report counts it — the signature appearance is never faked.
+  XFA forms and the source's tagged-PDF structure tree are not
+  carried over; AcroForm fields are.
+- Sideways-page direction is scored from text-line anatomy
+  (line-band ink centroid, header/footer balance); a near-
+  symmetric page (a single centred diagram, say) can still come
+  out upside down, which verification ink checks will not catch
+  — the geometry note in the report says it was rotated.
+- GPU utilization needs one of NVML/`nvidia-smi` (NVIDIA), AMD
+  sysfs (Linux), or IOAccelerator (Mac); on Windows with a
+  non-NVIDIA GPU it is reported as not measured, never guessed.
 
 ## Download
 
@@ -158,6 +182,20 @@ beside the Windows exe / `libpdfium.dylib` in the Mac app's
 the setup exe or extract the whole zip. For local core work, point
 `PAPERTRAIL_PDFIUM_PATH` at a folder containing the Pdfium library.
 
+The font pack (Liberation Serif/Mono, Noto Condensed and the
+Noto script fonts including CJK, ~90 MB) is not committed to
+git: `scripts/fetch-fonts.sh` downloads it from pinned upstream
+commits, SHA-256 verified, into `assets/fonts/`; CI runs it
+before testing/building and ships the result in a `fonts/`
+folder beside the Windows exe / in the Mac app's
+`Contents/Frameworks`. Liberation Sans and DejaVu Sans are
+embedded in the core binary. At runtime only the faces a
+document uses are loaded and subsetted into the output; a
+missing font file for a needed script/typeface is a named
+conversion error, not a silent glyph drop. Fonts are SIL OFL
+1.1 (`assets/fonts/LICENSE-Noto.txt`,
+`assets/fonts/LICENSE-Liberation.txt`).
+
 ## Donations
 
 Free and open source, and staying that way. If it helped and you feel
@@ -169,4 +207,5 @@ amount, none expected.
 
 GNU General Public License v3.0. See [LICENSE](LICENSE).
 Pdfium ships under its own license, included beside the library
-as `PDFium-LICENSE.txt`.
+as `PDFium-LICENSE.txt`. Bundled fonts are SIL Open Font License
+1.1; license texts ship in the `fonts/` folder.

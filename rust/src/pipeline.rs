@@ -60,8 +60,9 @@ pub struct PipelineStats {
     /// Process CPU time where the OS exposes it cheaply (Linux
     /// /proc); null elsewhere rather than a made-up number.
     pub process_cpu_ms: Option<u64>,
-    /// From `nvidia-smi` sampling during the run; null when
-    /// nvidia-smi is absent (Mac, no NVIDIA GPU) — never guessed.
+    /// From GPU sampling during the run (NVML dlopen first, then
+    /// nvidia-smi, AMD sysfs, macOS IOAccelerator); null when no
+    /// backend is available — never guessed.
     pub gpu_util_avg_pct: Option<f32>,
     pub gpu_util_max_pct: Option<f32>,
     pub gpu_memory_used_max_mib: Option<u64>,
@@ -108,10 +109,258 @@ fn record_error(slot: &Mutex<Option<String>>, abort: &AtomicBool, msg: String) {
     abort.store(true, Ordering::SeqCst);
 }
 
-/// Optional GPU sampler: polls nvidia-smi while the pipeline runs.
+/// GPU utilization backend, probed once in preference order:
+/// NVML (dlopen-ed driver library, no nvidia-smi process), then
+/// nvidia-smi, then AMD sysfs (Linux) / IOAccelerator (macOS).
+/// None of them present = reported as not measured, never guessed.
+enum GpuBackend {
+    Nvml(Nvml),
+    NvidiaSmi,
+    AmdSysfs(std::path::PathBuf),
+    MacIoAccelerator,
+}
+
+impl GpuBackend {
+    fn probe() -> Option<GpuBackend> {
+        if let Some(nvml) = Nvml::load() {
+            return Some(GpuBackend::Nvml(nvml));
+        }
+        if sample_nvidia_smi().is_some() {
+            return Some(GpuBackend::NvidiaSmi);
+        }
+        if let Some(dir) = amd_sysfs_dir() {
+            return Some(GpuBackend::AmdSysfs(dir));
+        }
+        if cfg!(target_os = "macos") && sample_macos_ioreg().is_some() {
+            return Some(GpuBackend::MacIoAccelerator);
+        }
+        None
+    }
+    fn name(&self) -> &'static str {
+        match self {
+            GpuBackend::Nvml(_) => "NVML",
+            GpuBackend::NvidiaSmi => "nvidia-smi",
+            GpuBackend::AmdSysfs(_) => "AMD sysfs gpu_busy_percent",
+            GpuBackend::MacIoAccelerator => "macOS IOAccelerator",
+        }
+    }
+    /// (utilization %, memory used MiB if the backend reports it)
+    fn sample(&self) -> Option<(f32, Option<u64>)> {
+        match self {
+            GpuBackend::Nvml(nvml) => nvml.sample(),
+            GpuBackend::NvidiaSmi => sample_nvidia_smi(),
+            GpuBackend::AmdSysfs(dir) => sample_amd_sysfs(dir),
+            GpuBackend::MacIoAccelerator => sample_macos_ioreg().map(|u| (u, None)),
+        }
+    }
+}
+
+/// NVML via dlopen: the driver library is loaded at runtime, so
+/// machines without NVIDIA hardware simply fail the probe.
+struct Nvml {
+    _lib: libloading::Library,
+    device: *mut std::ffi::c_void,
+    get_utilization: unsafe extern "C" fn(*mut std::ffi::c_void, *mut NvmlUtilization) -> i32,
+    get_memory: unsafe extern "C" fn(*mut std::ffi::c_void, *mut NvmlMemory) -> i32,
+}
+
+// The sampler thread owns the backend; NVML handles are used
+// from that one thread only.
+unsafe impl Send for Nvml {}
+
+#[repr(C)]
+#[derive(Default)]
+struct NvmlUtilization {
+    gpu: u32,
+    memory: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct NvmlMemory {
+    total: u64,
+    free: u64,
+    used: u64,
+}
+
+impl Nvml {
+    fn load() -> Option<Nvml> {
+        let names: &[&str] = if cfg!(windows) {
+            &["nvml.dll"]
+        } else if cfg!(target_os = "macos") {
+            &[]
+        } else {
+            &["libnvidia-ml.so.1", "libnvidia-ml.so"]
+        };
+        for name in names {
+            let lib = match unsafe { libloading::Library::new(*name) } {
+                Ok(lib) => lib,
+                Err(_) => continue,
+            };
+            type InitFn = unsafe extern "C" fn() -> i32;
+            type CountFn = unsafe extern "C" fn(*mut u32) -> i32;
+            type HandleFn = unsafe extern "C" fn(u32, *mut *mut std::ffi::c_void) -> i32;
+            unsafe {
+                let init: libloading::Symbol<InitFn> = match lib
+                    .get(b"nvmlInit_v2\0")
+                    .or_else(|_| lib.get(b"nvmlInit\0"))
+                {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                };
+                if init() != 0 {
+                    continue;
+                }
+                let count_fn: libloading::Symbol<CountFn> =
+                    match lib.get(b"nvmlDeviceGetCount_v2\0") {
+                        Ok(s) => s,
+                        Err(_) => continue,
+                    };
+                let mut count = 0u32;
+                if count_fn(&mut count) != 0 || count == 0 {
+                    continue;
+                }
+                let handle_fn: libloading::Symbol<HandleFn> =
+                    match lib.get(b"nvmlDeviceGetHandleByIndex_v2\0") {
+                        Ok(s) => s,
+                        Err(_) => continue,
+                    };
+                let mut device: *mut std::ffi::c_void = std::ptr::null_mut();
+                if handle_fn(0, &mut device) != 0 || device.is_null() {
+                    continue;
+                }
+                let get_utilization = match lib.get::<
+                    unsafe extern "C" fn(*mut std::ffi::c_void, *mut NvmlUtilization) -> i32,
+                >(b"nvmlDeviceGetUtilizationRates\0")
+                {
+                    Ok(s) => *s,
+                    Err(_) => continue,
+                };
+                let get_memory = match lib.get::<
+                    unsafe extern "C" fn(*mut std::ffi::c_void, *mut NvmlMemory) -> i32,
+                >(b"nvmlDeviceGetMemoryInfo\0")
+                {
+                    Ok(s) => *s,
+                    Err(_) => continue,
+                };
+                let nvml = Nvml {
+                    _lib: lib,
+                    device,
+                    get_utilization,
+                    get_memory,
+                };
+                if nvml.sample().is_some() {
+                    return Some(nvml);
+                }
+            }
+        }
+        None
+    }
+
+    fn sample(&self) -> Option<(f32, Option<u64>)> {
+        let mut util = NvmlUtilization::default();
+        let rc = unsafe { (self.get_utilization)(self.device, &mut util) };
+        if rc != 0 {
+            return None;
+        }
+        let mut mem = NvmlMemory::default();
+        let mem_mib = if unsafe { (self.get_memory)(self.device, &mut mem) } == 0 {
+            Some(mem.used / (1024 * 1024))
+        } else {
+            None
+        };
+        Some((util.gpu as f32, mem_mib))
+    }
+}
+
+fn sample_nvidia_smi() -> Option<(f32, Option<u64>)> {
+    let out = std::process::Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=utilization.gpu,memory.used",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_nvidia_smi(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_nvidia_smi(text: &str) -> Option<(f32, Option<u64>)> {
+    let line = text.lines().next()?;
+    let mut parts = line.split(',').map(|s| s.trim());
+    let util: f32 = parts.next()?.parse().ok()?;
+    let mem = parts.next().and_then(|m| m.parse::<u64>().ok());
+    Some((util, mem))
+}
+
+/// First AMD GPU device dir exposing gpu_busy_percent.
+fn amd_sysfs_dir() -> Option<std::path::PathBuf> {
+    let drm = std::path::Path::new("/sys/class/drm");
+    let entries = std::fs::read_dir(drm).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("card") || name.contains('-') {
+            continue;
+        }
+        let device = entry.path().join("device");
+        if device.join("gpu_busy_percent").exists() {
+            return Some(device);
+        }
+    }
+    None
+}
+
+fn sample_amd_sysfs(device: &std::path::Path) -> Option<(f32, Option<u64>)> {
+    let util: f32 = std::fs::read_to_string(device.join("gpu_busy_percent"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let mem_mib = std::fs::read_to_string(device.join("mem_info_vram_used"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|bytes| bytes / (1024 * 1024));
+    Some((util, mem_mib))
+}
+
+fn sample_macos_ioreg() -> Option<f32> {
+    let out = std::process::Command::new("ioreg")
+        .args(["-r", "-c", "IOAccelerator", "-d", "1"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_ioreg_utilization(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// `"Device Utilization %"=37` inside PerformanceStatistics.
+fn parse_ioreg_utilization(text: &str) -> Option<f32> {
+    for line in text.lines() {
+        if let Some(pos) = line.find("\"Device Utilization %\"") {
+            let rest = &line[pos..];
+            let eq = rest.find('=')?;
+            let num: String = rest[eq + 1..]
+                .chars()
+                .skip_while(|c| c.is_whitespace())
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            if let Ok(v) = num.parse::<f32>() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// Optional GPU sampler: polls the probed backend while the
+/// pipeline runs.
 struct GpuSampler {
     stop: Arc<AtomicBool>,
-    handle: Option<std::thread::JoinHandle<(Vec<f32>, Vec<u64>, bool)>>,
+    handle: Option<std::thread::JoinHandle<(Vec<f32>, Vec<u64>, Option<&'static str>)>>,
 }
 
 impl GpuSampler {
@@ -121,35 +370,23 @@ impl GpuSampler {
         let handle = std::thread::spawn(move || {
             let mut utils = Vec::new();
             let mut mems = Vec::new();
-            let mut available = false;
-            while !flag.load(Ordering::SeqCst) {
-                match std::process::Command::new("nvidia-smi")
-                    .args([
-                        "--query-gpu=utilization.gpu,memory.used",
-                        "--format=csv,noheader,nounits",
-                    ])
-                    .output()
-                {
-                    Ok(out) if out.status.success() => {
-                        available = true;
-                        let text = String::from_utf8_lossy(&out.stdout);
-                        if let Some(line) = text.lines().next() {
-                            let mut parts = line.split(',').map(|s| s.trim());
-                            if let (Some(u), Some(m)) = (parts.next(), parts.next()) {
-                                if let Ok(u) = u.parse::<f32>() {
-                                    utils.push(u);
-                                }
-                                if let Ok(m) = m.parse::<u64>() {
-                                    mems.push(m);
-                                }
+            let backend = GpuBackend::probe();
+            let name = backend.as_ref().map(|b| b.name());
+            if let Some(backend) = backend {
+                while !flag.load(Ordering::SeqCst) {
+                    match backend.sample() {
+                        Some((util, mem)) => {
+                            utils.push(util);
+                            if let Some(mem) = mem {
+                                mems.push(mem);
                             }
                         }
+                        None => break,
                     }
-                    _ => break, // no nvidia-smi / no NVIDIA GPU
+                    std::thread::sleep(Duration::from_millis(500));
                 }
-                std::thread::sleep(Duration::from_millis(500));
             }
-            (utils, mems, available)
+            (utils, mems, name)
         });
         Self {
             stop,
@@ -160,9 +397,9 @@ impl GpuSampler {
     fn finish(mut self, stats: &mut PipelineStats) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(handle) = self.handle.take() {
-            if let Ok((utils, mems, available)) = handle.join() {
+            if let Ok((utils, mems, backend)) = handle.join() {
                 stats.gpu_samples = utils.len();
-                if available && !utils.is_empty() {
+                if let (Some(name), false) = (backend, utils.is_empty()) {
                     stats.gpu_util_avg_pct =
                         Some(utils.iter().sum::<f32>() / utils.len() as f32);
                     stats.gpu_util_max_pct =
@@ -170,10 +407,12 @@ impl GpuSampler {
                             Some(a.map_or(u, |x| x.max(u)))
                         });
                     stats.gpu_memory_used_max_mib = mems.iter().max().cloned();
-                    stats.gpu_note = "nvidia-smi sampled every 500 ms".to_string();
+                    stats.gpu_note = format!("{name} sampled every 500 ms");
                 } else {
                     stats.gpu_note =
-                        "nvidia-smi unavailable; GPU utilization not measured".to_string();
+                        "no GPU utilization backend (NVML/nvidia-smi/AMD sysfs/IOAccelerator); \
+                         GPU utilization not measured"
+                            .to_string();
                 }
             }
         }
@@ -669,4 +908,29 @@ pub fn render_output_masks(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_backend_parsers() {
+        assert_eq!(parse_nvidia_smi("37, 1234\n"), Some((37.0, Some(1234))));
+        assert_eq!(parse_nvidia_smi(""), None);
+        let ioreg = "\"PerformanceStatistics\" = {\"Device Utilization %\"=42,\"Renderer Utilization %\"=40}";
+        assert_eq!(parse_ioreg_utilization(ioreg), Some(42.0));
+        assert_eq!(parse_ioreg_utilization("nothing here"), None);
+    }
+
+    #[test]
+    fn gpu_probe_never_panics_without_gpu() {
+        // Whatever this machine has, probing/sampling is safe and
+        // a sample, when present, is a sane percentage.
+        if let Some(backend) = GpuBackend::probe() {
+            if let Some((util, _)) = backend.sample() {
+                assert!((0.0..=100.0).contains(&util), "util {util}");
+            }
+        }
+    }
 }

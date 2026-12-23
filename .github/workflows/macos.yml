@@ -42,6 +42,12 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+      # Font pack: see windows.yml. Shipped in
+      # Contents/Frameworks/fonts, where the core looks.
+      - name: Fetch bundled font pack and test Rust core
+        run: |
+          bash scripts/fetch-fonts.sh assets/fonts
+          cargo test --manifest-path rust/Cargo.toml
       - name: Build universal Rust core dylib
         run: |
           cargo build --release --manifest-path rust/Cargo.toml --target aarch64-apple-darwin
@@ -137,7 +143,7 @@ jobs:
                   d = plistlib.load(fh)
               d['com.apple.security.app-sandbox'] = False
               d['com.apple.security.network.client'] = True
-              with open(fh, 'wb') as fh:
+              with open(f, 'wb') as fh:
                   plistlib.dump(d, fh)
               print(name, 'sandbox off, network client on:', d)
           PYEOF
@@ -147,6 +153,11 @@ jobs:
           cp ../dist/libpapertrail_core.dylib build/macos/Build/Products/Release/papertrail_flutter.app/Contents/Frameworks/
           cp ../pdfium/lib/libpdfium.dylib build/macos/Build/Products/Release/papertrail_flutter.app/Contents/Frameworks/
           cp ../pdfium/LICENSE build/macos/Build/Products/Release/papertrail_flutter.app/Contents/Frameworks/PDFium-LICENSE.txt
+          mkdir -p build/macos/Build/Products/Release/papertrail_flutter.app/Contents/Frameworks/fonts
+          cp ../assets/fonts/Noto*.ttf ../assets/fonts/Noto*.otf ../assets/fonts/LiberationSerif-*.ttf ../assets/fonts/LiberationMono-*.ttf ../assets/fonts/LICENSE-Noto.txt ../assets/fonts/LICENSE-Liberation.txt build/macos/Build/Products/Release/papertrail_flutter.app/Contents/Frameworks/fonts/
+          for f in NotoSansCJKsc-Regular.otf NotoSerifCJKsc-Bold.otf NotoSansArabic-Regular.ttf NotoSansDevanagari-Regular.ttf NotoSansThai-Regular.ttf LiberationSerif-Regular.ttf LiberationMono-Regular.ttf NotoSans-Condensed.ttf LICENSE-Noto.txt; do
+            test -f "build/macos/Build/Products/Release/papertrail_flutter.app/Contents/Frameworks/fonts/$f" || { echo "font $f missing from Frameworks/fonts — do not ship"; exit 1; }
+          done
           ls build/macos/Build/Products/Release/papertrail_flutter.app/Contents/Frameworks/
           test -f build/macos/Build/Products/Release/papertrail_flutter.app/Contents/Frameworks/libpapertrail_core.dylib
           test -f build/macos/Build/Products/Release/papertrail_flutter.app/Contents/Frameworks/libpdfium.dylib

@@ -1025,6 +1025,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "ttf-parser",
 ]
 
 [[package]]

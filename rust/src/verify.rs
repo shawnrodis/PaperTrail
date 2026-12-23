@@ -64,10 +64,32 @@ fn grid(mask: &InkMask, n: u32) -> Vec<f32> {
 }
 
 fn tokens(text: &str) -> Vec<String> {
+    // Shaped Arabic extracts as presentation forms in visual
+    // order. Reverse RTL tokens first, then unshape, so a
+    // lam-alef ligature expands in logical order; expected
+    // (logical) text reversed the same way compares equal.
     text.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
         .filter(|t| t.len() > 1)
-        .map(|t| t.to_string())
+        .map(|t| {
+            let has_presentation = t
+                .chars()
+                .any(|c| matches!(c as u32, 0xFB50..=0xFDFF | 0xFE70..=0xFEFF));
+            let has_logical_arabic = t
+                .chars()
+                .any(|c| matches!(c as u32, 0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF));
+            if has_presentation {
+                // Visual-order shaped extraction -> logical.
+                let reversed: String = t.chars().rev().collect();
+                crate::fonts::unshape(&reversed)
+            } else if crate::fonts::is_rtl_text(t) && !has_logical_arabic {
+                // Hebrew etc.: plain letters extract reversed;
+                // reversing both sides canonicalises them.
+                t.chars().rev().collect()
+            } else {
+                crate::fonts::unshape(t)
+            }
+        })
         .collect()
 }
 
@@ -246,6 +268,18 @@ mod tests {
         assert_eq!(n, 3);
         assert!((recall - 2.0 / 3.0).abs() < 0.01);
         assert_eq!(missing, vec!["bolt".to_string()]);
+    }
+
+    #[test]
+    fn text_recall_accepts_shaped_rtl_extraction() {
+        // Layout logical "السلام"; output extracts presentation
+        // forms in visual order.
+        let shaped = crate::fonts::shape_line("\u{0627}\u{0644}\u{0633}\u{0644}\u{0627}\u{0645}");
+        let (recall, _, missing) = text_recall(
+            "\u{0627}\u{0644}\u{0633}\u{0644}\u{0627}\u{0645} hello",
+            &format!("{shaped} hello"),
+        );
+        assert_eq!(recall, 1.0, "missing: {missing:?}");
     }
 
     #[test]

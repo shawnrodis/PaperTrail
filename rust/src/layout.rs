@@ -31,6 +31,7 @@
 //! attached to an obscured block, so a hallucinated guess can never
 //! reach the output — it is flagged in the report instead.
 
+use crate::fonts::Typeface;
 use serde::Deserialize;
 
 /// Normalized bounding box, origin top-left, all fields in 0..=1.
@@ -110,6 +111,21 @@ pub enum Align {
     Right,
 }
 
+/// One colour stop of a gradient (offset 0..=1 along the axis,
+/// or 0 at the centre to 1 at the rim for radial).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GradientStop {
+    pub offset: f32,
+    pub color: (f32, f32, f32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GradientKind {
+    #[default]
+    Axial,
+    Radial,
+}
+
 #[derive(Debug, Clone)]
 pub struct Block {
     pub kind: BlockKind,
@@ -156,6 +172,44 @@ pub struct Block {
     pub corner_radius_pt: Option<f32>,
     /// Badge shape: circle|ellipse|rect|rounded|pill|diamond|triangle|hexagon.
     pub shape: Option<String>,
+    /// Vision typeface classification: serif/sans/mono/condensed.
+    pub typeface: Typeface,
+    /// Multi-stop gradient stops when reported ("gradient_stops");
+    /// empty = use fill/fill2 as a two-stop gradient.
+    pub gradient_stops: Vec<GradientStop>,
+    pub gradient_kind: GradientKind,
+    /// Radial gradient centre within the bbox (0..=1, 0..=1),
+    /// origin top-left; None = bbox centre.
+    pub gradient_center: Option<(f32, f32)>,
+    /// Text rotation in degrees clockwise (spine labels, vertical
+    /// table headers); 0 = horizontal.
+    pub rotation_deg: f32,
+    /// Extra letter tracking in points when reported.
+    pub letter_spacing_pt: Option<f32>,
+    pub strikethrough: bool,
+    /// True when the model reported an alignment; RTL text with
+    /// no reported alignment defaults to right at rebuild.
+    pub align_explicit: bool,
+}
+
+impl Block {
+    /// Effective gradient stops, sorted by offset: the reported
+    /// multi-stop list, or fill -> fill2 as two stops. Empty
+    /// when the block has no gradient.
+    pub fn effective_gradient_stops(&self) -> Vec<GradientStop> {
+        if self.gradient_stops.len() >= 2 {
+            let mut stops = self.gradient_stops.clone();
+            stops.sort_by(|a, b| a.offset.partial_cmp(&b.offset).unwrap_or(std::cmp::Ordering::Equal));
+            return stops;
+        }
+        match (self.fill, self.fill2) {
+            (Some(from), Some(to)) => vec![
+                GradientStop { offset: 0.0, color: from },
+                GradientStop { offset: 1.0, color: to },
+            ],
+            _ => Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -248,6 +302,20 @@ struct RawBlock {
     corner_radius_pt: Option<f32>,
     #[serde(default)]
     shape: Option<String>,
+    #[serde(default, alias = "font_family", alias = "font_style", alias = "font")]
+    typeface: Option<String>,
+    #[serde(default)]
+    gradient_stops: Option<Vec<serde_json::Value>>,
+    #[serde(default, alias = "gradient")]
+    gradient_type: Option<String>,
+    #[serde(default)]
+    gradient_center: Option<Vec<f32>>,
+    #[serde(default, alias = "rotation")]
+    rotation_deg: Option<f32>,
+    #[serde(default, alias = "tracking_pt", alias = "letter_spacing")]
+    letter_spacing_pt: Option<f32>,
+    #[serde(default, alias = "strike")]
+    strikethrough: Option<bool>,
 }
 
 fn parse_kind(s: &str) -> Result<BlockKind, String> {
@@ -402,6 +470,50 @@ fn normalize_boundaries(raw: &Option<Vec<f32>>, bbox_lo: f32, bbox_hi: f32) -> V
     out
 }
 
+/// Gradient stops: [{"offset":0,"color":"#102030"}, ...] or
+/// [[0,"#102030"],[0.5,"#4080c0"],[1,"#ffffff"]]. Offsets may be
+/// 0..=1 or 0..=100 (percent). Unusable entries are skipped; a
+/// list that ends up with fewer than two stops is discarded.
+fn parse_gradient_stops(raw: &Option<Vec<serde_json::Value>>) -> Vec<GradientStop> {
+    let Some(items) = raw else { return Vec::new() };
+    let mut stops = Vec::new();
+    for item in items {
+        let (offset, color) = if let Some(obj) = item.as_object() {
+            let offset = obj
+                .get("offset")
+                .or_else(|| obj.get("position"))
+                .or_else(|| obj.get("at"))
+                .and_then(|v| v.as_f64());
+            let color = obj
+                .get("color")
+                .or_else(|| obj.get("colour"))
+                .cloned();
+            (offset, color)
+        } else if let Some(arr) = item.as_array() {
+            (
+                arr.first().and_then(|v| v.as_f64()),
+                arr.get(1).cloned(),
+            )
+        } else {
+            (None, None)
+        };
+        let (Some(offset), Some(color)) = (offset, color) else { continue };
+        let Some(color) = parse_color(&Some(color)) else { continue };
+        let offset = if offset > 1.0 { offset / 100.0 } else { offset };
+        if offset.is_finite() {
+            stops.push(GradientStop {
+                offset: (offset as f32).clamp(0.0, 1.0),
+                color,
+            });
+        }
+    }
+    if stops.len() < 2 {
+        return Vec::new();
+    }
+    stops.sort_by(|a, b| a.offset.partial_cmp(&b.offset).unwrap_or(std::cmp::Ordering::Equal));
+    stops
+}
+
 /// Parse + validate one page of vision layout JSON. `content` is the
 /// raw model reply; markdown fences and leading prose are tolerated,
 /// anything structurally wrong is an error naming the block.
@@ -498,6 +610,38 @@ pub fn parse_layout(content: &str) -> Result<PageLayout, String> {
             gradient_angle_deg: rb.gradient_angle_deg.filter(|a| a.is_finite()).unwrap_or(0.0),
             corner_radius_pt: rb.corner_radius_pt.filter(|r| *r >= 0.0 && *r < 200.0),
             shape: rb.shape.map(|x| x.trim().to_ascii_lowercase()).filter(|x| !x.is_empty()),
+            typeface: rb
+                .typeface
+                .as_deref()
+                .and_then(Typeface::parse)
+                .unwrap_or_default(),
+            gradient_stops: parse_gradient_stops(&rb.gradient_stops),
+            gradient_kind: match rb
+                .gradient_type
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("radial") | Some("circular") => GradientKind::Radial,
+                _ => GradientKind::Axial,
+            },
+            gradient_center: rb.gradient_center.as_ref().and_then(|v| {
+                if v.len() >= 2 && v.iter().all(|n| n.is_finite()) {
+                    let norm = |n: f32| if n > 1.0 { n / 1000.0 } else { n };
+                    Some((norm(v[0]).clamp(0.0, 1.0), norm(v[1]).clamp(0.0, 1.0)))
+                } else {
+                    None
+                }
+            }),
+            rotation_deg: rb
+                .rotation_deg
+                .filter(|r| r.is_finite() && r.abs() <= 360.0)
+                .unwrap_or(0.0),
+            letter_spacing_pt: rb
+                .letter_spacing_pt
+                .filter(|s| s.is_finite() && s.abs() < 50.0),
+            strikethrough: rb.strikethrough.unwrap_or(false),
+            align_explicit: rb.align.is_some(),
         });
     }
     Ok(layout)
@@ -615,8 +759,13 @@ pub fn vision_prompt_preset(
          paragraph/column; keep line breaks as \\n inside \"text\". Copy the text \
          EXACTLY as printed, every word, number, and punctuation mark; do not \
          correct, translate, or summarise. Add \"font_size_pt\" (estimated print \
-         size in points), \"bold\", \"italic\", \"align\" (left/center/right), and \
-         \"color\" (\"#rrggbb\") when not plain black left-aligned body text.\n\
+         size in points), \"bold\", \"italic\", \"align\" (left/center/right), \
+         \"typeface\" (\"serif\" for Times-like letterforms with serifs, \"sans\" \
+         for Arial/Helvetica-like, \"mono\" for typewriter/Courier fixed pitch, \
+         \"condensed\" for narrow letterforms), and \"color\" (\"#rrggbb\") when \
+         not plain black left-aligned sans body text. Add \"rotation_deg\" \
+         (clockwise) for rotated/vertical text, \"letter_spacing_pt\" for \
+         tracked-out headings, and \"strikethrough\": true when struck.\n\
          - diagram: line art / drawing / figure. Bbox around the drawing only; \
          its caption is a separate text block. Text inside the drawing stays in \
          the drawing, do not transcribe it.\n\
@@ -658,9 +807,13 @@ pub fn vision_prompt_preset(
          - Ignore binder/punch holes and scan edge artefacts: never emit \
          blocks for them. Text hidden under a hole or clipped by the page \
          edge is obscured (above), even if context makes it guessable.\n\
-         - For a gradient section bar or box, report the start colour as \
-         \"fill\", the end colour as \"fill2\", and \"gradient_angle_deg\" \
-         (0 = left-to-right, 90 = top-to-bottom). For a rounded panel add \
+         - For a gradient section bar, box, or badge, report \
+         \"gradient_stops\": [{{\"offset\":0,\"color\":\"#rrggbb\"}}, ...] with \
+         every colour stop you can see (offset 0 at the start, 1 at the end), \
+         plus \"gradient_angle_deg\" (0 = left-to-right, 90 = top-to-bottom) \
+         for a linear gradient, or \"gradient_type\": \"radial\" with \
+         \"gradient_center\": [x, y] (0-1000 within the bbox) for a radial \
+         one. Also report the start colour as \"fill\". For a rounded panel add \
          \"corner_radius_pt\". Badges: add \"shape\" (circle, ellipse, rect, \
          rounded, pill, diamond, triangle, or hexagon). Numbered \
          circle/pill markers are \"badge\" blocks."
@@ -739,6 +892,41 @@ mod tests {
         assert!(Preset::Receipt.auto_crop());
         assert!(vision_prompt_preset(1, 1, 612.0, 792.0, Preset::Form)
             .contains("checkbox"));
+    }
+
+    #[test]
+    fn parses_typeface_gradient_and_rotation() {
+        let l = parse_layout(
+            r##"{"blocks":[
+              {"kind":"text","bbox":[100,50,900,120],"text":"Serif head",
+               "typeface":"serif","rotation_deg":90,"letter_spacing_pt":1.5,
+               "strikethrough":true},
+              {"kind":"text","bbox":[100,150,900,220],"text":"code();",
+               "font_family":"monospace"},
+              {"kind":"section_bar","bbox":[0,300,1000,360],"text":"G",
+               "fill":"#102030",
+               "gradient_stops":[{"offset":0,"color":"#102030"},
+                                 {"offset":50,"color":"#4080c0"},
+                                 [1,"#ffffff"]],
+               "gradient_type":"radial","gradient_center":[250,500]}
+            ]}"##,
+        )
+        .unwrap();
+        assert_eq!(l.blocks[0].typeface, Typeface::Serif);
+        assert_eq!(l.blocks[0].rotation_deg, 90.0);
+        assert_eq!(l.blocks[0].letter_spacing_pt, Some(1.5));
+        assert!(l.blocks[0].strikethrough);
+        assert_eq!(l.blocks[1].typeface, Typeface::Mono);
+        let stops = l.blocks[2].effective_gradient_stops();
+        assert_eq!(stops.len(), 3);
+        assert!((stops[1].offset - 0.5).abs() < 0.001);
+        assert_eq!(l.blocks[2].gradient_kind, GradientKind::Radial);
+        assert_eq!(l.blocks[2].gradient_center, Some((0.25, 0.5)));
+        // Prompt asks for the classification.
+        let prompt = vision_prompt(1, 1, 612.0, 792.0);
+        assert!(prompt.contains("typeface"));
+        assert!(prompt.contains("gradient_stops"));
+        assert!(prompt.contains("radial"));
     }
 
     #[test]

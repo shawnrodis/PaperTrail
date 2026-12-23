@@ -26,3 +26,6 @@ printpdf = { version = "0.7", features = ["font_subsetting"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+# Real advance widths + cmap coverage for font routing (already
+# in the tree via printpdf; direct dep for fonts.rs).
+ttf-parser = "0.19"

@@ -23,7 +23,7 @@
 //!      overlap, and miscrop against the source; only then is the
 //!      temp file moved into place. Stage timings and CPU/GPU
 //!      utilization land in the JSON report (`pipeline`, per-page
-//!      `timings`; GPU via nvidia-smi when available).
+//!      `timings`; GPU via NVML/nvidia-smi/AMD sysfs/IOAccelerator when available).
 //!
 //! C ABI (all returned strings are heap-allocated; free each with
 //! `pt_free_string`):
@@ -44,6 +44,7 @@
 //! written or left behind.
 
 mod carryover;
+mod fonts;
 mod cleanup;
 mod geometry;
 mod layout;
@@ -343,7 +344,7 @@ fn convert_preset(
                     .unwrap_or_default(),
                 match (p.gpu_util_avg_pct, p.gpu_util_max_pct) {
                     (Some(avg), Some(max)) => format!(
-                        "avg {avg:.0}%, max {max:.0}% ({} samples, nvidia-smi)",
+                        "avg {avg:.0}%, max {max:.0}% ({} samples)",
                         p.gpu_samples
                     ),
                     _ => p.gpu_note.clone(),
@@ -357,14 +358,29 @@ fn convert_preset(
             ));
         }
         if let Some(c) = &report.carryover {
-            if c.bookmarks + c.form_fields + c.source_links + c.metadata_fields > 0 {
+            if c.bookmarks
+                + c.form_fields
+                + c.source_links
+                + c.metadata_fields
+                + c.annotations
+                + c.embedded_files
+                > 0
+            {
                 log.push(format!(
-                    "carried over: {} metadata field(s){}, {} bookmark(s), {} form field(s), {} source link(s)",
+                    "carried over: {} metadata field(s){}, {} bookmark(s), {} form field(s), {} source link(s), {} annotation(s), {} embedded file(s)",
                     c.metadata_fields,
                     if c.xmp_metadata { " + XMP" } else { "" },
                     c.bookmarks,
                     c.form_fields,
-                    c.source_links
+                    c.source_links,
+                    c.annotations,
+                    c.embedded_files
+                ));
+            }
+            if c.signatures_not_carried > 0 {
+                log.push(format!(
+                    "{} signed signature field(s) recreated unsigned and signable — a cryptographic signature cannot survive a rebuild",
+                    c.signatures_not_carried
                 ));
             }
         }

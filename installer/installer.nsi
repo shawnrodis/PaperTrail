@@ -3,7 +3,8 @@
 ; Installs to %LOCALAPPDATA%\PaperTrail and creates an
 ; Add/Remove Programs entry. Adapted from the File Namer AI
 ; installer: the exe plus flutter_windows.dll, plugin DLLs, the
-; Rust core DLL (papertrail_core.dll), and the data/ folder must
+; Rust core DLL (papertrail_core.dll), the fonts/ folder (Noto
+; script fonts + Liberation Serif/Mono), and the data/ folder must
 ; all be installed together. No right-click menu (unlike File
 ; Namer AI) — PaperTrail is opened first, then given a PDF.
 
@@ -56,7 +57,7 @@ Section "PaperTrail" SecApp
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PaperTrail" "URLInfoAbout" "${APP_URL}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PaperTrail" "UninstallString" "$\"$INSTDIR\Uninstall.exe$\""
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PaperTrail" "DisplayIcon" "$INSTDIR\papertrail_flutter.exe"
-  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PaperTrail" "EstimatedSize" 35000
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PaperTrail" "EstimatedSize" 145000
 
   ; Start Menu shortcuts (per-user).
   CreateDirectory "$SMPROGRAMS\PaperTrail"
@@ -94,6 +95,7 @@ Section "Uninstall"
   Delete "$INSTDIR\*.dll"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir /r "$INSTDIR\data"
+  RMDir /r "$INSTDIR\fonts"
   RMDir "$INSTDIR"
 
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PaperTrail"

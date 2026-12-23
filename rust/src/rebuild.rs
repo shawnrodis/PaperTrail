@@ -2,33 +2,36 @@
 //! on a page of the original size.
 //!
 //! - text/badge/section_bar/table-cell text: native selectable
-//!   text in embedded, subsetted Liberation Sans (regular/bold/
-//!   italic/bold-italic, SIL OFL, in assets/fonts) with DejaVu Sans
-//!   fallback runs for symbols/scripts Liberation lacks (✉ ✓ ★,
-//!   Arabic, Armenian, Georgian...), at the original position,
-//!   sized to the bbox, with horizontal scaling (Tz) so a line
-//!   fills its original width instead of reflowing. No WinAnsi
-//!   ceiling: any BMP character with a glyph in either font lands
-//!   in the text layer.
+//!   text in the vision-classified typeface family (Liberation
+//!   Sans/Serif/Mono, Noto Condensed) with per-script Noto
+//!   fallback runs (CJK, Indic, Thai, Arabic shaped to
+//!   presentation forms in visual order, Hebrew, emoji...; see
+//!   `fonts`), embedded subsetted to the glyphs used, at the
+//!   original position, sized to the bbox, with horizontal
+//!   scaling (Tz) from real font advance widths so a line fills
+//!   its original width instead of reflowing. Rotation, letter
+//!   tracking, underline and strikethrough are honoured.
 //! - section bars, boxes, rules, table grids, badges: vector
-//!   shapes; gradient bars/boxes get a real PDF axial shading
-//!   (ShadingType 2) under the text, panel corner radius and badge
-//!   shape come from the layout when reported.
+//!   shapes; gradient bars/boxes/badges get real PDF shading
+//!   (axial ShadingType 2 or radial ShadingType 3, multi-stop
+//!   stitching functions) clipped to the shape, under the text.
 //! - links: explicit vision link targets plus URL/e-mail text
 //!   detected in any block become clickable URI annotations.
 //! - diagram/image/qr: the prepared crop embedded at the original
 //!   bbox (300 dpi pixels in, same physical size out), compressed:
 //!   bilevel/QR as packed 1-bit greyscale (lossless, crisp),
-//!   greyscale/colour as JPEG (DCTDecode).
+//!   small greyscale/colour crops lossless (Flate), large photos
+//!   as JPEG (DCTDecode). A final pass Flate-compresses every
+//!   unfiltered stream (content, font subsets, ToUnicode).
 
 use crate::cleanup::PreparedPage;
-use crate::layout::{Align, BBox, Block, BlockKind};
+use crate::fonts::{is_rtl_text, shape_line, FontSet, Typeface};
+use crate::layout::{Align, BBox, Block, BlockKind, GradientKind, GradientStop};
 use printpdf::{
     path::PaintMode, Actions, BorderArray, Color, ColorArray, HighlightingMode, Image,
-    ImageFilter, ImageTransform, ImageXObject, IndirectFontRef, Line, LinkAnnotation, Mm,
-    PdfLayerReference, Point, Polygon, Px, Rect, Rgb,
+    ImageFilter, ImageTransform, ImageXObject, Line, LinkAnnotation, Mm, PdfLayerReference,
+    Point, Polygon, Px, Rect, Rgb, TextMatrix, TextRenderingMode,
 };
-use std::io::Cursor;
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
@@ -44,12 +47,10 @@ fn rgb(c: (f32, f32, f32)) -> Color {
 const BLACK: (f32, f32, f32) = (0.0, 0.0, 0.0);
 const WHITE: (f32, f32, f32) = (1.0, 1.0, 1.0);
 
-/// Embedded Unicode fonts: keep every BMP character (glyph
-/// coverage is Liberation + DejaVu fallback; a character in
-/// neither is dropped by the font layer and reported by
-/// verification as missing text). Only controls are stripped and
-/// tabs/nbsp normalized. Astral characters are dropped: printpdf's
-/// ToUnicode maps are BMP-only, so they could not round-trip.
+/// Keep every character, astral included (emoji and CJK
+/// extension planes have bundled fonts, and the ToUnicode pass
+/// writes surrogate pairs so they extract correctly). Only
+/// controls are stripped and tabs/nbsp normalized.
 pub fn sanitize(line: &str) -> String {
     let mut s = String::with_capacity(line.len());
     for c in line.chars() {
@@ -57,37 +58,10 @@ pub fn sanitize(line: &str) -> String {
             '\t' => s.push_str("    "),
             '\u{00A0}' => s.push(' '),
             c if (c as u32) < 0x20 => {}
-            c if (c as u32) > 0xFFFF => {}
             c => s.push(c),
         }
     }
     s.trim_end().to_string()
-}
-
-/// Characters Liberation Sans lacks but DejaVu Sans has: dingbats/
-/// symbols, arrows beyond the basics, Arabic, Armenian, Georgian,
-/// box/block/geometric shapes, supplemental punctuation.
-fn needs_fallback(c: char) -> bool {
-    matches!(c as u32,
-        0x0530..=0x058F | 0x0600..=0x06FF | 0x10A0..=0x10FF
-        | 0x1D00..=0x1D7F | 0x2070..=0x209F | 0x20A0..=0x20BF
-        | 0x2100..=0x214F | 0x2190..=0x2BFF | 0x2C60..=0x2C7F
-        | 0xA720..=0xA7FF | 0xFB00..=0xFB4F | 0xFE00..=0xFE6F
-        | 0xFF00..=0xFFEF)
-        && !matches!(c, '•' | '–' | '—' | '‘' | '’' | '“' | '”' | '…')
-}
-
-/// Split a line into (text, use_fallback_font) runs.
-fn font_runs(s: &str) -> Vec<(String, bool)> {
-    let mut runs: Vec<(String, bool)> = Vec::new();
-    for c in s.chars() {
-        let fb = needs_fallback(c);
-        match runs.last_mut() {
-            Some((text, f)) if *f == fb => text.push(c),
-            _ => runs.push((c.to_string(), fb)),
-        }
-    }
-    runs
 }
 
 /// Detect link targets in text: http(s) URLs, www. hosts, and
@@ -98,7 +72,9 @@ pub fn detect_links(text: &str) -> Vec<(usize, usize, String)> {
     let mut i = 0;
     while i < chars.len() {
         // Token = run of non-space, non-bracket characters.
-        if chars[i].is_whitespace() || matches!(chars[i], '(' | '[' | '<' | '"') {
+        if chars[i].is_whitespace()
+            || matches!(chars[i], '(' | ')' | '[' | ']' | '<' | '>' | '"' | '|')
+        {
             i += 1;
             continue;
         }
@@ -186,50 +162,6 @@ pub fn count_links(pages: &[PreparedPage]) -> usize {
     n
 }
 
-/// Rough Helvetica advance width in ems, per character class. Only
-/// used for alignment and horizontal scaling, not layout.
-fn text_width_em(s: &str) -> f32 {
-    s.chars()
-        .map(|c| match c {
-            ' ' => 0.278,
-            'i' | 'j' | 'l' | 'I' | '.' | ',' | ':' | ';' | '\'' | '|' | '!' => 0.28,
-            'f' | 't' | 'r' | '(' | ')' | '[' | ']' | '-' => 0.36,
-            'm' | 'w' | 'M' | 'W' => 0.89,
-            c if c.is_ascii_uppercase() => 0.67,
-            c if c.is_ascii_digit() => 0.556,
-            c if (c as u32) >= 0x1100 => 1.0, // CJK/wide
-            _ => 0.52,
-        })
-        .sum()
-}
-
-struct Fonts {
-    regular: IndirectFontRef,
-    bold: IndirectFontRef,
-    italic: IndirectFontRef,
-    bold_italic: IndirectFontRef,
-    fallback: IndirectFontRef,
-    fallback_bold: IndirectFontRef,
-}
-
-impl Fonts {
-    fn pick(&self, bold: bool, italic: bool) -> &IndirectFontRef {
-        match (bold, italic) {
-            (true, true) => &self.bold_italic,
-            (true, false) => &self.bold,
-            (false, true) => &self.italic,
-            (false, false) => &self.regular,
-        }
-    }
-    fn pick_run(&self, bold: bool, italic: bool, fallback: bool) -> &IndirectFontRef {
-        if fallback {
-            if bold { &self.fallback_bold } else { &self.fallback }
-        } else {
-            self.pick(bold, italic)
-        }
-    }
-}
-
 /// Page-space rectangle in points, PDF origin (bottom-left).
 struct RectPt {
     x: f32,
@@ -247,28 +179,59 @@ fn rect_pt(bbox: &BBox, page_w: f32, page_h: f32) -> RectPt {
     }
 }
 
-/// Draw one line of native text with its baseline at `baseline_y`
-/// (points from page bottom), inside `[x, x + width]`.
+/// Style for one drawn line, gathered from its block.
+struct LineStyle {
+    typeface: Typeface,
+    bold: bool,
+    italic: bool,
+    color: (f32, f32, f32),
+    underline: bool,
+    strikethrough: bool,
+    letter_spacing_pt: f32,
+    rotation_deg: f32,
+}
+
+impl LineStyle {
+    fn from_block(block: &Block, default_color: (f32, f32, f32)) -> LineStyle {
+        LineStyle {
+            typeface: block.typeface,
+            bold: block.bold,
+            italic: block.italic,
+            color: block.color.unwrap_or(default_color),
+            underline: block.underline,
+            strikethrough: block.strikethrough,
+            letter_spacing_pt: block.letter_spacing_pt.unwrap_or(0.0),
+            rotation_deg: block.rotation_deg,
+        }
+    }
+}
+
+/// Draw one line of native text. `origin` is the left end of the
+/// baseline in points (page origin bottom-left) before alignment;
+/// the line runs `width` points in the rotation direction
+/// (clockwise degrees). The text is shaped to visual order and
+/// split into per-font runs; script faces without bold/italic
+/// get synthetic bold (stroke) / oblique (skew).
 #[allow(clippy::too_many_arguments)]
 fn draw_line(
     layer: &PdfLayerReference,
-    fonts: &Fonts,
+    fonts: &FontSet,
     text: &str,
-    x: f32,
+    origin: (f32, f32),
     width: f32,
-    baseline_y: f32,
     font_size: f32,
-    bold: bool,
-    italic: bool,
+    style: &LineStyle,
     align: Align,
-    color: (f32, f32, f32),
-    underline: bool,
 ) {
     let clean = sanitize(text);
     if clean.trim().is_empty() || font_size <= 0.0 {
         return;
     }
-    let natural_w = text_width_em(&clean) * font_size;
+    let shaped = shape_line(&clean);
+    let spacing = style.letter_spacing_pt;
+    let natural_w = fonts.width_em(&shaped, style.typeface, style.bold, style.italic)
+        * font_size
+        + spacing * shaped.chars().count().saturating_sub(1) as f32;
     // Fit the original line width by horizontal scaling, clamped so
     // a bad bbox estimate cannot produce absurd glyphs.
     let scale = if natural_w > 0.0 && width > 0.0 {
@@ -277,31 +240,187 @@ fn draw_line(
         100.0
     };
     let drawn_w = natural_w * scale / 100.0;
-    let start_x = match align {
-        Align::Left => x,
-        Align::Center => x + ((width - drawn_w) / 2.0).max(0.0),
-        Align::Right => x + (width - drawn_w).max(0.0),
+    let theta = style.rotation_deg.to_radians();
+    // Direction of travel and "up" in page coords (y up, rotation
+    // clockwise as seen on the page).
+    let dir = (theta.cos(), -theta.sin());
+    let up = (theta.sin(), theta.cos());
+    let align_offset = match align {
+        Align::Left => 0.0,
+        Align::Center => ((width - drawn_w) / 2.0).max(0.0),
+        Align::Right => (width - drawn_w).max(0.0),
     };
-    layer.set_fill_color(rgb(color));
+    let start = (
+        origin.0 + dir.0 * align_offset,
+        origin.1 + dir.1 * align_offset,
+    );
+    layer.set_fill_color(rgb(style.color));
     layer.begin_text_section();
     layer.set_text_scaling(scale);
-    layer.set_text_cursor(pt_to_mm(start_x), pt_to_mm(baseline_y));
-    for (run, fallback) in font_runs(&clean) {
-        let font = fonts.pick_run(bold, italic, fallback);
+    if spacing.abs() > 0.001 {
+        layer.set_character_spacing(spacing);
+    }
+    let mut advance = 0.0f32;
+    for (run, file, synth_bold, synth_italic) in
+        fonts.runs(&shaped, style.typeface, style.bold, style.italic)
+    {
+        let font = fonts.reference(file);
+        let run_w = fonts.width_em(&run, style.typeface, style.bold, style.italic)
+            * font_size
+            * scale
+            / 100.0
+            + spacing * run.chars().count() as f32;
+        let skew = if synth_italic { 0.21 } else { 0.0 }; // ~12 degrees
+        let pos = (start.0 + dir.0 * advance, start.1 + dir.1 * advance);
+        layer.set_text_matrix(TextMatrix::Raw([
+            dir.0,
+            dir.1,
+            up.0 + skew * dir.0,
+            up.1 + skew * dir.1,
+            pos.0,
+            pos.1,
+        ]));
         layer.set_font(font, font_size);
+        if synth_bold {
+            layer.set_outline_color(rgb(style.color));
+            layer.set_outline_thickness((font_size * 0.035).max(0.3));
+            layer.set_text_rendering_mode(TextRenderingMode::FillStroke);
+        }
         layer.write_text(run, font);
+        if synth_bold {
+            layer.set_text_rendering_mode(TextRenderingMode::Fill);
+        }
+        advance += run_w;
     }
     layer.end_text_section();
-    if underline {
-        layer.set_outline_color(rgb(color));
+    // Underline / strikethrough along the line direction.
+    for (enabled, lift) in [
+        (style.underline, -font_size * 0.14),
+        (style.strikethrough, font_size * 0.32),
+    ] {
+        if !enabled {
+            continue;
+        }
+        layer.set_outline_color(rgb(style.color));
         layer.set_outline_thickness((font_size * 0.06).max(0.4));
+        let a = (start.0 + up.0 * lift, start.1 + up.1 * lift);
+        let b = (
+            start.0 + dir.0 * drawn_w + up.0 * lift,
+            start.1 + dir.1 * drawn_w + up.1 * lift,
+        );
         layer.add_line(Line::from_iter(vec![
-            (Point::new(pt_to_mm(start_x), pt_to_mm(baseline_y - font_size * 0.14)), false),
-            (
-                Point::new(pt_to_mm(start_x + drawn_w), pt_to_mm(baseline_y - font_size * 0.14)),
-                false,
-            ),
+            (Point::new(pt_to_mm(a.0), pt_to_mm(a.1)), false),
+            (Point::new(pt_to_mm(b.0), pt_to_mm(b.1)), false),
         ]));
+    }
+}
+
+/// Draw a (possibly multi-line) text block inside its bbox. Line
+/// slots divide the bbox height evenly, so lines stay at their
+/// original vertical positions. Rotated blocks run along their
+/// rotation direction around the bbox centre.
+fn draw_text_block(
+    layer: &PdfLayerReference,
+    fonts: &FontSet,
+    block: &Block,
+    page_w: f32,
+    page_h: f32,
+    default_color: (f32, f32, f32),
+    force_align: Option<Align>,
+) {
+    if block.obscured || block.text.trim().is_empty() {
+        return;
+    }
+    let r = rect_pt(&block.bbox, page_w, page_h);
+    let lines: Vec<&str> = block.text.lines().collect();
+    let n = lines.len().max(1) as f32;
+    let rotated = block.rotation_deg.abs() > 0.5;
+    let vertical = block.rotation_deg.to_radians().sin().abs() > 0.7;
+    let (line_len, stack_len) = if vertical {
+        (r.h, r.w)
+    } else {
+        (r.w, r.h)
+    };
+    let slot = stack_len / n;
+    let font_size = block
+        .font_size_pt
+        .unwrap_or_else(|| (slot * 0.78).clamp(4.0, 96.0))
+        .clamp(3.0, 144.0);
+    let style = LineStyle::from_block(block, default_color);
+    // RTL text with no reported alignment sits at the right edge,
+    // where it started on the printed page.
+    let align = force_align.unwrap_or(if block.align_explicit {
+        block.align
+    } else if is_rtl_text(&block.text) {
+        Align::Right
+    } else {
+        block.align
+    });
+    // When the bbox is much taller than the text (section bar,
+    // badge), centre the text vertically instead of pinning it to
+    // the slot bottom.
+    let text_h = font_size * 1.2 * n;
+    let top_offset = if stack_len > text_h * 1.5 {
+        (stack_len - text_h) / 2.0
+    } else {
+        0.0
+    };
+    let theta = block.rotation_deg.to_radians();
+    let dir = (theta.cos(), -theta.sin());
+    let up = (theta.sin(), theta.cos());
+    let centre = (r.x + r.w / 2.0, r.y_bottom + r.h / 2.0);
+    for (i, line) in lines.iter().enumerate() {
+        // Baseline sits ~80% down its line slot; `drop` is the
+        // distance from the stack top to this baseline.
+        let drop = if top_offset > 0.0 {
+            top_offset + font_size * 1.2 * i as f32 + font_size * 0.85
+        } else {
+            slot * (i as f32 + 0.8)
+        };
+        let origin = if rotated {
+            // Left end of the baseline, relative to bbox centre:
+            // -line_len/2 along dir, (stack_len/2 - drop) along up.
+            (
+                centre.0 - dir.0 * line_len / 2.0 + up.0 * (stack_len / 2.0 - drop),
+                centre.1 - dir.1 * line_len / 2.0 + up.1 * (stack_len / 2.0 - drop),
+            )
+        } else {
+            (r.x, r.y_bottom + r.h - drop)
+        };
+        draw_line(
+            layer, fonts, line, origin, line_len, font_size, &style, align,
+        );
+    }
+    add_block_links(layer, fonts, block, &r);
+}
+
+fn add_block_links(layer: &PdfLayerReference, fonts: &FontSet, block: &Block, r: &RectPt) {
+    if block.obscured {
+        return;
+    }
+    if let Some(uri) = block.link_url.as_deref().and_then(normalize_uri) {
+        add_link(layer, r.x, r.y_bottom, r.w, r.h, &uri);
+        return;
+    }
+    let lines: Vec<&str> = block.text.lines().collect();
+    let n = lines.len().max(1) as f32;
+    let slot = r.h / n;
+    for (i, line) in lines.iter().enumerate() {
+        let width_of = |s: &str| {
+            fonts.width_em(&shape_line(s), block.typeface, block.bold, block.italic)
+        };
+        for (start, end, uri) in detect_links(line) {
+            let chars: Vec<char> = line.chars().collect();
+            let total = width_of(line).max(0.01);
+            let pre: String = chars[..start.min(chars.len())].iter().collect();
+            let mid: String = chars[start.min(chars.len())..end.min(chars.len())]
+                .iter()
+                .collect();
+            let x = r.x + r.w * (width_of(&pre) / total);
+            let w = (r.w * (width_of(&mid) / total)).max(4.0);
+            let y_top = r.y_bottom + r.h - slot * i as f32;
+            add_link(layer, x, y_top - slot, w, slot, &uri);
+        }
     }
 }
 
@@ -321,91 +440,6 @@ fn add_link(layer: &PdfLayerReference, x: f32, y_bottom: f32, w: f32, h: f32, ur
         Actions::uri(uri.to_string()),
         Some(HighlightingMode::None),
     ));
-}
-
-/// Draw a (possibly multi-line) text block inside its bbox. Line
-/// slots divide the bbox height evenly, so lines stay at their
-/// original vertical positions.
-fn draw_text_block(
-    layer: &PdfLayerReference,
-    fonts: &Fonts,
-    block: &Block,
-    page_w: f32,
-    page_h: f32,
-    default_color: (f32, f32, f32),
-    force_align: Option<Align>,
-) {
-    if block.obscured || block.text.trim().is_empty() {
-        return;
-    }
-    let r = rect_pt(&block.bbox, page_w, page_h);
-    let lines: Vec<&str> = block.text.lines().collect();
-    let n = lines.len().max(1) as f32;
-    let slot = r.h / n;
-    let font_size = block
-        .font_size_pt
-        .unwrap_or_else(|| (slot * 0.78).clamp(4.0, 96.0))
-        .clamp(3.0, 144.0);
-    let color = block.color.unwrap_or(default_color);
-    // When the bbox is much taller than the text (section bar,
-    // badge), centre the text vertically instead of pinning it to
-    // the slot bottom.
-    let text_h = font_size * 1.2 * n;
-    let top_offset = if r.h > text_h * 1.5 {
-        (r.h - text_h) / 2.0
-    } else {
-        0.0
-    };
-    for (i, line) in lines.iter().enumerate() {
-        // Baseline sits ~80% down its line slot.
-        let baseline = if top_offset > 0.0 {
-            r.y_bottom + r.h - top_offset - font_size * 1.2 * i as f32 - font_size * 0.85
-        } else {
-            r.y_bottom + r.h - slot * (i as f32 + 0.8)
-        };
-        draw_line(
-            layer,
-            fonts,
-            line,
-            r.x,
-            r.w,
-            baseline,
-            font_size,
-            block.bold,
-            block.italic,
-            force_align.unwrap_or(block.align),
-            color,
-            block.underline,
-        );
-    }
-    add_block_links(layer, block, &r);
-}
-
-fn add_block_links(layer: &PdfLayerReference, block: &Block, r: &RectPt) {
-    if block.obscured {
-        return;
-    }
-    if let Some(uri) = block.link_url.as_deref().and_then(normalize_uri) {
-        add_link(layer, r.x, r.y_bottom, r.w, r.h, &uri);
-        return;
-    }
-    let lines: Vec<&str> = block.text.lines().collect();
-    let n = lines.len().max(1) as f32;
-    let slot = r.h / n;
-    for (i, line) in lines.iter().enumerate() {
-        for (start, end, uri) in detect_links(line) {
-            let chars: Vec<char> = line.chars().collect();
-            let total = text_width_em(line).max(0.01);
-            let pre: String = chars[..start.min(chars.len())].iter().collect();
-            let mid: String = chars[start.min(chars.len())..end.min(chars.len())]
-                .iter()
-                .collect();
-            let x = r.x + r.w * (text_width_em(&pre) / total);
-            let w = (r.w * (text_width_em(&mid) / total)).max(4.0);
-            let y_top = r.y_bottom + r.h - slot * i as f32;
-            add_link(layer, x, y_top - slot, w, slot, &uri);
-        }
-    }
 }
 
 fn fill_rect(layer: &PdfLayerReference, r: &RectPt, fill: (f32, f32, f32)) {
@@ -510,10 +544,12 @@ fn draw_rule(layer: &PdfLayerReference, block: &Block, page_w: f32, page_h: f32)
 
 fn draw_badge(
     layer: &PdfLayerReference,
-    fonts: &Fonts,
+    fonts: &FontSet,
     block: &Block,
     page_w: f32,
     page_h: f32,
+    page_index: usize,
+    gradients: &mut Vec<Gradient>,
 ) {
     let r = rect_pt(&block.bbox, page_w, page_h);
     let fill = block.fill.unwrap_or(BLACK);
@@ -568,7 +604,41 @@ fn draw_badge(
         ),
         _ => None,
     };
-    if let Some(points) = poly_points {
+    let clip = match shape {
+        "circle" | "ellipse" | "oval" => ClipShape::Ellipse,
+        "pill" => ClipShape::Rounded(r.h / 2.0),
+        "rounded" => ClipShape::Rounded(r.h * 0.25),
+        "diamond" => ClipShape::Polygon(vec![
+            (cx, r.y_bottom + r.h),
+            (r.x + r.w, cy),
+            (cx, r.y_bottom),
+            (r.x, cy),
+        ]),
+        "triangle" => ClipShape::Polygon(vec![
+            (cx, r.y_bottom + r.h),
+            (r.x + r.w, r.y_bottom),
+            (r.x, r.y_bottom),
+        ]),
+        "hexagon" => ClipShape::Polygon(
+            (0..6)
+                .map(|i| {
+                    let a = i as f32 / 6.0 * std::f32::consts::TAU;
+                    (cx + (r.w / 2.0) * a.cos(), cy + (r.h / 2.0) * a.sin())
+                })
+                .collect(),
+        ),
+        _ => ClipShape::Rect,
+    };
+    let has_gradient = match Gradient::from_block(page_index, block, &r, clip) {
+        Some(g) => {
+            gradients.push(g);
+            true
+        }
+        None => false,
+    };
+    if has_gradient {
+        // Shading pass paints the badge; only the label is drawn here.
+    } else if let Some(points) = poly_points {
         layer.set_fill_color(rgb(fill));
         let mut poly = Polygon::from_iter(points);
         poly.mode = PaintMode::Fill;
@@ -590,7 +660,9 @@ fn draw_badge(
     let default_color = if lum < 0.55 { WHITE } else { BLACK };
     let mut label = block.clone();
     if label.font_size_pt.is_none() {
-        let em = text_width_em(&label.text).max(0.5);
+        let em = fonts
+            .width_em(&shape_line(&label.text), label.typeface, label.bold, label.italic)
+            .max(0.5);
         label.font_size_pt = Some((r.h * 0.55).min(r.w * 0.8 / em).clamp(4.0, 72.0));
     }
     draw_text_block(layer, fonts, &label, page_w, page_h, default_color, Some(Align::Center));
@@ -598,10 +670,12 @@ fn draw_badge(
 
 fn draw_table(
     layer: &PdfLayerReference,
-    fonts: &Fonts,
+    fonts: &FontSet,
     block: &Block,
     page_w: f32,
     page_h: f32,
+    page_index: usize,
+    gradients: &mut Vec<Gradient>,
 ) {
     let r = rect_pt(&block.bbox, page_w, page_h);
     let rows = block.rows.len();
@@ -624,14 +698,18 @@ fn draw_table(
     };
 
     if let Some(fill) = block.fill {
-        // Header row fill, when the layout reported one.
+        // Header row fill, when the layout reported one; a
+        // reported gradient paints the header instead.
         let header = RectPt {
             x: r.x,
             y_bottom: r.y_bottom + r.h * (1.0 - row_bounds[1]),
             w: r.w,
             h: r.h * (row_bounds[1] - row_bounds[0]),
         };
-        fill_rect(layer, &header, fill);
+        match Gradient::from_block(page_index, block, &header, ClipShape::Rect) {
+            Some(g) => gradients.push(g),
+            None => fill_rect(layer, &header, fill),
+        }
     }
     if block.grid {
         let stroke = block.stroke.unwrap_or(BLACK);
@@ -682,19 +760,25 @@ fn draw_table(
                 } else {
                     cell_top - slot * (li as f32 + 0.78)
                 };
+                let mut style = LineStyle::from_block(block, BLACK);
+                style.bold = block.bold || ri == 0 && block.fill.is_some();
+                style.rotation_deg = 0.0;
+                let align = if block.align_explicit {
+                    block.align
+                } else if is_rtl_text(line) {
+                    Align::Right
+                } else {
+                    block.align
+                };
                 draw_line(
                     layer,
                     fonts,
                     line,
-                    cell_x + pad,
+                    (cell_x + pad, baseline),
                     (cell_w - 2.0 * pad).max(1.0),
-                    baseline,
                     font_size,
-                    block.bold || ri == 0 && block.fill.is_some(),
-                    block.italic,
-                    block.align,
-                    block.color.unwrap_or(BLACK),
-                    false,
+                    &style,
+                    align,
                 );
                 for (_, _, uri) in detect_links(line) {
                     add_link(layer, cell_x + pad, baseline - font_size * 0.25, (cell_w - 2.0 * pad).max(4.0), font_size * 1.3, &uri);
@@ -750,11 +834,34 @@ pub fn encode_crop(
             "bit1",
         );
     }
-    // JPEG: greyscale when the crop is (near-)grey, else RGB.
+    // Greyscale when the crop is (near-)grey, else RGB.
     let grey = crop
         .rgb
         .chunks_exact(3)
         .all(|p| (*p.iter().max().unwrap() as i32 - *p.iter().min().unwrap() as i32).abs() < 12);
+    // Small crops stay lossless: raw samples here, Flate in the
+    // post pass (diagrams and grey washes compress well). JPEG
+    // is for large photo crops, where its loss is invisible at
+    // print size and raw would bloat the file.
+    if w * h <= 262_144 {
+        if grey {
+            let g: Vec<u8> = crop.rgb.chunks_exact(3).map(|p| p[0]).collect();
+            return (
+                g,
+                printpdf::ColorSpace::Greyscale,
+                printpdf::ColorBits::Bit8,
+                None,
+                "flate-grey",
+            );
+        }
+        return (
+            crop.rgb.clone(),
+            printpdf::ColorSpace::Rgb,
+            printpdf::ColorBits::Bit8,
+            None,
+            "flate-rgb",
+        );
+    }
     let mut buf = Vec::new();
     let quality = if grey { 92 } else { 88 };
     let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality);
@@ -787,50 +894,236 @@ pub fn encode_crop(
     }
 }
 
+/// Clip shape for a gradient, in page points.
+#[derive(Clone)]
+enum ClipShape {
+    Rect,
+    Rounded(f32),
+    Ellipse,
+    Polygon(Vec<(f32, f32)>),
+}
+
 struct Gradient {
     page: usize,
     x: f32,
     y_bottom: f32,
     w: f32,
     h: f32,
-    from: (f32, f32, f32),
-    to: (f32, f32, f32),
+    stops: Vec<GradientStop>,
     angle_deg: f32,
+    kind: GradientKind,
+    /// Radial centre in page points; None = bbox centre.
+    center: Option<(f32, f32)>,
+    clip: ClipShape,
 }
 
-/// Prepend real axial-shading paint ops to each gradient page.
+impl Gradient {
+    fn from_block(page: usize, block: &Block, r: &RectPt, clip: ClipShape) -> Option<Gradient> {
+        let stops = block.effective_gradient_stops();
+        if stops.len() < 2 {
+            return None;
+        }
+        Some(Gradient {
+            page,
+            x: r.x,
+            y_bottom: r.y_bottom,
+            w: r.w,
+            h: r.h,
+            stops,
+            angle_deg: block.gradient_angle_deg,
+            kind: block.gradient_kind,
+            center: block
+                .gradient_center
+                .map(|(cx, cy)| (r.x + cx * r.w, r.y_bottom + (1.0 - cy) * r.h)),
+            clip,
+        })
+    }
+}
+
+/// PDF function for the stops: a single exponential (type 2) for
+/// a plain two-stop 0->1 gradient, otherwise a stitching
+/// function (type 3) of type-2 segments, with constant-colour
+/// segments padding stops that do not reach 0 / 1.
+fn gradient_function(stops: &[GradientStop]) -> lopdf::Dictionary {
+    let type2 = |c0: (f32, f32, f32), c1: (f32, f32, f32)| {
+        let mut f = lopdf::Dictionary::new();
+        f.set("FunctionType", lopdf::Object::Integer(2));
+        f.set("Domain", lopdf::Object::Array(vec![0.into(), 1.into()]));
+        f.set(
+            "C0",
+            lopdf::Object::Array(vec![c0.0.into(), c0.1.into(), c0.2.into()]),
+        );
+        f.set(
+            "C1",
+            lopdf::Object::Array(vec![c1.0.into(), c1.1.into(), c1.2.into()]),
+        );
+        f.set("N", lopdf::Object::Integer(1));
+        lopdf::Object::Dictionary(f)
+    };
+    let mut stops: Vec<GradientStop> = stops.to_vec();
+    stops.sort_by(|a, b| a.offset.partial_cmp(&b.offset).unwrap_or(std::cmp::Ordering::Equal));
+    if stops.len() == 2 && stops[0].offset <= 0.001 && stops[1].offset >= 0.999 {
+        return match type2(stops[0].color, stops[1].color) {
+            lopdf::Object::Dictionary(d) => d,
+            _ => unreachable!(),
+        };
+    }
+    if stops[0].offset > 0.0 {
+        stops.insert(
+            0,
+            GradientStop {
+                offset: 0.0,
+                color: stops[0].color,
+            },
+        );
+    }
+    if stops[stops.len() - 1].offset < 1.0 {
+        let last = stops[stops.len() - 1];
+        stops.push(GradientStop {
+            offset: 1.0,
+            color: last.color,
+        });
+    }
+    let mut functions = Vec::new();
+    let mut bounds = Vec::new();
+    let mut encode = Vec::new();
+    for pair in stops.windows(2) {
+        functions.push(type2(pair[0].color, pair[1].color));
+        if pair[1].offset < 1.0 {
+            bounds.push(lopdf::Object::Real(pair[1].offset));
+        }
+        encode.push(0.into());
+        encode.push(1.into());
+    }
+    let mut f = lopdf::Dictionary::new();
+    f.set("FunctionType", lopdf::Object::Integer(3));
+    f.set("Domain", lopdf::Object::Array(vec![0.into(), 1.into()]));
+    f.set("Functions", lopdf::Object::Array(functions));
+    f.set("Bounds", lopdf::Object::Array(bounds));
+    f.set("Encode", lopdf::Object::Array(encode));
+    f
+}
+
+/// Clip path operators for a gradient shape (page points).
+fn clip_path(g: &Gradient) -> String {
+    match &g.clip {
+        ClipShape::Rect => format!("{:.2} {:.2} {:.2} {:.2} re W n", g.x, g.y_bottom, g.w, g.h),
+        ClipShape::Rounded(rad) => {
+            let rad = rad.clamp(0.0, (g.w.min(g.h) / 2.0).max(0.0));
+            if rad < 0.5 {
+                return format!("{:.2} {:.2} {:.2} {:.2} re W n", g.x, g.y_bottom, g.w, g.h);
+            }
+            let k = rad * 0.5523;
+            let (x0, y0, x1, y1) = (g.x, g.y_bottom, g.x + g.w, g.y_bottom + g.h);
+            format!(
+                "{:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c \
+                 {:.2} {:.2} l {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c \
+                 {:.2} {:.2} l {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c \
+                 {:.2} {:.2} l {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c h W n",
+                x0 + rad, y0,
+                x1 - rad, y0,
+                x1 - rad + k, y0, x1, y0 + rad - k, x1, y0 + rad,
+                x1, y1 - rad,
+                x1, y1 - rad + k, x1 - rad + k, y1, x1 - rad, y1,
+                x0 + rad, y1,
+                x0 + rad - k, y1, x0, y1 - rad + k, x0, y1 - rad,
+                x0, y0 + rad,
+                x0, y0 + rad - k, x0 + rad - k, y0, x0 + rad, y0,
+            )
+        }
+        ClipShape::Ellipse => {
+            let (cx, cy) = (g.x + g.w / 2.0, g.y_bottom + g.h / 2.0);
+            let (rx, ry) = (g.w / 2.0, g.h / 2.0);
+            let (kx, ky) = (rx * 0.5523, ry * 0.5523);
+            format!(
+                "{:.2} {:.2} m {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c \
+                 {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c \
+                 {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c \
+                 {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c h W n",
+                cx + rx, cy,
+                cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry,
+                cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy,
+                cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry,
+                cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy,
+            )
+        }
+        ClipShape::Polygon(points) => {
+            let mut s = String::new();
+            for (i, (x, y)) in points.iter().enumerate() {
+                s.push_str(&format!("{x:.2} {y:.2} {} ", if i == 0 { "m" } else { "l" }));
+            }
+            s.push_str("h W n");
+            s
+        }
+    }
+}
+
+/// Prepend real shading paint ops to each gradient page.
 /// Prepending keeps the gradient under text/strokes already drawn;
 /// the flat fill was skipped for these blocks in the main pass.
-fn apply_gradients(output: &Path, gradients: &[Gradient]) -> Result<(), String> {
-    if gradients.is_empty() {
-        return Ok(());
-    }
-    let mut doc = lopdf::Document::load(output)
-        .map_err(|e| format!("gradient pass could not re-open PDF: {e}"))?;
+fn apply_gradients(doc: &mut lopdf::Document, gradients: &[Gradient]) -> Result<(), String> {
     let page_ids: Vec<lopdf::ObjectId> = doc.get_pages().values().cloned().collect();
     for (gi, g) in gradients.iter().enumerate() {
         let Some(&page_id) = page_ids.get(g.page) else { continue };
-        let a = g.angle_deg.to_radians();
-        // Angle 0 = left->right, 90 = top->bottom (page coords y up).
-        let (dx, dy) = (a.cos(), -a.sin());
-        let (cx, cy) = (g.x + g.w / 2.0, g.y_bottom + g.h / 2.0);
-        let half = ((g.w * dx.abs()) + (g.h * dy.abs())) / 2.0;
-        let mut func = lopdf::Dictionary::new();
-        func.set("FunctionType", lopdf::Object::Integer(2));
-        func.set("Domain", lopdf::Object::Array(vec![0.into(), 1.into()]));
-        func.set("C0", lopdf::Object::Array(vec![g.from.0.into(), g.from.1.into(), g.from.2.into()]));
-        func.set("C1", lopdf::Object::Array(vec![g.to.0.into(), g.to.1.into(), g.to.2.into()]));
-        func.set("N", lopdf::Object::Integer(1));
         let mut shading = lopdf::Dictionary::new();
-        shading.set("ShadingType", lopdf::Object::Integer(2));
         shading.set("ColorSpace", lopdf::Object::Name(b"DeviceRGB".to_vec()));
-        shading.set("Coords", lopdf::Object::Array(vec![
-            (cx - dx * half).into(), (cy - dy * half).into(),
-            (cx + dx * half).into(), (cy + dy * half).into(),
-        ]));
-        shading.set("Function", lopdf::Object::Dictionary(func));
-        shading.set("Extend", lopdf::Object::Array(vec![true.into(), true.into()]));
+        shading.set(
+            "Function",
+            lopdf::Object::Dictionary(gradient_function(&g.stops)),
+        );
+        shading.set(
+            "Extend",
+            lopdf::Object::Array(vec![true.into(), true.into()]),
+        );
         shading.set("AntiAlias", lopdf::Object::Boolean(true));
+        match g.kind {
+            GradientKind::Axial => {
+                let a = g.angle_deg.to_radians();
+                // Angle 0 = left->right, 90 = top->bottom (page coords y up).
+                let (dx, dy) = (a.cos(), -a.sin());
+                let (cx, cy) = (g.x + g.w / 2.0, g.y_bottom + g.h / 2.0);
+                let half = ((g.w * dx.abs()) + (g.h * dy.abs())) / 2.0;
+                shading.set("ShadingType", lopdf::Object::Integer(2));
+                shading.set(
+                    "Coords",
+                    lopdf::Object::Array(vec![
+                        (cx - dx * half).into(),
+                        (cy - dy * half).into(),
+                        (cx + dx * half).into(),
+                        (cy + dy * half).into(),
+                    ]),
+                );
+            }
+            GradientKind::Radial => {
+                let (cx, cy) = g
+                    .center
+                    .unwrap_or((g.x + g.w / 2.0, g.y_bottom + g.h / 2.0));
+                // Rim radius: farthest bbox corner, so the end
+                // stop reaches the corners.
+                let radius = [
+                    (g.x, g.y_bottom),
+                    (g.x + g.w, g.y_bottom),
+                    (g.x, g.y_bottom + g.h),
+                    (g.x + g.w, g.y_bottom + g.h),
+                ]
+                .iter()
+                .map(|(x, y)| ((x - cx).powi(2) + (y - cy).powi(2)).sqrt())
+                .fold(0.0f32, f32::max)
+                .max(1.0);
+                shading.set("ShadingType", lopdf::Object::Integer(3));
+                shading.set(
+                    "Coords",
+                    lopdf::Object::Array(vec![
+                        cx.into(),
+                        cy.into(),
+                        0.into(),
+                        cx.into(),
+                        cy.into(),
+                        radius.into(),
+                    ]),
+                );
+            }
+        }
         let shading_id = doc.add_object(lopdf::Object::Dictionary(shading));
         let name = format!("PTGrad{gi}");
         // Page Resources/Shading/name -> shading (handle direct
@@ -867,10 +1160,7 @@ fn apply_gradients(output: &Path, gradients: &[Gradient]) -> Result<(), String> 
                 dict.set("Resources", lopdf::Object::Dictionary(res));
             }
         }
-        let content = format!(
-            "q {:.2} {:.2} {:.2} {:.2} re W n /{} sh Q\n",
-            g.x, g.y_bottom, g.w, g.h, name
-        );
+        let content = format!("q {} /{} sh Q\n", clip_path(g), name);
         let stream_id = doc.add_object(lopdf::Object::Stream(lopdf::Stream::new(
             lopdf::Dictionary::new(),
             content.into_bytes(),
@@ -887,21 +1177,253 @@ fn apply_gradients(output: &Path, gradients: &[Gradient]) -> Result<(), String> 
             dict.set("Contents", lopdf::Object::Array(arr));
         }
     }
-    doc.save(output).map_err(|e| format!("gradient pass save failed: {e}"))?;
     Ok(())
 }
 
+/// Compatibility codepoints that share a glyph with the
+/// unified character in the bundled fonts; ToUnicode
+/// destinations in these ranges are remapped to the
+/// unified form so extraction returns the typed text
+/// (e.g. U+2F42 KANGXI RADICAL SCRIPT -> U+6587).
+static COMPAT_REMAP: &[(u32, u32)] = &[
+    (0x2E9F, 0x6BCD),
+    (0x2EF3, 0x9F9F),
+    (0x2F00, 0x4E00),
+    (0x2F01, 0x4E28),
+    (0x2F02, 0x4E36),
+    (0x2F03, 0x4E3F),
+    (0x2F04, 0x4E59),
+    (0x2F05, 0x4E85),
+    (0x2F06, 0x4E8C),
+    (0x2F07, 0x4EA0),
+    (0x2F08, 0x4EBA),
+    (0x2F09, 0x513F),
+    (0x2F0A, 0x5165),
+    (0x2F0B, 0x516B),
+    (0x2F0C, 0x5182),
+    (0x2F0D, 0x5196),
+    (0x2F0E, 0x51AB),
+    (0x2F0F, 0x51E0),
+    (0x2F10, 0x51F5),
+    (0x2F11, 0x5200),
+    (0x2F12, 0x529B),
+    (0x2F13, 0x52F9),
+    (0x2F14, 0x5315),
+    (0x2F15, 0x531A),
+    (0x2F16, 0x5338),
+    (0x2F17, 0x5341),
+    (0x2F18, 0x535C),
+    (0x2F19, 0x5369),
+    (0x2F1A, 0x5382),
+    (0x2F1B, 0x53B6),
+    (0x2F1C, 0x53C8),
+    (0x2F1D, 0x53E3),
+    (0x2F1E, 0x56D7),
+    (0x2F1F, 0x571F),
+    (0x2F20, 0x58EB),
+    (0x2F21, 0x5902),
+    (0x2F22, 0x590A),
+    (0x2F23, 0x5915),
+    (0x2F24, 0x5927),
+    (0x2F25, 0x5973),
+    (0x2F26, 0x5B50),
+    (0x2F27, 0x5B80),
+    (0x2F28, 0x5BF8),
+    (0x2F29, 0x5C0F),
+    (0x2F2A, 0x5C22),
+    (0x2F2B, 0x5C38),
+    (0x2F2C, 0x5C6E),
+    (0x2F2D, 0x5C71),
+    (0x2F2E, 0x5DDB),
+    (0x2F2F, 0x5DE5),
+    (0x2F30, 0x5DF1),
+    (0x2F31, 0x5DFE),
+    (0x2F32, 0x5E72),
+    (0x2F33, 0x5E7A),
+    (0x2F34, 0x5E7F),
+    (0x2F35, 0x5EF4),
+    (0x2F36, 0x5EFE),
+    (0x2F37, 0x5F0B),
+    (0x2F38, 0x5F13),
+    (0x2F39, 0x5F50),
+    (0x2F3A, 0x5F61),
+    (0x2F3B, 0x5F73),
+    (0x2F3C, 0x5FC3),
+    (0x2F3D, 0x6208),
+    (0x2F3E, 0x6236),
+    (0x2F3F, 0x624B),
+    (0x2F40, 0x652F),
+    (0x2F41, 0x6534),
+    (0x2F42, 0x6587),
+    (0x2F43, 0x6597),
+    (0x2F44, 0x65A4),
+    (0x2F45, 0x65B9),
+    (0x2F46, 0x65E0),
+    (0x2F47, 0x65E5),
+    (0x2F48, 0x66F0),
+    (0x2F49, 0x6708),
+    (0x2F4A, 0x6728),
+    (0x2F4B, 0x6B20),
+    (0x2F4C, 0x6B62),
+    (0x2F4D, 0x6B79),
+    (0x2F4E, 0x6BB3),
+    (0x2F4F, 0x6BCB),
+    (0x2F50, 0x6BD4),
+    (0x2F51, 0x6BDB),
+    (0x2F52, 0x6C0F),
+    (0x2F53, 0x6C14),
+    (0x2F54, 0x6C34),
+    (0x2F55, 0x706B),
+    (0x2F56, 0x722A),
+    (0x2F57, 0x7236),
+    (0x2F58, 0x723B),
+    (0x2F59, 0x723F),
+    (0x2F5A, 0x7247),
+    (0x2F5B, 0x7259),
+    (0x2F5C, 0x725B),
+    (0x2F5D, 0x72AC),
+    (0x2F5E, 0x7384),
+    (0x2F5F, 0x7389),
+    (0x2F60, 0x74DC),
+    (0x2F61, 0x74E6),
+    (0x2F62, 0x7518),
+    (0x2F63, 0x751F),
+    (0x2F64, 0x7528),
+    (0x2F65, 0x7530),
+    (0x2F66, 0x758B),
+    (0x2F67, 0x7592),
+    (0x2F68, 0x7676),
+    (0x2F69, 0x767D),
+    (0x2F6A, 0x76AE),
+    (0x2F6B, 0x76BF),
+    (0x2F6C, 0x76EE),
+    (0x2F6D, 0x77DB),
+    (0x2F6E, 0x77E2),
+    (0x2F6F, 0x77F3),
+    (0x2F70, 0x793A),
+    (0x2F71, 0x79B8),
+    (0x2F72, 0x79BE),
+    (0x2F73, 0x7A74),
+    (0x2F74, 0x7ACB),
+    (0x2F75, 0x7AF9),
+    (0x2F76, 0x7C73),
+    (0x2F77, 0x7CF8),
+    (0x2F78, 0x7F36),
+    (0x2F79, 0x7F51),
+    (0x2F7A, 0x7F8A),
+    (0x2F7B, 0x7FBD),
+    (0x2F7C, 0x8001),
+    (0x2F7D, 0x800C),
+    (0x2F7E, 0x8012),
+    (0x2F7F, 0x8033),
+    (0x2F80, 0x807F),
+    (0x2F81, 0x8089),
+    (0x2F82, 0x81E3),
+    (0x2F83, 0x81EA),
+    (0x2F84, 0x81F3),
+    (0x2F85, 0x81FC),
+    (0x2F86, 0x820C),
+    (0x2F87, 0x821B),
+    (0x2F88, 0x821F),
+    (0x2F89, 0x826E),
+    (0x2F8A, 0x8272),
+    (0x2F8B, 0x8278),
+    (0x2F8C, 0x864D),
+    (0x2F8D, 0x866B),
+    (0x2F8E, 0x8840),
+    (0x2F8F, 0x884C),
+    (0x2F90, 0x8863),
+    (0x2F91, 0x897E),
+    (0x2F92, 0x898B),
+    (0x2F93, 0x89D2),
+    (0x2F94, 0x8A00),
+    (0x2F95, 0x8C37),
+    (0x2F96, 0x8C46),
+    (0x2F97, 0x8C55),
+    (0x2F98, 0x8C78),
+    (0x2F99, 0x8C9D),
+    (0x2F9A, 0x8D64),
+    (0x2F9B, 0x8D70),
+    (0x2F9C, 0x8DB3),
+    (0x2F9D, 0x8EAB),
+    (0x2F9E, 0x8ECA),
+    (0x2F9F, 0x8F9B),
+    (0x2FA0, 0x8FB0),
+    (0x2FA1, 0x8FB5),
+    (0x2FA2, 0x9091),
+    (0x2FA3, 0x9149),
+    (0x2FA4, 0x91C6),
+    (0x2FA5, 0x91CC),
+    (0x2FA6, 0x91D1),
+    (0x2FA7, 0x9577),
+    (0x2FA8, 0x9580),
+    (0x2FA9, 0x961C),
+    (0x2FAA, 0x96B6),
+    (0x2FAB, 0x96B9),
+    (0x2FAC, 0x96E8),
+    (0x2FAD, 0x9751),
+    (0x2FAE, 0x975E),
+    (0x2FAF, 0x9762),
+    (0x2FB0, 0x9769),
+    (0x2FB1, 0x97CB),
+    (0x2FB2, 0x97ED),
+    (0x2FB3, 0x97F3),
+    (0x2FB4, 0x9801),
+    (0x2FB5, 0x98A8),
+    (0x2FB6, 0x98DB),
+    (0x2FB7, 0x98DF),
+    (0x2FB8, 0x9996),
+    (0x2FB9, 0x9999),
+    (0x2FBA, 0x99AC),
+    (0x2FBB, 0x9AA8),
+    (0x2FBC, 0x9AD8),
+    (0x2FBD, 0x9ADF),
+    (0x2FBE, 0x9B25),
+    (0x2FBF, 0x9B2F),
+    (0x2FC0, 0x9B32),
+    (0x2FC1, 0x9B3C),
+    (0x2FC2, 0x9B5A),
+    (0x2FC3, 0x9CE5),
+    (0x2FC4, 0x9E75),
+    (0x2FC5, 0x9E7F),
+    (0x2FC6, 0x9EA5),
+    (0x2FC7, 0x9EBB),
+    (0x2FC8, 0x9EC3),
+    (0x2FC9, 0x9ECD),
+    (0x2FCA, 0x9ED1),
+    (0x2FCB, 0x9EF9),
+    (0x2FCC, 0x9EFD),
+    (0x2FCD, 0x9F0E),
+    (0x2FCE, 0x9F13),
+    (0x2FCF, 0x9F20),
+    (0x2FD0, 0x9F3B),
+    (0x2FD1, 0x9F4A),
+    (0x2FD2, 0x9F52),
+    (0x2FD3, 0x9F8D),
+    (0x2FD4, 0x9F9C),
+    (0x2FD5, 0x9FA0),
+    (0xFE49, 0x203E),
+    (0xFE4A, 0x203E),
+    (0xFE4B, 0x203E),
+    (0xFE4C, 0x203E),
+    (0xFE4D, 0x005F),
+    (0xFE4E, 0x005F),
+    (0xFE4F, 0x005F),
+];
+
 /// printpdf's ToUnicode CMaps omit the standard trailer and carry
 /// comment lines strict parsers (lopdf, used by verification)
-/// reject. Rewrite each CMap stream in canonical form, preserving
-/// every bfchar mapping, so text extraction works everywhere.
-fn fix_tounicode(output: &Path) -> Result<(), String> {
-    let mut doc = lopdf::Document::load(output)
-        .map_err(|e| format!("ToUnicode pass could not re-open PDF: {e}"))?;
-    let mut changed = false;
+/// reject, and astral codepoints come out as bare 5-digit hex.
+/// Rewrite each CMap stream in canonical form, preserving every
+/// bfchar mapping and encoding astral destinations as UTF-16
+/// surrogate pairs, so text extraction works everywhere.
+fn fix_tounicode(doc: &mut lopdf::Document) {
     for object in doc.objects.values_mut() {
         let lopdf::Object::Stream(stream) = object else { continue };
-        let Ok(content) = stream.decompressed_content().or_else(|_| Ok::<_, lopdf::Error>(stream.content.clone())) else {
+        let Ok(content) = stream
+            .decompressed_content()
+            .or_else(|_| Ok::<_, lopdf::Error>(stream.content.clone()))
+        else {
             continue;
         };
         let text = String::from_utf8_lossy(&content);
@@ -919,7 +1441,26 @@ fn fix_tounicode(output: &Path) -> Result<(), String> {
                 && parts[1].ends_with('>')
                 && parts[0].len() == 6
             {
-                pairs.push((parts[0].to_string(), parts[1].to_string()));
+                let dst_hex = &parts[1][1..parts[1].len() - 1];
+                let dst = u32::from_str_radix(dst_hex, 16)
+                    .ok()
+                    .map(|cp| {
+                        COMPAT_REMAP
+                            .iter()
+                            .find(|(from, _)| *from == cp)
+                            .map(|(_, to)| *to)
+                            .unwrap_or(cp)
+                    })
+                    .and_then(char::from_u32)
+                    .map(|c| {
+                        let mut buf = [0u16; 2];
+                        c.encode_utf16(&mut buf)
+                            .iter()
+                            .map(|u| format!("{u:04X}"))
+                            .collect::<String>()
+                    })
+                    .unwrap_or_else(|| dst_hex.to_string());
+                pairs.push((parts[0].to_string(), format!("<{dst}>")));
             }
         }
         if pairs.is_empty() {
@@ -942,12 +1483,27 @@ fn fix_tounicode(output: &Path) -> Result<(), String> {
             "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n",
         );
         stream.set_content(cmap.into_bytes());
-        changed = true;
     }
-    if changed {
-        doc.save(output)
-            .map_err(|e| format!("ToUnicode pass save failed: {e}"))?;
+}
+
+/// Final pass over the saved PDF: gradient shading, ToUnicode
+/// repair, and Flate compression of every unfiltered stream
+/// (printpdf writes content/font/image streams raw; compressing
+/// is lossless and shrinks output several-fold).
+fn post_pass(output: &Path, gradients: &[Gradient]) -> Result<(), String> {
+    let mut doc = lopdf::Document::load(output)
+        .map_err(|e| format!("post pass could not re-open PDF: {e}"))?;
+    apply_gradients(&mut doc, gradients)?;
+    fix_tounicode(&mut doc);
+    for object in doc.objects.values_mut() {
+        if let lopdf::Object::Stream(stream) = object {
+            if stream.dict.get(b"Filter").is_err() && stream.content.len() > 128 {
+                let _ = stream.compress();
+            }
+        }
     }
+    doc.save(output)
+        .map_err(|e| format!("post pass save failed: {e}"))?;
     Ok(())
 }
 
@@ -965,20 +1521,10 @@ pub fn rebuild_pdf(pages: &[PreparedPage], output: &Path, title: &str) -> Result
         pt_to_mm(first.height_pt),
         "Layer 1",
     );
-    // Embedded Unicode fonts (assets/fonts, OFL/permissive; see
-    // LICENSE files there). printpdf subsets them to used glyphs.
-    let load = |bytes: &'static [u8]| {
-        doc.add_external_font(Cursor::new(bytes))
-            .map_err(|e| format!("embedded font failed to load: {e}"))
-    };
-    let fonts = Fonts {
-        regular: load(include_bytes!("../../assets/fonts/LiberationSans-Regular.ttf"))?,
-        bold: load(include_bytes!("../../assets/fonts/LiberationSans-Bold.ttf"))?,
-        italic: load(include_bytes!("../../assets/fonts/LiberationSans-Italic.ttf"))?,
-        bold_italic: load(include_bytes!("../../assets/fonts/LiberationSans-BoldItalic.ttf"))?,
-        fallback: load(include_bytes!("../../assets/fonts/DejaVuSans.ttf"))?,
-        fallback_bold: load(include_bytes!("../../assets/fonts/DejaVuSans-Bold.ttf"))?,
-    };
+    // Typeface families + script fonts for exactly the text in
+    // this document (see fonts.rs); a missing font file errors
+    // here, before any output is written.
+    let fonts = FontSet::prepare(&doc, pages)?;
     let mut gradients: Vec<Gradient> = Vec::new();
 
     for (i, page) in pages.iter().enumerate() {
@@ -997,17 +1543,16 @@ pub fn rebuild_pdf(pages: &[PreparedPage], output: &Path, title: &str) -> Result
             let r = rect_pt(&block.bbox, pw, ph);
             match block.kind {
                 BlockKind::SectionBar => {
-                    if let (Some(from), Some(to)) = (block.fill, block.fill2) {
-                        gradients.push(Gradient {
-                            page: i,
-                            x: r.x,
-                            y_bottom: r.y_bottom,
-                            w: r.w,
-                            h: r.h,
-                            from,
-                            to,
-                            angle_deg: block.gradient_angle_deg,
-                        });
+                    if let Some(g) = Gradient::from_block(
+                        i,
+                        block,
+                        &r,
+                        block
+                            .corner_radius_pt
+                            .map(ClipShape::Rounded)
+                            .unwrap_or(ClipShape::Rect),
+                    ) {
+                        gradients.push(g);
                     } else {
                         fill_rect(&layer, &r, block.fill.unwrap_or(BLACK));
                     }
@@ -1022,29 +1567,31 @@ pub fn rebuild_pdf(pages: &[PreparedPage], output: &Path, title: &str) -> Result
                     draw_text_block(&layer, &fonts, &text_block, pw, ph, default_color, None);
                 }
                 BlockKind::Box => {
-                    if let (Some(from), Some(to)) = (block.fill, block.fill2) {
-                        gradients.push(Gradient {
-                            page: i,
-                            x: r.x,
-                            y_bottom: r.y_bottom,
-                            w: r.w,
-                            h: r.h,
-                            from,
-                            to,
-                            angle_deg: block.gradient_angle_deg,
-                        });
+                    let gradient = Gradient::from_block(
+                        i,
+                        block,
+                        &r,
+                        ClipShape::Rounded(
+                            block
+                                .corner_radius_pt
+                                .unwrap_or_else(|| (r.w.min(r.h) * 0.06).clamp(0.0, 7.0)),
+                        ),
+                    );
+                    let has_gradient = gradient.is_some();
+                    if let Some(g) = gradient {
+                        gradients.push(g);
                     }
                     rounded_box(
                         &layer,
                         &r,
-                        if block.fill2.is_some() { None } else { block.fill },
+                        if has_gradient { None } else { block.fill },
                         block.stroke.unwrap_or(BLACK),
                         block.line_width_pt.unwrap_or(0.9),
                         block.corner_radius_pt,
                     );
                     draw_text_block(&layer, &fonts, block, pw, ph, BLACK, None);
                 }
-                BlockKind::Table => draw_table(&layer, &fonts, block, pw, ph),
+                BlockKind::Table => draw_table(&layer, &fonts, block, pw, ph, i, &mut gradients),
                 BlockKind::Rule => draw_rule(&layer, block, pw, ph),
                 BlockKind::Diagram | BlockKind::Image | BlockKind::Qr => {
                     if let Some(crop) = &page.crops[bi] {
@@ -1077,7 +1624,7 @@ pub fn rebuild_pdf(pages: &[PreparedPage], output: &Path, title: &str) -> Result
                         );
                     }
                 }
-                BlockKind::Badge => draw_badge(&layer, &fonts, block, pw, ph),
+                BlockKind::Badge => draw_badge(&layer, &fonts, block, pw, ph, i, &mut gradients),
                 BlockKind::Text => draw_text_block(&layer, &fonts, block, pw, ph, BLACK, None),
             }
         }
@@ -1093,8 +1640,7 @@ pub fn rebuild_pdf(pages: &[PreparedPage], output: &Path, title: &str) -> Result
         .map_err(|e| format!("could not create '{}': {e}", output.display()))?;
     doc.save(&mut BufWriter::new(file))
         .map_err(|e| format!("could not save PDF: {e}"))?;
-    fix_tounicode(output)?;
-    apply_gradients(output, &gradients)?;
+    post_pass(output, &gradients)?;
     Ok(pages.len())
 }
 
@@ -1175,8 +1721,8 @@ mod tests {
         // WinAnsi ceiling is gone: symbols, Greek, CJK chars all
         // survive sanitizing (glyph coverage decides rendering).
         assert_eq!(sanitize("a\u{2019}b\u{2022}c\u{4E2D}\u{2709}\u{3B1}"), "a\u{2019}b\u{2022}c\u{4E2D}\u{2709}\u{3B1}");
-        assert!(needs_fallback('\u{2709}'));
-        assert!(!needs_fallback('a'));
+        // Astral characters survive too (emoji/CJK ext planes).
+        assert_eq!(sanitize("a\u{1F600}b"), "a\u{1F600}b");
     }
 
     #[test]
@@ -1187,6 +1733,9 @@ mod tests {
         assert_eq!(links[1].2, "mailto:bob@example.org");
         assert_eq!(links[2].2, "https://www.example.net/x");
         assert!(detect_links("no links here, just 1.5 mm").is_empty());
+        // Closing brackets must not stall the token scanner.
+        assert!(detect_links("mono_code(); (see fig. 3) [x]").is_empty());
+        assert_eq!(detect_links("(www.example.com)").len(), 1);
     }
 
     #[test]
@@ -1226,18 +1775,98 @@ mod tests {
         assert_eq!(mode, "bit1");
         assert!(matches!(bits, printpdf::ColorBits::Bit1));
         assert!(data.len() < 100 * 100 * 3 / 10);
-        // Colour photo-ish crop: JPEG.
+        // Small colour crop: lossless raw (Flate in post pass).
         let mut rgb = Vec::new();
         for y in 0..100u32 {
             for x in 0..100u32 {
                 rgb.extend_from_slice(&[(x * 2) as u8, (y * 2) as u8, 128]);
             }
         }
-        let crop = CropImage { width: 100, height: 100, rgb, mode: "colour-white-bg", edge_ink_fraction: 0.0 };
+        let crop = CropImage { width: 100, height: 100, rgb: rgb.clone(), mode: "colour-white-bg", edge_ink_fraction: 0.0 };
+        let (data, _, _, filter, mode) = encode_crop(&crop);
+        assert_eq!(mode, "flate-rgb");
+        assert!(filter.is_none());
+        assert_eq!(data, rgb, "lossless samples");
+        // Large photo crop: JPEG.
+        let mut rgb = Vec::new();
+        for y in 0..600u32 {
+            for x in 0..600u32 {
+                rgb.extend_from_slice(&[(x % 256) as u8, (y % 256) as u8, 128]);
+            }
+        }
+        let crop = CropImage { width: 600, height: 600, rgb, mode: "colour-white-bg", edge_ink_fraction: 0.0 };
         let (data, _, _, filter, mode) = encode_crop(&crop);
         assert_eq!(mode, "jpeg-rgb");
         assert!(matches!(filter, Some(ImageFilter::DCT)));
         assert_eq!(&data[0..2], &[0xFF, 0xD8], "JPEG magic");
-        assert!(data.len() < 100 * 100 * 3 / 3, "jpeg {} bytes", data.len());
+        assert!(data.len() < 600 * 600 * 3 / 3, "jpeg {} bytes", data.len());
+    }
+
+    #[test]
+    fn multilingual_typefaces_and_gradients_land_in_pdf() {
+        // Needs the downloaded font pack (scripts/fetch-fonts.sh;
+        // CI fetches before testing). Skip cleanly without it.
+        if !std::path::Path::new("../assets/fonts/NotoSansCJKsc-Regular.otf").exists() {
+            eprintln!("font pack not fetched; skipping multilingual rebuild test");
+            return;
+        }
+        let page = prepared(
+            r##"{"blocks":[
+              {"kind":"text","bbox":[80,40,920,90],"text":"中文日本語한국어","font_size_pt":16},
+              {"kind":"text","bbox":[80,100,920,150],"text":"हिन्दी বাংলা தமிழ்","font_size_pt":16},
+              {"kind":"text","bbox":[80,160,920,210],"text":"ภาษาไทย","font_size_pt":16},
+              {"kind":"text","bbox":[80,220,920,270],"text":"السلام كتاب","font_size_pt":16},
+              {"kind":"text","bbox":[80,280,920,330],"text":"שלום","font_size_pt":16},
+              {"kind":"text","bbox":[80,340,920,390],"text":"Serif heading","typeface":"serif","bold":true,"font_size_pt":16},
+              {"kind":"text","bbox":[80,400,920,450],"text":"mono_code();","typeface":"mono","font_size_pt":14},
+              {"kind":"text","bbox":[80,460,920,510],"text":"CONDENSED HEAD","typeface":"condensed","font_size_pt":16},
+              {"kind":"text","bbox":[80,520,920,570],"text":"emoji 😀 done","font_size_pt":16},
+              {"kind":"text","bbox":[80,580,920,630],"text":"spine","rotation_deg":90,"font_size_pt":12},
+              {"kind":"section_bar","bbox":[0,650,1000,710],"text":"MULTI","color":"#ffffff",
+               "fill":"#102030",
+               "gradient_stops":[{"offset":0,"color":"#102030"},{"offset":0.5,"color":"#4080c0"},{"offset":1,"color":"#ffffff"}]},
+              {"kind":"box","bbox":[80,730,920,900],"fill":"#203040",
+               "gradient_type":"radial","gradient_center":[500,500],
+               "gradient_stops":[[0,"#ffffff"],[1,"#203040"]],"corner_radius_pt":12},
+              {"kind":"badge","bbox":[80,920,220,970],"text":"B","fill":"#102030","color":"#ffffff",
+               "shape":"ellipse",
+               "gradient_stops":[[0,"#4080c0"],[1,"#102030"]]}
+            ]}"##,
+        );
+        let dir = std::env::temp_dir().join("papertrail-multilingual-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("multi.pdf");
+        rebuild_pdf(&[page], &out, "test").unwrap();
+        let doc = lopdf::Document::load(&out).unwrap();
+        let extracted = doc.extract_text(&[1]).unwrap();
+        for expect in ["中文", "日本語", "한국어", "ภาษาไทย", "Serif heading", "mono_code", "CONDENSED", "😀", "spine"] {
+            assert!(extracted.contains(expect), "missing '{expect}' in: {extracted}");
+        }
+        // Indic glyphs land (matra order in extraction follows
+        // visual order, so check characters, not the string).
+        for expect in ['\u{0939}', '\u{093F}', '\u{09AC}', '\u{0BA4}'] {
+            assert!(extracted.contains(expect), "missing U+{:04X} in: {extracted}", expect as u32);
+        }
+        // Arabic extracts as presentation forms; unshaped it is
+        // the logical letters in visual order.
+        let unshaped = crate::fonts::unshape(&extracted);
+        assert!(unshaped.contains('\u{0645}'), "arabic meem: {unshaped}");
+        assert!(unshaped.contains('\u{0643}'), "arabic kaf: {unshaped}");
+        assert!(extracted.contains('\u{05E9}'), "hebrew: {extracted}");
+        // Gradient machinery: stitching function + radial shading.
+        let mut all = String::new();
+        for object in doc.objects.values() {
+            all.push_str(&format!("{object:?}"));
+        }
+        assert!(all.contains("FunctionType"), "gradient function");
+        assert!(all.contains("Bounds"), "multi-stop stitching bounds");
+        // Streams are Flate-compressed in the post pass.
+        let bytes = std::fs::read(&out).unwrap();
+        assert!(
+            String::from_utf8_lossy(&bytes).contains("FlateDecode"),
+            "compressed streams"
+        );
+        // Subsetting keeps the file small despite CJK faces.
+        assert!(bytes.len() < 2_000_000, "output {} bytes", bytes.len());
     }
 }

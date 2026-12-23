@@ -22,6 +22,16 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+      # Font pack (Noto script fonts incl. CJK, Liberation
+      # Serif/Mono): downloaded pinned + hash-verified, shipped
+      # in fonts/ beside the exe; the core loads faces from
+      # there at runtime. Fetch before tests so the multilingual
+      # rebuild test exercises real glyphs.
+      - name: Fetch bundled font pack
+        shell: bash
+        run: bash scripts/fetch-fonts.sh assets/fonts
+      - name: Test Rust core
+        run: cargo test --manifest-path rust/Cargo.toml
       - name: Build Rust core (papertrail_core.dll)
         run: cargo build --release --manifest-path rust/Cargo.toml
       # Pdfium is loaded at runtime by pdfium-render; it must ship
@@ -73,6 +83,11 @@ jobs:
           Copy-Item -Force rust/target/release/papertrail_core.dll app/build/windows/x64/runner/Release/
           Copy-Item -Force pdfium/bin/pdfium.dll app/build/windows/x64/runner/Release/
           Copy-Item -Force pdfium/LICENSE app/build/windows/x64/runner/Release/PDFium-LICENSE.txt
+          New-Item -ItemType Directory -Force app/build/windows/x64/runner/Release/fonts | Out-Null
+          Copy-Item -Force assets/fonts/Noto*.ttf,assets/fonts/Noto*.otf,assets/fonts/LiberationSerif-*.ttf,assets/fonts/LiberationMono-*.ttf,assets/fonts/LICENSE-Noto.txt,assets/fonts/LICENSE-Liberation.txt app/build/windows/x64/runner/Release/fonts/
+          foreach ($f in 'NotoSansCJKsc-Regular.otf','NotoSerifCJKsc-Bold.otf','NotoSansArabic-Regular.ttf','NotoSansDevanagari-Regular.ttf','NotoSansThai-Regular.ttf','LiberationSerif-Regular.ttf','LiberationMono-Regular.ttf','NotoSans-Condensed.ttf','LICENSE-Noto.txt') {
+            if (-not (Test-Path "app/build/windows/x64/runner/Release/fonts/$f")) { throw "font $f missing from Release/fonts — script/typeface glyphs would fail, do not ship" }
+          }
           if (-not (Test-Path 'app/build/windows/x64/runner/Release/papertrail_core.dll')) { throw 'papertrail_core.dll missing — Rust core build failed, do not ship a pure-Dart build' }
           if (-not (Test-Path 'app/build/windows/x64/runner/Release/pdfium.dll')) { throw 'pdfium.dll missing — facsimile renderer would not load, do not ship' }
           Get-ChildItem app/build/windows/x64/runner/Release/

@@ -19,3 +19,11 @@ installer/staging/
 dist/
 dmgroot/
 *.dmg
+
+# Downloaded font pack (scripts/fetch-fonts.sh; CI fetches and
+# ships it in fonts/ beside the exe). Liberation Sans, DejaVu
+# and the LICENSE files in assets/fonts stay committed.
+assets/fonts/Noto*.ttf
+assets/fonts/Noto*.otf
+assets/fonts/LiberationSerif-*.ttf
+assets/fonts/LiberationMono-*.ttf

@@ -10,10 +10,10 @@
 //! Detection is projection-profile based on a downsampled ink map:
 //! text lines produce a sharply peaked row profile when upright.
 //! - Sideways: if the column profile is far peakier than the row
-//!   profile, the page is rotated 90/270; direction is chosen so
-//!   the heavier ink mass (headers/footers are usually lighter than
-//!   body, title blocks sit at the top) lands correctly — see
-//!   `sideways_direction`.
+//!   profile, the page is rotated 90/270; direction is chosen by
+//!   scoring both candidates for upright text anatomy (line-band
+//!   ink centroid, header/footer balance) — see
+//!   `sideways_rotation_deg`.
 //! - Deskew: search -6..=+6 degrees for the angle maximising row
 //!   profile variance; rotate (bilinear, white fill) when the best
 //!   angle exceeds 0.15 degrees.
@@ -137,16 +137,91 @@ pub fn is_sideways(img: &RgbImage) -> bool {
     sideways > upright * 1.6
 }
 
+/// How upright an image looks, from text-line anatomy: in an
+/// upright line the ink centroid sits below the band centre
+/// (sparse ascenders above, dense x-height below, sparse
+/// descenders under the baseline), and headers/titles put more
+/// ink near the top than page numbers put near the bottom.
+/// Positive = upright, negative = upside down.
+fn upright_score(img: &RgbImage) -> f64 {
+    let step = (img.width().max(img.height()) / 900).max(1);
+    let pts = ink_points(img, step);
+    if pts.len() < 200 {
+        return 0.0;
+    }
+    let h_bins = (img.height() / step).max(1) as usize;
+    let mut rows = vec![0u32; h_bins];
+    for &(_, y) in &pts {
+        let bin = ((y as u32 / step) as usize).min(h_bins - 1);
+        rows[bin] += 1;
+    }
+    // Line bands: contiguous ink rows, merging 1-bin gaps
+    // (dotted i's, accents).
+    let mut centroid_sum = 0.0f64;
+    let mut centroid_weight = 0.0f64;
+    let mut i = 0;
+    while i < h_bins {
+        if rows[i] == 0 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut last_ink = i;
+        let mut gap = 0;
+        while i < h_bins {
+            if rows[i] > 0 {
+                last_ink = i;
+                gap = 0;
+            } else {
+                gap += 1;
+                if gap > 1 {
+                    break;
+                }
+            }
+            i += 1;
+        }
+        let band_h = last_ink + 1 - start;
+        let ink: u32 = rows[start..=last_ink].iter().sum();
+        if (3..=60).contains(&band_h) && ink >= 20 {
+            let centroid: f64 = rows[start..=last_ink]
+                .iter()
+                .enumerate()
+                .map(|(j, &c)| (j as f64 + 0.5) * c as f64)
+                .sum::<f64>()
+                / ink as f64;
+            let frac = centroid / band_h as f64;
+            centroid_sum += (frac - 0.5) * ink as f64;
+            centroid_weight += ink as f64;
+        }
+    }
+    let centroid_signal = if centroid_weight > 0.0 {
+        centroid_sum / centroid_weight * 4.0
+    } else {
+        0.0
+    };
+    // Header/footer ink balance.
+    let strip = (h_bins / 8).max(1);
+    let top: u32 = rows[..strip.min(h_bins)].iter().sum();
+    let bottom: u32 = rows[h_bins.saturating_sub(strip)..].iter().sum();
+    let header_signal = if top + bottom > 0 {
+        (top as f64 - bottom as f64) / (top + bottom) as f64 * 0.5
+    } else {
+        0.0
+    };
+    centroid_signal + header_signal
+}
+
 /// Which way to rotate a sideways page: +90 (clockwise) or -90.
-/// Heuristic: in upright documents the top strip usually carries a
-/// header/title and the bottom a page number — both light — while
-/// the first body lines are dense; more robustly, ascender-heavy
-/// text lines make the ink centroid of each line sit above the line
-/// centre. We use the simpler, testable signal: ink mass in the
-/// half that becomes the top after rotation should be the half
-/// with *less* ink in its outermost 8% strip (margin/header) —
-/// i.e. the original top edge has the wider blank margin.
+/// Both candidates are scored with `upright_score` (line-band
+/// ink centroid + header/footer balance); the old lighter-edge
+/// heuristic is only the tie-breaker for near-symmetric pages.
 pub fn sideways_rotation_deg(img: &RgbImage) -> f32 {
+    let cw = rotate_quarter(img, 90);
+    let ccw = rotate_quarter(img, -90);
+    let (score_cw, score_ccw) = (upright_score(&cw), upright_score(&ccw));
+    if (score_cw - score_ccw).abs() > 0.02 {
+        return if score_cw > score_ccw { 90.0 } else { -90.0 };
+    }
     let (w, h) = (img.width(), img.height());
     let strip = (w / 12).max(1);
     let count = |x0: u32, x1: u32| -> usize {
@@ -408,6 +483,49 @@ mod tests {
         assert!(fix.rotated_deg.abs() >= 90.0);
         assert!(!is_sideways(&fixed));
         assert_eq!((fixed.width(), fixed.height()), (800, 1000));
+    }
+
+    #[test]
+    fn sideways_direction_uses_line_anatomy() {
+        // Upright page: dense header band at top, body lines with
+        // sparse ascenders above a dense x-height band.
+        let mut img = RgbImage::from_pixel(800, 1000, Rgb([255, 255, 255]));
+        for y in 40..70 {
+            for x in 60..740 {
+                img.put_pixel(x, y, Rgb([0, 0, 0]));
+            }
+        }
+        let mut y = 140;
+        while y + 30 < 940 {
+            let mut x = 60;
+            while x + 40 < 740 {
+                // Ascender tick (sparse, above).
+                for yy in y..y + 8 {
+                    for xx in x..x + 6 {
+                        img.put_pixel(xx, yy, Rgb([0, 0, 0]));
+                    }
+                }
+                // X-height body (dense, below).
+                for yy in y + 8..y + 22 {
+                    for xx in x..x + 34 {
+                        img.put_pixel(xx, yy, Rgb([0, 0, 0]));
+                    }
+                }
+                x += 46;
+            }
+            y += 44;
+        }
+        assert!(upright_score(&img) > upright_score(&rotate_quarter(&img, 180)));
+        // Rotated clockwise: correcting rotation is -90.
+        let sideways = rotate_quarter(&img, 90);
+        assert!(is_sideways(&sideways));
+        assert_eq!(sideways_rotation_deg(&sideways), -90.0);
+        // Rotated counter-clockwise: correcting rotation is +90.
+        let sideways = rotate_quarter(&img, -90);
+        assert_eq!(sideways_rotation_deg(&sideways), 90.0);
+        let (fixed, _) = correct_geometry(&rotate_quarter(&img, 90));
+        assert_eq!((fixed.width(), fixed.height()), (800, 1000));
+        assert!(upright_score(&fixed) > 0.0);
     }
 
     #[test]
