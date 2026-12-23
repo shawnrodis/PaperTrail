@@ -5,8 +5,13 @@
 //! layer Ollama can) and `keep_alive` so the model stays resident
 //! across the page queue instead of reloading per page. A reply
 //! that fails schema validation gets exactly one repair retry with
-//! the validation error fed back; a second failure is a hard error
-//! naming the page. No layout is ever invented locally.
+//! the validation error fed back. Transient Ollama/GPU failures
+//! (HTTP 5xx, CUDA errors, dropped connections) retry on a
+//! recovery ladder: unload the model (clears KV cache / VRAM),
+//! then retry with a smaller image and smaller context, several
+//! steps down, before giving up on the page. Completed pages are
+//! checkpointed by the pipeline, so even a final failure never
+//! loses the document. No layout is ever invented locally.
 
 use crate::layout::{parse_layout_aspect, vision_prompt_preset, PageLayout, Preset};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
@@ -37,7 +42,8 @@ impl VisionClient {
         })
     }
 
-    fn chat(&self, prompt: &str, png: &[u8]) -> Result<String, String> {
+    fn chat_with(&self, prompt: &str, png: &[u8], num_ctx: u32, num_predict: u32)
+        -> Result<String, String> {
         let body = serde_json::json!({
             "model": self.model,
             "stream": false,
@@ -47,8 +53,9 @@ impl VisionClient {
                 "temperature": 0,
                 // -1 = offload as many layers to GPU as fit.
                 "num_gpu": -1,
-                "num_ctx": 16384,
-                "num_predict": 6144
+                "num_ctx": num_ctx,
+                "num_predict": num_predict,
+                "num_batch": 256
             },
             "messages": [{
                 "role": "user",
@@ -78,6 +85,72 @@ impl VisionClient {
             .and_then(|c| c.as_str())
             .map(|s| s.to_string())
             .ok_or_else(|| "Ollama vision reply had no message content".to_string())
+    }
+
+    /// Unload the model from Ollama (keep_alive 0): frees VRAM and
+    /// clears the KV cache, so the next request reloads clean.
+    /// Best-effort — after a CUDA fault the runner may already be
+    /// gone, which is the state we want anyway.
+    fn unload_model(&self) {
+        let body = serde_json::json!({"model": self.model, "keep_alive": 0});
+        let _ = self.client
+            .post(format!("{}/api/generate", self.url))
+            .json(&body)
+            .timeout(Duration::from_secs(30))
+            .send();
+        // Give the runner a moment to actually release VRAM.
+        std::thread::sleep(Duration::from_secs(2));
+    }
+
+    /// Chat with the recovery ladder for transient Ollama/GPU
+    /// failures. Returns the reply plus recovery notes (empty on
+    /// the clean first attempt) for the page report.
+    fn chat_resilient(&self, page: u32, prompt: &str, png: &[u8])
+        -> Result<(String, Vec<String>), String> {
+        // (max image dimension, num_ctx, num_predict); None = as-is.
+        const LADDER: &[(Option<u32>, u32, u32)] = &[
+            (None, 16384, 6144),
+            (Some(2048), 8192, 4096),
+            (Some(1536), 8192, 4096),
+            (Some(1152), 4096, 3072),
+        ];
+        let mut notes = Vec::new();
+        let mut last_err = String::new();
+        for (attempt, &(max_dim, ctx, predict)) in LADDER.iter().enumerate() {
+            if attempt > 0 {
+                crate::progress::stage("recovering vision model");
+                self.unload_model();
+            }
+            let image: std::borrow::Cow<'_, [u8]> = match max_dim {
+                Some(d) => match downscale_png(png, d) {
+                    Ok(small) => std::borrow::Cow::Owned(small),
+                    Err(_) => std::borrow::Cow::Borrowed(png),
+                },
+                None => std::borrow::Cow::Borrowed(png),
+            };
+            match self.chat_with(prompt, &image, ctx, predict) {
+                Ok(reply) => {
+                    if attempt > 0 {
+                        notes.push(format!(
+                            "vision recovered on attempt {} after Ollama/GPU \
+                             failure (model unloaded/reloaded, image max \
+                             {}px, context {ctx})",
+                            attempt + 1,
+                            max_dim.map(|d| d.to_string()).unwrap_or_else(|| "full".into())));
+                    }
+                    return Ok((reply, notes));
+                }
+                Err(e) => {
+                    last_err = e;
+                    if !is_transient(&last_err) {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(format!(
+            "page {page}: {last_err} (recovery ladder exhausted: model \
+             unload/reload + reduced image/context retries all failed)"))
     }
 
     /// Layout for one rendered page, with one repair retry.
@@ -114,12 +187,10 @@ impl VisionClient {
                  them; everything else must still be covered exactly:\n{context}"
             ));
         }
-        let first = self
-            .chat(&prompt, png)
-            .map_err(|e| format!("page {page}: {e}"))?;
+        let (first, mut recovery_notes) = self.chat_resilient(page, &prompt, png)?;
         let aspect = Some(width_pt / height_pt.max(1.0));
-        match parse_layout_aspect(&first, aspect) {
-            Ok(layout) => Ok(layout),
+        let mut layout = match parse_layout_aspect(&first, aspect) {
+            Ok(layout) => layout,
             Err(first_err) => {
                 let repair = format!(
                     "{prompt}\n\nYour previous reply was rejected: {first_err}\n\
@@ -128,18 +199,81 @@ impl VisionClient {
                      at the very bottom still ends at y1<=1000. Reply again \
                      with ONLY the corrected JSON object."
                 );
-                let second = self
-                    .chat(&repair, png)
-                    .map_err(|e| format!("page {page}: {e}"))?;
-                parse_layout_aspect(&second, aspect).map_err(|e| {
-                    format!(
+                let (second, notes) = self.chat_resilient(page, &repair, png)?;
+                recovery_notes.extend(notes);
+                match parse_layout_aspect(&second, aspect) {
+                    Ok(layout) => layout,
+                    Err(e) => return Err(format!(
                         "page {page}: vision model ({}) returned an invalid layout \
                          twice (first: {first_err}; second: {e}). Conversion stopped; \
                          no fallback layout was substituted.",
                         self.model
-                    )
-                })
+                    )),
+                }
             }
-        }
+        };
+        layout.warnings.extend(recovery_notes);
+        Ok(layout)
+    }
+}
+
+
+/// Failures worth retrying on the recovery ladder: Ollama 5xx
+/// (incl. CUDA faults in the runner), connection drops, timeouts.
+fn is_transient(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    e.contains("http 5")
+        || e.contains("cuda")
+        || e.contains("illegal memory")
+        || e.contains("connection")
+        || e.contains("timed out")
+        || e.contains("timeout")
+        || e.contains("eof")
+        || e.contains("reset")
+        || e.contains("broken pipe")
+        || e.contains("not json")
+}
+
+/// Downscale a PNG so its longest side is at most `max_dim`,
+/// re-encoded as PNG. Layout bboxes are normalized, so a smaller
+/// image needs no coordinate adjustment.
+fn downscale_png(png: &[u8], max_dim: u32) -> Result<Vec<u8>, String> {
+    let img = image::load_from_memory(png).map_err(|e| e.to_string())?;
+    if img.width() <= max_dim && img.height() <= max_dim {
+        return Ok(png.to_vec());
+    }
+    let small = img.thumbnail(max_dim, max_dim);
+    let mut out = std::io::Cursor::new(Vec::new());
+    small
+        .write_to(&mut out, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    Ok(out.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_classification() {
+        assert!(is_transient(
+            "Ollama vision request failed: HTTP 500 Internal Server Error: \
+             CUDA error: an illegal memory access was encountered"));
+        assert!(is_transient("Ollama vision request failed: connection reset"));
+        assert!(!is_transient(
+            "Ollama vision request failed: HTTP 404 Not Found: model not found"));
+    }
+
+    #[test]
+    fn downscale_shrinks_long_side() {
+        let img = image::RgbImage::new(2000, 3000);
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let small = downscale_png(&png.into_inner(), 1152).unwrap();
+        let decoded = image::load_from_memory(&small).unwrap();
+        assert_eq!(decoded.height(), 1152);
+        assert!(decoded.width() <= 1152);
     }
 }

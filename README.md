@@ -98,6 +98,17 @@ paths relative to the manifest; a pair without `output` is
 converted first) and reports mean ink ratio / grid MAE / text
 size per pair, writing `<manifest>.benchmark.json`.
 
+**Crash resilience.** If Ollama or the GPU faults mid-page
+(HTTP 500, CUDA error, dropped connection), PaperTrail unloads
+the model — clearing its KV cache and VRAM — and retries the
+page with a smaller image and context, stepping down several
+times before giving up. Every completed page is checkpointed
+beside the output (`<output>.papertrail-checkpoint/`), so even a
+failed run resumes where it stopped on the next attempt instead
+of redoing finished pages; the checkpoint is removed after a
+verified conversion. Progress ETA is based on measured per-page
+vision time, not guessed.
+
 **Batch queue.** Drop several PDFs (or Add to batch) and run
 them sequentially — one conversion at a time, since the GPU
 vision queue is the bottleneck. Queue state is persisted after

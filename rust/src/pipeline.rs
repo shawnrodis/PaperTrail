@@ -13,10 +13,13 @@
 //! never waits on PNG encoding and the CPU never waits on vision
 //! except through the bounded queues.
 //!
-//! Any stage error aborts the whole conversion: the error is
-//! recorded, workers drain their queues so nobody deadlocks, and
-//! the caller reports the failure. No page is ever replaced with a
-//! text-only reflow or a placeholder.
+//! A stage error aborts the run (workers drain, nobody
+//! deadlocks), but every completed page layout is checkpointed
+//! to disk as it finishes: re-running the same conversion
+//! resumes from the checkpoint and only redoes missing pages,
+//! so a GPU/Ollama crash mid-document never loses finished
+//! work. No page is ever replaced with a text-only reflow or a
+//! placeholder.
 
 use crate::cleanup::{prepare_crops_with, PageTimings, PreparedPage};
 use crate::layout::{PageLayout, Preset};
@@ -71,6 +74,7 @@ pub struct PipelineStats {
     /// Native Pdfium renders ran in parallel (per-thread library
     /// copies) rather than through the serialized bindings.
     pub parallel_pdfium: bool,
+    pub resumed_pages: usize,
     pub deskewed_pages: usize,
     pub autocropped_pages: usize,
     pub sideways_pages: usize,
@@ -505,6 +509,77 @@ pub struct PipelineOutput {
     pub stats: PipelineStats,
 }
 
+// ---------------------------------------------------------- checkpoint
+//
+// Completed page layouts, one JSON per page beside the output
+// (`<output>.papertrail-checkpoint/`). The manifest pins the
+// checkpoint to this exact input (size + mtime), model, preset
+// and page geometry; anything else is discarded, never reused
+// blindly. Deleted by the caller after a verified conversion.
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CheckpointPage {
+    width_pt: f32,
+    height_pt: f32,
+    layout: PageLayout,
+}
+
+fn checkpoint_manifest(input: &Path, sizes: &[PageSize], model: &str, preset: Preset)
+    -> String {
+    let (len, mtime) = std::fs::metadata(input)
+        .map(|m| {
+            let t = m.modified().ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| format!("{}.{}", d.as_secs(), d.subsec_nanos()))
+                .unwrap_or_default();
+            (m.len(), t)
+        })
+        .unwrap_or((0, String::new()));
+    let geometry: Vec<String> = sizes.iter()
+        .map(|s| format!("{:.1}x{:.1}", s.width_pt, s.height_pt)).collect();
+    format!("input_len={len} mtime={mtime} model={model} preset={} pages={} {}",
+        preset.as_str(), sizes.len(), geometry.join(","))
+}
+
+/// Validate (or reset) the checkpoint dir; returns it when usable.
+fn prepare_checkpoint(dir: &Path, manifest: &str) -> Option<PathBuf> {
+    let manifest_path = dir.join("manifest.txt");
+    if let Ok(existing) = std::fs::read_to_string(&manifest_path) {
+        if existing.trim() == manifest {
+            return Some(dir.to_path_buf());
+        }
+        // Different input/model/preset: stale pages must not leak
+        // into this conversion.
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    std::fs::create_dir_all(dir).ok()?;
+    std::fs::write(&manifest_path, manifest).ok()?;
+    Some(dir.to_path_buf())
+}
+
+fn checkpoint_load(dir: &Path, index: usize, width_pt: f32, height_pt: f32)
+    -> Option<PageLayout> {
+    let text = std::fs::read_to_string(dir.join(format!("page-{index:04}.json"))).ok()?;
+    let page: CheckpointPage = serde_json::from_str(&text).ok()?;
+    if (page.width_pt - width_pt).abs() > 2.0
+        || (page.height_pt - height_pt).abs() > 2.0 {
+        return None;
+    }
+    Some(page.layout)
+}
+
+fn checkpoint_save(dir: &Path, index: usize, width_pt: f32, height_pt: f32,
+    layout: &PageLayout) -> Result<(), String> {
+    let page = CheckpointPage { width_pt, height_pt, layout: layout.clone() };
+    let text = serde_json::to_string(&page).map_err(|e| e.to_string())?;
+    // Write-then-rename so a crash mid-write never leaves a
+    // truncated page that resume would trust.
+    let tmp = dir.join(format!("page-{index:04}.json.tmp"));
+    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, dir.join(format!("page-{index:04}.json")))
+        .map_err(|e| e.to_string())
+}
+
 /// Run render -> vision -> cleanup for every page. `sizes` comes
 /// from a prior Pdfium pass so workers know each page's geometry.
 #[allow(dead_code)] // default-preset wrapper, used by tests
@@ -514,7 +589,7 @@ pub fn run_pipeline(
     ollama_url: &str,
     model: &str,
 ) -> Result<PipelineOutput, String> {
-    run_pipeline_preset(input, sizes, ollama_url, model, Preset::Manual)
+    run_pipeline_preset(input, sizes, ollama_url, model, Preset::Manual, None)
 }
 
 pub fn run_pipeline_preset(
@@ -523,6 +598,7 @@ pub fn run_pipeline_preset(
     ollama_url: &str,
     model: &str,
     preset: Preset,
+    checkpoint_dir: Option<&Path>,
 ) -> Result<PipelineOutput, String> {
     let wall = Instant::now();
     let cpu_start = process_cpu_ms();
@@ -541,6 +617,10 @@ pub fn run_pipeline_preset(
     let (cleanup_tx, cleanup_rx) = sync_channel::<VisionPage>(CLEANUP_QUEUE_CAPACITY);
     let (done_tx, done_rx) = sync_channel::<PreparedPage>(CLEANUP_QUEUE_CAPACITY + workers);
 
+    let checkpoint = checkpoint_dir.and_then(|dir| {
+        prepare_checkpoint(dir, &checkpoint_manifest(input, sizes, model, preset))
+    });
+    let resumed = Arc::new(AtomicUsize::new(0));
     crate::progress::start(page_count);
     let gpu = GpuSampler::start();
 
@@ -632,6 +712,8 @@ pub fn run_pipeline_preset(
             let cleanup_max = cleanup_max.clone();
             let url = ollama_url.to_string();
             let model = model.to_string();
+            let checkpoint = checkpoint.clone();
+            let resumed = resumed.clone();
             scope.spawn(move || {
                 let client = match VisionClient::new(&url, &model) {
                     Ok(c) => c,
@@ -653,23 +735,48 @@ pub fn run_pipeline_preset(
                     page.timings.vision_queue_wait_ms =
                         page.enqueued_at.elapsed().as_millis() as u64;
                     let t = Instant::now();
-                    let layout = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        client.layout_for_page_with_context(
-                            (page.index + 1) as u32,
-                            page_count,
-                            page.width_pt,
-                            page.height_pt,
-                            &page.png,
-                            None,
-                            preset,
-                        )
-                    }));
+                    let cached = checkpoint.as_ref().and_then(|dir| {
+                        checkpoint_load(dir, page.index, page.width_pt, page.height_pt)
+                    });
+                    let from_checkpoint = cached.is_some();
+                    let layout = match cached {
+                        Some(mut layout) => {
+                            layout.warnings.push(
+                                "resumed from checkpoint (page completed in an                                  earlier run; vision not re-run)".to_string());
+                            resumed.fetch_add(1, Ordering::SeqCst);
+                            Ok(Ok(layout))
+                        }
+                        None => std::panic::catch_unwind(
+                            std::panic::AssertUnwindSafe(|| {
+                                client.layout_for_page_with_context(
+                                    (page.index + 1) as u32,
+                                    page_count,
+                                    page.width_pt,
+                                    page.height_pt,
+                                    &page.png,
+                                    None,
+                                    preset,
+                                )
+                            })),
+                    };
                     page.timings.vision_ms = t.elapsed().as_millis() as u64;
                     // PNG bytes are dead weight from here on.
                     page.png = Vec::new();
                     match layout {
-                        Ok(Ok(layout)) => {
-                            crate::progress::vision_done();
+                        Ok(Ok(mut layout)) => {
+                            if from_checkpoint {
+                                crate::progress::vision_done_resumed();
+                            } else {
+                                crate::progress::vision_done();
+                                if let Some(dir) = &checkpoint {
+                                    if let Err(e) = checkpoint_save(
+                                        dir, page.index, page.width_pt,
+                                        page.height_pt, &layout) {
+                                        layout.warnings.push(format!(
+                                            "checkpoint save failed: {e}"));
+                                    }
+                                }
+                            }
                             let depth = cleanup_depth.fetch_add(1, Ordering::SeqCst) + 1;
                             cleanup_max.fetch_max(depth, Ordering::SeqCst);
                             if cleanup_tx
@@ -774,6 +881,7 @@ pub fn run_pipeline_preset(
         vision_queue_max_depth: vision_max.load(Ordering::SeqCst),
         cleanup_queue_max_depth: cleanup_max.load(Ordering::SeqCst),
         wall_ms: wall.elapsed().as_millis() as u64,
+        resumed_pages: resumed.load(Ordering::SeqCst),
         ..Default::default()
     };
     gpu.finish(&mut stats);
@@ -926,6 +1034,25 @@ mod tests {
         let ioreg = "\"PerformanceStatistics\" = {\"Device Utilization %\"=42,\"Renderer Utilization %\"=40}";
         assert_eq!(parse_ioreg_utilization(ioreg), Some(42.0));
         assert_eq!(parse_ioreg_utilization("nothing here"), None);
+    }
+
+    #[test]
+    fn checkpoint_roundtrip_and_manifest_reset() {
+        let dir = std::env::temp_dir()
+            .join(format!("papertrail-ckpt-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let prepared = prepare_checkpoint(&dir, "manifest-a").unwrap();
+        let layout = PageLayout::default();
+        checkpoint_save(&prepared, 3, 612.0, 792.0, &layout).unwrap();
+        assert!(checkpoint_load(&prepared, 3, 612.0, 792.0).is_some());
+        assert!(checkpoint_load(&prepared, 3, 100.0, 100.0).is_none());
+        assert!(checkpoint_load(&prepared, 4, 612.0, 792.0).is_none());
+        // Same manifest keeps pages; a different one resets them.
+        assert!(prepare_checkpoint(&dir, "manifest-a").is_some());
+        assert!(checkpoint_load(&dir, 3, 612.0, 792.0).is_some());
+        assert!(prepare_checkpoint(&dir, "manifest-b").is_some());
+        assert!(checkpoint_load(&dir, 3, 612.0, 792.0).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

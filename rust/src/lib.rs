@@ -353,6 +353,13 @@ fn convert_preset(
                 }
             ));
         }
+        if let Some(p) = &report.pipeline {
+            if p.resumed_pages > 0 {
+                log.push(format!(
+                    "{} page(s) resumed from checkpoint (vision not re-run)",
+                    p.resumed_pages));
+            }
+        }
         if report.link_annotations > 0 {
             log.push(format!(
                 "{} clickable link annotation(s) recreated",
@@ -446,10 +453,20 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
     }
 
     // Render -> vision -> cleanup, in parallel (see pipeline).
-    let pipeline_out = match pipeline::run_pipeline_preset(in_path, &sizes, url, model, preset) {
+    // Completed pages checkpoint beside the output; a failed run
+    // keeps them and the next run resumes instead of redoing
+    // finished pages. Removed only after verified success below.
+    let checkpoint_dir: PathBuf = {
+        let mut s = out_path.as_os_str().to_os_string();
+        s.push(".papertrail-checkpoint");
+        PathBuf::from(s)
+    };
+    let pipeline_out = match pipeline::run_pipeline_preset(
+        in_path, &sizes, url, model, preset, Some(&checkpoint_dir)) {
         Ok(o) => o,
         Err(e) => {
-            report.error = Some(e);
+            report.error = Some(format!(
+                "{e} Completed pages are checkpointed beside the output —                  run the same conversion again to resume where it stopped."));
             return report;
         }
     };
@@ -705,6 +722,8 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
         }
         let _ = std::fs::remove_file(&tmp_path);
     }
+    // Verified and in place: the checkpoint has served its purpose.
+    let _ = std::fs::remove_dir_all(&checkpoint_dir);
     report.ok = true;
     report
 }

@@ -36,7 +36,7 @@ use std::io::Cursor;
 use std::path::PathBuf;
 
 /// Vision-reported typeface class for a text block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum Typeface {
     #[default]
     Sans,

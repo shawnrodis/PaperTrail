@@ -32,10 +32,10 @@
 //! reach the output — it is flagged in the report instead.
 
 use crate::fonts::Typeface;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Normalized bounding box, origin top-left, all fields in 0..=1.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct BBox {
     pub x0: f32,
     pub y0: f32,
@@ -70,7 +70,7 @@ impl BBox {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlockKind {
     Text,
     Diagram,
@@ -103,7 +103,7 @@ impl BlockKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Align {
     #[default]
     Left,
@@ -113,20 +113,20 @@ pub enum Align {
 
 /// One colour stop of a gradient (offset 0..=1 along the axis,
 /// or 0 at the centre to 1 at the rim for radial).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct GradientStop {
     pub offset: f32,
     pub color: (f32, f32, f32),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum GradientKind {
     #[default]
     Axial,
     Radial,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Block {
     pub kind: BlockKind,
     pub bbox: BBox,
@@ -212,7 +212,7 @@ impl Block {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PageLayout {
     pub blocks: Vec<Block>,
     /// Non-fatal repairs/flags found during validation.
