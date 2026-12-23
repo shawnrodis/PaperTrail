@@ -12,11 +12,11 @@ and photo crops — instead of a blurry page scan. Windows and Mac.
 
 ## Screenshots
 
-![Convert](docs/screenshots/papertrail-convert-v1.png)
+![Convert](docs/screenshots/papertrail-convert-v2.png)
 
-![Settings](docs/screenshots/papertrail-settings-v1.png)
+![Settings](docs/screenshots/papertrail-settings-v2.png)
 
-![About](docs/screenshots/papertrail-about-v1.png)
+![About](docs/screenshots/papertrail-about-v2.png)
 
 ## How it works
 
