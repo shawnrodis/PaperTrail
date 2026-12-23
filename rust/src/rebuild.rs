@@ -342,10 +342,25 @@ fn draw_text_block(
         (r.w, r.h)
     };
     let slot = stack_len / n;
-    let font_size = block
-        .font_size_pt
+    // Fit to bbox: model font_size_pt is an estimate and was
+    // trusted blindly — on the EONJOE card it produced 43pt
+    // badge text and body text overflowing its slot into the
+    // next line. Cap by line slot AND by widest line width;
+    // scale UP a too-small estimate toward the slot so text
+    // fills its original box instead of shrinking to a corner.
+    let max_em = lines.iter().map(|l| fonts.width_em(
+        &shape_line(&sanitize(l)), block.typeface, block.bold, block.italic))
+        .fold(0.0f32, f32::max);
+    let width_fit = if max_em > 0.1 { line_len * 0.98 / max_em } else { 144.0 };
+    let slot_fit = (slot * 0.92).max(3.0);
+    let mut font_size = block.font_size_pt
         .unwrap_or_else(|| (slot * 0.78).clamp(4.0, 96.0))
         .clamp(3.0, 144.0);
+    font_size = font_size.min(slot_fit).min(width_fit.max(3.0));
+    if font_size < slot * 0.45 {
+        font_size = (slot * 0.78).min(width_fit).max(font_size);
+    }
+    let font_size = font_size.clamp(3.0, 144.0);
     let style = LineStyle::from_block(block, default_color);
     // RTL text with no reported alignment sits at the right edge,
     // where it started on the printed page.
@@ -659,11 +674,14 @@ fn draw_badge(
     let lum = fill.0 * 0.299 + fill.1 * 0.587 + fill.2 * 0.114;
     let default_color = if lum < 0.55 { WHITE } else { BLACK };
     let mut label = block.clone();
-    if label.font_size_pt.is_none() {
+    {
+        // Always fit: a model-reported size for a badge label
+        // is never trusted past the badge box.
         let em = fonts
             .width_em(&shape_line(&label.text), label.typeface, label.bold, label.italic)
             .max(0.5);
-        label.font_size_pt = Some((r.h * 0.55).min(r.w * 0.8 / em).clamp(4.0, 72.0));
+        let fit = (r.h * 0.55).min(r.w * 0.8 / em).clamp(3.0, 72.0);
+        label.font_size_pt = Some(label.font_size_pt.map_or(fit, |fs| fs.min(fit)));
     }
     draw_text_block(layer, fonts, &label, page_w, page_h, default_color, Some(Align::Center));
 }

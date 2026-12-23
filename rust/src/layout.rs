@@ -835,8 +835,11 @@ pub fn vision_prompt_preset(
          blocks. Add \"fill\" and \"stroke\" colours if not white/black.\n\
          - section_bar: a filled header band. \"text\" is the band's title, \
          \"fill\" the band colour, \"color\" the title colour.\n\
-         - badge: a small filled pill/circle/square label (e.g. a part letter). \
-         \"text\" is its label, \"fill\" its colour, \"color\" the label colour.\n\
+         - badge: ONLY a small filled pill/circle/square marker (a part \
+         letter, step number; under ~5% of page width). \"text\" is its \
+         short label, \"fill\" its colour. Seals, stamps, logos, icons and \
+         circular emblems with words inside are \"diagram\"/\"image\" \
+         artwork, NEVER badges — do not transcribe their text.\n\
          - table: \"rows\" is an array of rows, each an array of cell strings \
          copied exactly (empty string for an empty cell). \"col_x\" and \"row_y\" \
          are the column/row boundary positions as 0-1000 page coordinates, \

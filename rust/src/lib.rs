@@ -478,11 +478,12 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
     // Rebuild to a temp file beside the output; only a verified
     // document is moved into place, so a failure never leaves a
     // partial or placeholder PDF at the output path.
-    let tmp_path: PathBuf = {
-        let mut s = out_path.as_os_str().to_os_string();
-        s.push(".papertrail-tmp.pdf");
-        PathBuf::from(s)
-    };
+    // Temp rebuild lives in the OS temp dir, never beside the
+    // output (a .papertrail-tmp.pdf was left in Downloads).
+    let tmp_path: PathBuf = std::env::temp_dir().join(format!(
+        "papertrail-{}-{}.pdf", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos()).unwrap_or(0)));
     let title = in_path
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -725,6 +726,41 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
         }
         let _ = std::fs::remove_file(&tmp_path);
     }
+    // Garbage-page gate: auto-retry each badly-verified page
+    // once with its verification warnings as flag context,
+    // instead of shipping garbage. Best-effort: a failed retry
+    // keeps the first attempt and is reported.
+    let bad_pages: Vec<(usize, String, String)> = report.page_reports.iter()
+        .enumerate()
+        .filter_map(|(i, pr)| pr.verification.as_ref()
+            .and_then(|v| v.needs_retry())
+            .map(|why| (i, why, pr.warnings.join("; "))))
+        .collect();
+    for (i, why, flags) in bad_pages {
+        report.warnings.push(format!(
+            "page {} verification poor ({why}); auto-retrying page with flag context", i + 1));
+        let r = retry_page(
+            &in_path.display().to_string(), &out_path.display().to_string(),
+            i, url, model,
+            &format!("Verification failed: {why}. {flags}. Re-read carefully: \
+                tight bboxes, seals/icons are diagram artwork not badges, \
+                font sizes must fit their bbox."),
+            preset);
+        if r.ok {
+            report.warnings.push(format!("page {} auto-retry rebuilt and spliced", i + 1));
+        } else {
+            report.warnings.push(format!(
+                "page {} auto-retry failed ({}); first attempt kept",
+                i + 1, r.error.unwrap_or_default()));
+        }
+    }
+    // Clean any legacy temp file beside the output.
+    {
+        let mut s = out_path.as_os_str().to_os_string();
+        s.push(".papertrail-tmp.pdf");
+        let _ = std::fs::remove_file(PathBuf::from(s));
+    }
+    let _ = std::fs::remove_file(&tmp_path);
     // Verified and in place: the checkpoint has served its purpose.
     let _ = std::fs::remove_dir_all(&checkpoint_dir);
     report.ok = true;
@@ -970,11 +1006,8 @@ fn retry_page(
         geometry_notes: geometry.notes.clone(),
         repair_notes: repair_notes.clone(),
     };
-    let tmp_path: PathBuf = {
-        let mut s = out_path.as_os_str().to_os_string();
-        s.push(format!(".papertrail-retry-page{}.pdf", page + 1));
-        PathBuf::from(s)
-    };
+    let tmp_path: PathBuf = std::env::temp_dir().join(format!(
+        "papertrail-retry-{}-page{}.pdf", std::process::id(), page + 1));
     if let Err(e) = rebuild::rebuild_pdf(&[prepared], &tmp_path, "PaperTrail retry") {
         let _ = std::fs::remove_file(&tmp_path);
         return fail(e);

@@ -140,6 +140,26 @@ pub fn text_recall(expected: &str, actual: &str) -> (f32, usize, Vec<String>) {
     (found as f32 / exp.len() as f32, exp.len(), missing)
 }
 
+impl PageVerification {
+    /// Garbage-page gate: verification this bad must auto-retry
+    /// the page with flag context, never ship silently.
+    pub fn needs_retry(&self) -> Option<String> {
+        if self.ink_grid_mae > 0.18 {
+            return Some(format!("ink grid MAE {:.3} > 0.18", self.ink_grid_mae));
+        }
+        if self.expected_tokens > 10 && self.text_token_recall < 0.5 {
+            return Some(format!("text recall {:.0}% < 50%", self.text_token_recall*100.0));
+        }
+        if self.missing_ink_cells > 24 {
+            return Some(format!("{} missing-ink cells", self.missing_ink_cells));
+        }
+        if self.overlaps.len() >= 2 {
+            return Some(format!("{} text overlaps", self.overlaps.len()));
+        }
+        None
+    }
+}
+
 pub fn verify_page(
     page: &PreparedPage,
     output_mask: &InkMask,

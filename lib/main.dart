@@ -2070,11 +2070,11 @@ class _HomePageState extends State<HomePage>
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('Last conversion — CPU / GPU',
+            const Text('Last conversion — CPU / GPU (averages during conversion, not live)',
                 style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
             const SizedBox(height: 6),
             _utilBar(
-              'CPU pools',
+              'CPU pools (avg)',
               cpuUtil,
               cpuUtil == null
                   ? 'not measured'
@@ -2083,11 +2083,11 @@ class _HomePageState extends State<HomePage>
                       '${p['parallel_pdfium'] == true ? ', parallel Pdfium' : ''})',
             ),
             _utilBar(
-              'GPU (vision)',
+              'GPU vision (avg)',
               gpuAvg == null ? null : gpuAvg / 100,
               gpuAvg == null
                   ? (p['gpu_note']?.toString() ?? 'not measured')
-                  : 'avg ${gpuAvg.round()}%, max ${gpuMax?.round() ?? '—'}%'
+                  : 'avg ${gpuAvg.round()}% during conversion, peak ${gpuMax?.round() ?? '—'}%'
                       '${gpuMem == null ? '' : ', ${gpuMem.round()} MiB'}',
             ),
             const SizedBox(height: 4),

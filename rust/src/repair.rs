@@ -139,6 +139,30 @@ pub fn repair_layout(layout: &mut PageLayout) -> Vec<String> {
         }
     }
 
+    // 2b. Oversized / wordy badges: a badge is a SMALL marker.
+    //     The EONJOE seals came back as giant green ellipses
+    //     labelled SAFE/DISHWASHER because the model boxed the
+    //     whole seal as a badge. A badge covering >1.2% of the
+    //     page (or >18% in either axis) is artwork: convert to
+    //     a diagram crop so the original seal is carried over.
+    //     A badge with a sentence is plain text.
+    for block in layout.blocks.iter_mut() {
+        if block.kind != BlockKind::Badge { continue; }
+        let words = block.text.split_whitespace().count();
+        if block.text.chars().count() > 24 || words > 3 {
+            block.kind = BlockKind::Text;
+            block.fill = None; block.shape = None;
+            notes.push("auto-repair: wordy badge converted to text".into());
+        } else if block.bbox.area() > 0.012
+            || block.bbox.width() > 0.18 || block.bbox.height() > 0.18 {
+            block.kind = BlockKind::Diagram;
+            block.text.clear(); block.fill = None; block.shape = None;
+            notes.push(format!(
+                "auto-repair: oversized badge ({:.0}% of page) converted to diagram crop — seals/icons are artwork, not badges",
+                block.bbox.area() * 100.0));
+        }
+    }
+
     // 3. Absurd font sizes: a reported size whose line height
     //    exceeds the bbox slot by >2.5x would bury neighbouring
     //    blocks; clamp to the slot. (Page height unknown here, so
@@ -148,8 +172,8 @@ pub fn repair_layout(layout: &mut PageLayout) -> Vec<String> {
         if let Some(fs) = block.font_size_pt {
             let lines = block.text.lines().count().max(1) as f32;
             let slot_pt = block.bbox.height() * 792.0 / lines;
-            if slot_pt > 4.0 && fs > slot_pt * 2.5 {
-                block.font_size_pt = Some((slot_pt * 0.9).clamp(4.0, 144.0));
+            if slot_pt > 4.0 && fs > slot_pt * 1.15 {
+                block.font_size_pt = Some((slot_pt * 0.85).clamp(3.0, 144.0));
                 notes.push(format!(
                     "auto-repair: clamped {} font size {fs:.0}pt to bbox slot",
                     block.kind.as_str()
@@ -208,6 +232,21 @@ mod tests {
         assert!(l.blocks[0].bbox.x1 <= 0.7 + f32::EPSILON);
         assert!(l.blocks[0].font_size_pt.unwrap() < 90.0);
         assert_eq!(notes.len(), 2);
+    }
+
+    #[test]
+    fn oversized_badge_becomes_diagram() {
+        // EONJOE seal: badge bbox 130x200/1000 = 2.6% of page.
+        let mut l = parse_layout(
+            r##"{"blocks":[
+              {"kind":"badge","bbox":[200,200,330,400],"text":"SAFE","fill":"#66cc66","shape":"ellipse"},
+              {"kind":"badge","bbox":[100,100,140,140],"text":"A","fill":"#000000"}
+            ]}"##).unwrap();
+        let notes = repair_layout(&mut l);
+        assert_eq!(l.blocks[0].kind, BlockKind::Diagram);
+        assert!(l.blocks[0].text.is_empty());
+        assert_eq!(l.blocks[1].kind, BlockKind::Badge);
+        assert!(!notes.is_empty());
     }
 
     #[test]
