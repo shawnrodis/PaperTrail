@@ -143,11 +143,16 @@ pub fn is_sideways(img: &RgbImage) -> bool {
 /// descenders under the baseline), and headers/titles put more
 /// ink near the top than page numbers put near the bottom.
 /// Positive = upright, negative = upside down.
-fn upright_score(img: &RgbImage) -> f64 {
+fn upright_score(img: &RgbImage) -> f64 { upright_evidence(img).0 }
+
+/// (score, text-line bands counted) — band count gates the
+/// upside-down correction so a diagram page with two bands
+/// never flips on noise.
+fn upright_evidence(img: &RgbImage) -> (f64, usize) {
     let step = (img.width().max(img.height()) / 900).max(1);
     let pts = ink_points(img, step);
     if pts.len() < 200 {
-        return 0.0;
+        return (0.0, 0);
     }
     let h_bins = (img.height() / step).max(1) as usize;
     let mut rows = vec![0u32; h_bins];
@@ -159,6 +164,7 @@ fn upright_score(img: &RgbImage) -> f64 {
     // (dotted i's, accents).
     let mut centroid_sum = 0.0f64;
     let mut centroid_weight = 0.0f64;
+    let mut bands = 0usize;
     let mut i = 0;
     while i < h_bins {
         if rows[i] == 0 {
@@ -183,6 +189,7 @@ fn upright_score(img: &RgbImage) -> f64 {
         let band_h = last_ink + 1 - start;
         let ink: u32 = rows[start..=last_ink].iter().sum();
         if (3..=60).contains(&band_h) && ink >= 20 {
+            bands += 1;
             let centroid: f64 = rows[start..=last_ink]
                 .iter()
                 .enumerate()
@@ -208,7 +215,7 @@ fn upright_score(img: &RgbImage) -> f64 {
     } else {
         0.0
     };
-    centroid_signal + header_signal
+    (centroid_signal + header_signal, bands)
 }
 
 /// Which way to rotate a sideways page: +90 (clockwise) or -90.
@@ -406,6 +413,16 @@ pub fn correct_geometry_with(img: &RgbImage, allow_auto_crop: bool) -> (RgbImage
             "sideways page rotated {deg:.0} degrees to upright"
         ));
     }
+    // Upside-down (180) page: strong negative upright evidence
+    // across many text bands. Near-symmetric pages score near
+    // zero and are left alone (still a stated limitation).
+    let (score, bands) = upright_evidence(&cur);
+    if score < -0.12 && bands >= 8 {
+        cur = rotate_quarter(&cur, 180);
+        fix.rotated_deg += 180.0;
+        fix.notes.push(format!(
+            "upside-down page rotated 180 degrees (upright score {score:.2} over {bands} text bands)"));
+    }
     let skew = estimate_skew_deg(&cur);
     if skew.abs() > 0.15 {
         cur = rotate_small(&cur, skew);
@@ -526,6 +543,39 @@ mod tests {
         let (fixed, _) = correct_geometry(&rotate_quarter(&img, 90));
         assert_eq!((fixed.width(), fixed.height()), (800, 1000));
         assert!(upright_score(&fixed) > 0.0);
+    }
+
+    #[test]
+    fn upside_down_page_is_rotated_back() {
+        // Same anatomy page as sideways_direction test, flipped.
+        let mut img = RgbImage::from_pixel(800, 1000, Rgb([255, 255, 255]));
+        for y in 40..70 { for x in 60..740 {
+            img.put_pixel(x, y, Rgb([0, 0, 0]));
+        } }
+        let mut y = 140;
+        while y + 30 < 940 {
+            let mut x = 60;
+            while x + 40 < 740 {
+                for yy in y..y + 8 { for xx in x..x + 6 {
+                    img.put_pixel(xx, yy, Rgb([0, 0, 0]));
+                } }
+                for yy in y + 8..y + 22 { for xx in x..x + 34 {
+                    img.put_pixel(xx, yy, Rgb([0, 0, 0]));
+                } }
+                x += 46;
+            }
+            y += 44;
+        }
+        let flipped = rotate_quarter(&img, 180);
+        let (score, bands) = upright_evidence(&flipped);
+        assert!(score < -0.12 && bands >= 8, "score {score} bands {bands}");
+        let (fixed, fix) = correct_geometry(&flipped);
+        assert!(fix.notes.iter().any(|n| n.contains("upside-down")),
+            "{:?}", fix.notes);
+        assert!(upright_score(&fixed) > 0.0);
+        // Upright original is not flipped.
+        let (_, fix2) = correct_geometry(&img);
+        assert!(!fix2.notes.iter().any(|n| n.contains("upside-down")));
     }
 
     #[test]

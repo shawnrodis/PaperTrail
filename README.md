@@ -136,37 +136,39 @@ scanned page.
 
 ## Known limitations
 
-- Layout quality is the vision model's: a wrong bbox or a missed
-  block lands in the output. Verification flags ink/text/overlap/
-  miscrop mismatches and the deterministic defects above are
-  auto-repaired, but a block the model never reported cannot be
-  invented — check the warnings.
-- Typeface matching is by class, not identity: the model reports
-  serif/sans/mono/condensed and the closest bundled family is
-  used, so a Times-like original comes back in Liberation Serif,
-  not Times. Script text uses the bundled Noto face for that
-  script; CJK uses the Simplified-Chinese regional forms
-  (Japanese/Korean variant glyph shapes may differ in style).
-  Arabic shaping covers contextual forms and lam-alef; Indic
-  shaping covers pre-base vowel reordering, but complex
-  conjunct ligatures that need OpenType GSUB substitution are
-  drawn with the font's default glyphs. A character with no
-  glyph in any bundled font is reported as missing text by
-  verification, never silently substituted.
 - A cryptographic signature cannot survive a rebuild (its
-  ByteRange covers the original file bytes), so a signed
-  signature field is recreated unsigned and signable, and the
-  report counts it — the signature appearance is never faked.
-  XFA forms and the source's tagged-PDF structure tree are not
-  carried over; AcroForm fields are.
-- Sideways-page direction is scored from text-line anatomy
-  (line-band ink centroid, header/footer balance); a near-
-  symmetric page (a single centred diagram, say) can still come
-  out upside down, which verification ink checks will not catch
-  — the geometry note in the report says it was rotated.
-- GPU utilization needs one of NVML/`nvidia-smi` (NVIDIA), AMD
-  sysfs (Linux), or IOAccelerator (Mac); on Windows with a
-  non-NVIDIA GPU it is reported as not measured, never guessed.
+  ByteRange covers the original file bytes, and re-signing
+  needs the signer's key), so a signed signature field is
+  recreated unsigned and signable, and the report counts it —
+  the signature appearance is never faked. XFA forms and the
+  source's tagged-PDF structure tree are not carried over;
+  AcroForm fields are.
+- Typeface matching is by class, not identity: the model
+  reports serif/sans/mono/condensed and the closest bundled
+  family is used, so a Times-like original comes back in
+  Liberation Serif, not Times. Script text uses the bundled
+  Noto face for that script; CJK uses the Simplified-Chinese
+  regional forms (Japanese/Korean variant glyph shapes may
+  differ in style). Arabic shaping covers contextual forms
+  and lam-alef; Indic shaping covers pre-base vowel
+  reordering, but complex conjunct ligatures that need
+  OpenType GSUB substitution are drawn with the font's
+  default glyphs. A character with no glyph in any bundled
+  font is reported as missing text by verification, never
+  silently substituted.
+- The vision model can still misread a word or misplace a
+  block. What it no longer gets away with silently: a page
+  where a large share of printed text was never transcribed
+  (image-only coverage crops), duplicated (one column copied
+  over another), or stacked colliding is measured against
+  the source ink, re-asked per detected column/region, and
+  reported with before/after selectable-text coverage.
+  Check the warnings for anything that remains.
+- A near-symmetric sideways/upside-down page (a single
+  centred diagram, say) can still come out flipped:
+  orientation is scored from text-line anatomy, and a page
+  with too few text bands gives it nothing to score. The
+  geometry note in the report says when a page was rotated.
 
 ## Download
 

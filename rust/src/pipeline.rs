@@ -122,6 +122,9 @@ enum GpuBackend {
     NvidiaSmi,
     AmdSysfs(std::path::PathBuf),
     MacIoAccelerator,
+    /// Windows PDH GPU Engine counters via typeperf — covers
+    /// AMD/Intel GPUs on Windows, where no vendor backend exists.
+    WindowsPdh,
 }
 
 impl GpuBackend {
@@ -138,6 +141,9 @@ impl GpuBackend {
         if cfg!(target_os = "macos") && sample_macos_ioreg().is_some() {
             return Some(GpuBackend::MacIoAccelerator);
         }
+        if cfg!(windows) && sample_windows_pdh().is_some() {
+            return Some(GpuBackend::WindowsPdh);
+        }
         None
     }
     fn name(&self) -> &'static str {
@@ -146,6 +152,7 @@ impl GpuBackend {
             GpuBackend::NvidiaSmi => "nvidia-smi",
             GpuBackend::AmdSysfs(_) => "AMD sysfs gpu_busy_percent",
             GpuBackend::MacIoAccelerator => "macOS IOAccelerator",
+            GpuBackend::WindowsPdh => "Windows PDH GPU Engine counters",
         }
     }
     /// (utilization %, memory used MiB if the backend reports it)
@@ -155,6 +162,7 @@ impl GpuBackend {
             GpuBackend::NvidiaSmi => sample_nvidia_smi(),
             GpuBackend::AmdSysfs(dir) => sample_amd_sysfs(dir),
             GpuBackend::MacIoAccelerator => sample_macos_ioreg().map(|u| (u, None)),
+            GpuBackend::WindowsPdh => sample_windows_pdh().map(|u| (u, None)),
         }
     }
 }
@@ -373,6 +381,48 @@ fn parse_ioreg_utilization(text: &str) -> Option<f32> {
     None
 }
 
+/// Windows GPU utilization from PDH "GPU Engine" counters
+/// (the same source Task Manager uses), via typeperf one
+/// sample. Utilization = busiest engine type, summing the
+/// per-process instances of that type, capped at 100.
+#[cfg(windows)]
+fn sample_windows_pdh() -> Option<f32> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new("typeperf")
+        .args(["\\GPU Engine(*)\\Utilization Percentage", "-sc", "1"])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .output()
+        .ok()?;
+    if !out.status.success() { return None; }
+    parse_typeperf_gpu(&String::from_utf8_lossy(&out.stdout))
+}
+#[cfg(not(windows))]
+fn sample_windows_pdh() -> Option<f32> { None }
+
+/// Parse typeperf CSV: header row of counter paths (instance
+/// names carry engtype_<type>), then one data row.
+fn parse_typeperf_gpu(text: &str) -> Option<f32> {
+    let mut lines = text.lines().filter(|l| l.contains(','));
+    let header = lines.next()?;
+    let data = lines.next()?;
+    let cols: Vec<&str> = header.split(',').collect();
+    let vals: Vec<&str> = data.split(',').collect();
+    let mut per_type: std::collections::HashMap<String, f32> =
+        std::collections::HashMap::new();
+    for (i, col) in cols.iter().enumerate().skip(1) {
+        let Some(pos) = col.find("engtype_") else { continue };
+        let eng: String = col[pos + 8..].chars()
+            .take_while(|c| c.is_alphanumeric()).collect();
+        let v: f32 = vals.get(i)
+            .and_then(|s| s.trim().trim_matches('"').parse().ok())
+            .unwrap_or(0.0);
+        *per_type.entry(eng).or_default() += v;
+    }
+    per_type.values().cloned().fold(None, |a: Option<f32>, v| {
+        Some(a.map_or(v, |x| x.max(v)))
+    }).map(|v| v.min(100.0))
+}
+
 /// Live GPU sample for the progress snapshot (util %, VRAM
 /// used MiB, VRAM total MiB). Backend probed once, cached;
 /// throttled by the caller. NVML reports totals; nvidia-smi
@@ -471,7 +521,7 @@ impl GpuSampler {
                     stats.gpu_note = format!("{name} sampled every 500 ms");
                 } else {
                     stats.gpu_note =
-                        "no GPU utilization backend (NVML/nvidia-smi/AMD sysfs/IOAccelerator); \
+                        "no GPU utilization backend (NVML/nvidia-smi/AMD sysfs/IOAccelerator/Windows PDH); \
                          GPU utilization not measured"
                             .to_string();
                 }
@@ -1115,6 +1165,10 @@ mod tests {
         let ioreg = "\"PerformanceStatistics\" = {\"Device Utilization %\"=42,\"Renderer Utilization %\"=40}";
         assert_eq!(parse_ioreg_utilization(ioreg), Some(42.0));
         assert_eq!(parse_ioreg_utilization("nothing here"), None);
+        // typeperf PDH: busiest engine type, instances summed.
+        let tp = "\"(PDH-CSV 4.0) (UTC)(0)\",\"\\\\PC\\GPU Engine(pid_1_luid_0_phys_0_eng_0_engtype_3D)\\Utilization Percentage\",\"\\\\PC\\GPU Engine(pid_2_luid_0_phys_0_eng_0_engtype_3D)\\Utilization Percentage\",\"\\\\PC\\GPU Engine(pid_1_luid_0_phys_0_eng_1_engtype_Copy)\\Utilization Percentage\"\n\"12/23/2026 18:00:00.000\",\"30.5\",\"12.5\",\"7.0\"";
+        assert_eq!(parse_typeperf_gpu(tp), Some(43.0));
+        assert_eq!(parse_typeperf_gpu("nothing"), None);
     }
 
     #[test]
