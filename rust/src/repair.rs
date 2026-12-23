@@ -779,10 +779,19 @@ fn is_text_ink(p: [u8; 3]) -> bool { lum(p) < 170 || is_coloured(p) }
 /// (strong saturation) so anti-aliased edges do not wash the
 /// colour out. Returns (colour, coloured share of ink).
 fn sample_text_colour(img: &RgbImage, bbox: BBox) -> Option<((f32, f32, f32), f32)> {
+    // Cluster coloured core pixels by hue bucket and take the
+    // DOMINANT cluster only. Averaging every coloured pixel in
+    // a wide model bbox mixed the green panel border / seal
+    // artwork into black captions and red headings, painting
+    // them green (and one black body line red from the
+    // prohibition icon it overlapped). Callers now sample
+    // inside the snapped ink segment, and a colour is only
+    // accepted when one hue clearly dominates the ink.
     let (x, y, w, h) = bbox.to_pixels(img.width(), img.height());
-    let (mut ink, mut coloured, mut core) = (0u64, 0u64, 0u64);
-    let mut sum = [0u64; 3];
-    let (mut deep_core, mut deep_sum) = (0u64, [0u64; 3]);
+    let (mut ink, mut coloured) = (0u64, 0u64);
+    // (count, sum, deep count, deep sum) per hue family.
+    let mut clusters: std::collections::HashMap<(u8, u8, u8),
+        (u64, [u64; 3], u64, [u64; 3])> = std::collections::HashMap::new();
     let mut yy = y;
     while yy < y + h {
         let mut xx = x;
@@ -795,12 +804,20 @@ fn sample_text_colour(img: &RgbImage, bbox: BBox) -> Option<((f32, f32, f32), f3
                     let sat = *p.iter().max().unwrap() as i32
                         - *p.iter().min().unwrap() as i32;
                     if sat > 80 {
-                        core += 1;
-                        for i in 0..3 { sum[i] += p[i] as u64; }
-                    }
-                    if sat > 130 && lum(p) < 195 {
-                        deep_core += 1;
-                        for i in 0..3 { deep_sum[i] += p[i] as u64; }
+                        // Hue family: dominant/min channel.
+                        // RGB buckets split one red heading
+                        // into rival clusters and the dominance
+                        // guard rejected its own colour.
+                        let max_i = (0..3).max_by_key(|&i| p[i]).unwrap() as u8;
+                        let key = (max_i, 0, 0);
+                        let e = clusters.entry(key)
+                            .or_insert((0, [0; 3], 0, [0; 3]));
+                        e.0 += 1;
+                        for i in 0..3 { e.1[i] += p[i] as u64; }
+                        if sat > 130 && lum(p) < 200 {
+                            e.2 += 1;
+                            for i in 0..3 { e.3[i] += p[i] as u64; }
+                        }
                     }
                 }
             }
@@ -808,19 +825,88 @@ fn sample_text_colour(img: &RgbImage, bbox: BBox) -> Option<((f32, f32, f32), f3
         }
         yy += 2;
     }
-    if ink < 40 || core < 20 { return None; }
-    let share = coloured as f32 / ink as f32;
-    if share < 0.35 { return None; }
-    let (sum, core) = if deep_core >= 20 {
-        (deep_sum, deep_core)
+    if ink < 40 { return None; }
+    let mut ranked: Vec<(u64, [u64; 3], u64, [u64; 3])> =
+        clusters.into_values().collect();
+    ranked.sort_by_key(|c| std::cmp::Reverse(c.0));
+    let (core, sum, deep_core, deep_sum) = *ranked.first()?;
+    // Deep-core average: anti-aliased edge pixels wash the
+    // colour out (pale pink instead of the printed red).
+    let (core, sum) = if deep_core >= 20 {
+        (deep_core, deep_sum)
     } else {
-        (sum, core)
+        (core, sum)
     };
+    if core < 20 { return None; }
+    let share = coloured as f32 / ink as f32;
+    let dominant_share = ranked[0].0 as f32 / ink as f32;
+    let second = ranked.get(1).map(|c| c.0).unwrap_or(0);
+    if share < 0.35 || dominant_share < 0.30
+        || (second > 0 && ranked[0].0 < second * 2) {
+        return None;
+    }
     Some((
         (sum[0] as f32 / core as f32 / 255.0,
          sum[1] as f32 / core as f32 / 255.0,
          sum[2] as f32 / core as f32 / 255.0),
         share,
+    ))
+}
+
+/// True when the ink inside a (snapped, tight) bbox is mostly
+/// neutral dark — black text, whatever colour the model
+/// claimed. Used to clear wrong model colours after snapping.
+fn ink_is_neutral_dark(img: &RgbImage, bbox: BBox) -> bool {
+    let (x, y, w, h) = bbox.to_pixels(img.width(), img.height());
+    let (mut ink, mut neutral) = (0u64, 0u64);
+    let mut yy = y;
+    while yy < y + h {
+        let mut xx = x;
+        while xx < x + w {
+            let p = img.get_pixel(xx, yy).0;
+            if is_ink_any(p) {
+                ink += 1;
+                if !is_coloured(p) { neutral += 1; }
+            }
+            xx += 2;
+        }
+        yy += 2;
+    }
+    ink >= 40 && neutral as f32 / ink as f32 > 0.65
+}
+
+/// Dominant filled colour inside a bar body (the actual
+/// ribbon green, not the model's bright guess), ignoring the
+/// white title text. Core coloured pixels, dominant cluster.
+fn sample_fill_colour(img: &RgbImage, bbox: BBox) -> Option<(f32, f32, f32)> {
+    let (x, y, w, h) = bbox.to_pixels(img.width(), img.height());
+    let mut clusters: std::collections::HashMap<(u8, u8, u8), (u64, [u64; 3])> =
+        std::collections::HashMap::new();
+    let mut yy = y;
+    while yy < y + h {
+        let mut xx = x;
+        while xx < x + w {
+            let p = img.get_pixel(xx, yy).0;
+            if is_coloured(p) {
+                let sat = *p.iter().max().unwrap() as i32
+                    - *p.iter().min().unwrap() as i32;
+                if sat > 60 {
+                    let key = (p[0] / 32, p[1] / 32, p[2] / 32);
+                    let e = clusters.entry(key).or_insert((0, [0; 3]));
+                    e.0 += 1;
+                    for i in 0..3 { e.1[i] += p[i] as u64; }
+                }
+            }
+            xx += 2;
+        }
+        yy += 2;
+    }
+    let (count, sum) = clusters.into_values().max_by_key(|c| c.0)?;
+    if count < 100 { return None; }
+    Some((
+        sum[0] as f32 / count as f32 / 255.0,
+        sum[1] as f32 / count as f32 / 255.0,
+        sum[2] as f32 / count as f32 / 255.0,
     ))
 }
 
@@ -1039,6 +1125,530 @@ fn panel_text_segments(img: &RgbImage, panel: BBox,
     segments
 }
 
+/// Text line segments in a region with artwork/bar/border ink
+/// masked OUT before projection. The panel segment finder
+/// filtered segments after the fact, so a caption sharing a
+/// row band with the icon above it (dark rows continuous
+/// from icon into caption) vanished with the tall band.
+/// Masking crop interiors first leaves the caption rows.
+fn text_segments_masked(img: &RgbImage, region: BBox,
+                        crop_boxes: &[BBox], bar_boxes: &[BBox],
+                        box_boxes: &[BBox],
+                        page_h_pt: f32) -> Vec<Band> {
+    let (iw, ih) = (img.width() as f32, img.height() as f32);
+    let inset = 0.004;
+    let (rx0, ry0) = (region.x0 + inset, region.y0 + inset);
+    let (rx1, ry1) = (region.x1 - inset, region.y1 - inset);
+    if rx1 <= rx0 || ry1 <= ry0 { return Vec::new(); }
+    let masked = |fx: f32, fy: f32| -> bool {
+        // Panel border ring.
+        if (fx - region.x0).abs() < 0.006 || (fx - region.x1).abs() < 0.006
+            || (fy - region.y0).abs() < 0.006
+            || (fy - region.y1).abs() < 0.006 {
+            return true;
+        }
+        if crop_boxes.iter().chain(bar_boxes.iter()).any(|b| {
+            fx >= b.x0 - 0.002 && fx <= b.x1 + 0.002
+                && fy >= b.y0 - 0.002 && fy <= b.y1 + 0.002
+        }) {
+            return true;
+        }
+        // Any panel border ring (internal dividers included):
+        // border columns otherwise make every row a text row.
+        box_boxes.iter().any(|b| {
+            fx >= b.x0 - 0.006 && fx <= b.x1 + 0.006
+                && fy >= b.y0 - 0.006 && fy <= b.y1 + 0.006
+                && ((fx - b.x0).abs() < 0.006 || (fx - b.x1).abs() < 0.006
+                    || (fy - b.y0).abs() < 0.006
+                    || (fy - b.y1).abs() < 0.006)
+        })
+    };
+    let candidate = |x: u32, y: u32| -> bool {
+        let p = img.get_pixel(x, y).0;
+        (is_dark(p) || (is_coloured(p) && lum(p) < 175))
+            && !masked(x as f32 / iw, y as f32 / ih)
+    };
+    let (x_lo, x_hi) = ((rx0 * iw) as u32, ((rx1 * iw) as u32).min(img.width()));
+    let (y_lo, y_hi) = ((ry0 * ih) as u32, ((ry1 * ih) as u32).min(img.height()));
+    if x_hi <= x_lo || y_hi <= y_lo { return Vec::new(); }
+    // Row bands of candidate ink.
+    let min_row = ((x_hi - x_lo) as f32 * 0.010).max(3.0);
+    let mut row_hit = vec![false; (y_hi - y_lo) as usize];
+    for y in y_lo..y_hi {
+        let mut count = 0u32;
+        let mut x = x_lo;
+        while x < x_hi {
+            if candidate(x, y) { count += 1; }
+            x += 2;
+        }
+        row_hit[(y - y_lo) as usize] = count as f32 >= min_row;
+    }
+    let gap_merge = ((ih * 0.0025) as usize).max(1);
+    let mut bands: Vec<(u32, u32)> = Vec::new();
+    let mut y = 0usize;
+    while y < row_hit.len() {
+        if !row_hit[y] { y += 1; continue; }
+        let start = y;
+        let mut last = y;
+        let mut gap = 0usize;
+        while y < row_hit.len() {
+            if row_hit[y] { last = y; gap = 0; }
+            else {
+                gap += 1;
+                if gap > gap_merge { break; }
+            }
+            y += 1;
+        }
+        bands.push((y_lo + start as u32, y_lo + last as u32 + 1));
+        y = last + 1;
+    }
+    if std::env::var("PT_SNAP_DEBUG").is_ok() {
+        eprintln!("snap-debug masked region [{:.3},{:.3},{:.3},{:.3}] x {x_lo}..{x_hi} y {y_lo}..{y_hi} bands {bands:?} crops {crop_boxes:?} bars {bar_boxes:?}",
+            region.x0, region.y0, region.x1, region.y1);
+    }
+    let mut segments: Vec<Band> = Vec::new();
+    for (by0, by1) in bands {
+        let band_h_pt = (by1 - by0) as f32 / ih * page_h_pt;
+        if !(3.5..=34.0).contains(&band_h_pt) { continue; }
+        let col_has = |x: u32| (by0..by1).step_by(2).any(|yy| candidate(x, yy));
+        let gap_px = (iw * 0.024) as u32;
+        let mut x = x_lo;
+        while x < x_hi {
+            if !col_has(x) { x += 2; continue; }
+            let start = x;
+            let mut last = x;
+            let mut gap = 0u32;
+            while x < x_hi {
+                if col_has(x) { last = x; gap = 0; }
+                else {
+                    gap += 2;
+                    if gap > gap_px { break; }
+                }
+                x += 2;
+            }
+            // Refine y to ink rows inside this segment's x range.
+            let (mut sy0, mut sy1) = (by1, by0);
+            for yy in by0..by1 {
+                let mut xx = start;
+                let mut hit = false;
+                while xx <= last {
+                    if candidate(xx, yy) { hit = true; break; }
+                    xx += 2;
+                }
+                if hit { sy0 = sy0.min(yy); sy1 = sy1.max(yy); }
+            }
+            if sy1 < sy0 { continue; }
+            let seg = Band {
+                y0: sy0 as f32 / ih, y1: (sy1 + 1) as f32 / ih,
+                x0: start as f32 / iw, x1: (last + 2) as f32 / iw,
+            };
+            let seg_h_pt = (seg.y1 - seg.y0) * page_h_pt;
+            let border_line = seg.x1 - seg.x0 > region.width() * 0.85
+                && seg_h_pt < 4.5;
+            if seg.x1 - seg.x0 >= 0.018 && seg_h_pt >= 3.0 && !border_line {
+                segments.push(seg);
+            }
+        }
+    }
+    segments.sort_by(|a, b| a.y0.total_cmp(&b.y0).then(a.x0.total_cmp(&b.x0)));
+    segments
+}
+
+/// Ink coverage along one rectangle side (sampled between the
+/// corners, so rounded corners do not count against it).
+fn side_coverage(img: &RgbImage, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
+    let (iw, ih) = (img.width() as f32, img.height() as f32);
+    let steps = 120;
+    let (mut ink, mut total) = (0u32, 0u32);
+    for s in 0..=steps {
+        let t = 0.06 + 0.88 * s as f32 / steps as f32;
+        let fx = x0 + (x1 - x0) * t;
+        let fy = y0 + (y1 - y0) * t;
+        // Small perpendicular search: the line position is a
+        // grouped centre and may sit a pixel off the stroke.
+        let mut hit = false;
+        for off in [-0.003f32, -0.0015, 0.0, 0.0015, 0.003] {
+            let (px, py) = if (x1 - x0).abs() > (y1 - y0).abs() {
+                (fx, fy + off)
+            } else {
+                (fx + off, fy)
+            };
+            if px < 0.0 || px >= 1.0 || py < 0.0 || py >= 1.0 { continue; }
+            if is_ink_any(img.get_pixel((px * iw) as u32, (py * ih) as u32).0) {
+                hit = true;
+                break;
+            }
+        }
+        total += 1;
+        if hit { ink += 1; }
+    }
+    ink as f32 / total.max(1) as f32
+}
+
+/// Synthesize panel boxes from source border lines when the
+/// model emitted no box/table for a bordered panel (this
+/// bundle: rounded green card borders completely missing).
+/// A candidate rectangle from long border lines must have
+/// ink along all four sides and near all four corners, must
+/// not duplicate an existing box/table, and must contain
+/// existing content. Border colour is sampled afterwards by
+/// the panel-box path (from_panel_table is set).
+fn synthesize_panels(layout: &mut PageLayout, img: &RgbImage,
+                     notes: &mut Vec<String>) {
+    let vlines = line_positions(img, true, 0.22);
+    let hlines = line_positions(img, false, 0.14);
+    if std::env::var("PT_SNAP_DEBUG").is_ok() {
+        eprintln!("snap-debug synthesize vlines {vlines:?} hlines {hlines:?}");
+    }
+    if vlines.len() < 2 || hlines.len() < 2 { return; }
+    let existing: Vec<BBox> = layout.blocks.iter()
+        .filter(|b| matches!(b.kind, BlockKind::Box | BlockKind::Table))
+        .map(|b| b.bbox).collect();
+    let iou = |a: &BBox, b: &BBox| {
+        let inter = a.intersection_area(b);
+        inter / (a.area() + b.area() - inter).max(f32::EPSILON)
+    };
+    let mut candidates: Vec<(f32, BBox)> = Vec::new();
+    for (xi, &x0) in vlines.iter().enumerate() {
+        for &x1 in &vlines[xi + 1..] {
+            if !(0.14..=0.97).contains(&(x1 - x0)) { continue; }
+            for (yi, &y0) in hlines.iter().enumerate() {
+                for &y1 in &hlines[yi + 1..] {
+                    if !(0.14..=0.99).contains(&(y1 - y0)) { continue; }
+                    let rect = BBox { x0, y0, x1, y1 };
+                    if existing.iter().any(|e| iou(&rect, e) > 0.30) {
+                        continue;
+                    }
+                    // A genuine table inside is not a panel.
+                    let table_inside = layout.blocks.iter().any(|b| {
+                        b.kind == BlockKind::Table
+                            && b.bbox.area() > 0.4 * rect.area()
+                            && b.bbox.x0 >= x0 - 0.02 && b.bbox.x1 <= x1 + 0.02
+                            && b.bbox.y0 >= y0 - 0.02 && b.bbox.y1 <= y1 + 0.02
+                    });
+                    if table_inside { continue; }
+                    let sides = [
+                        side_coverage(img, x0, y0, x1, y0),
+                        side_coverage(img, x0, y1, x1, y1),
+                        side_coverage(img, x0, y0, x0, y1),
+                        side_coverage(img, x1, y0, x1, y1),
+                    ];
+                    if std::env::var("PT_SNAP_DEBUG").is_ok()
+                        && rect.width() > 0.3 && rect.height() > 0.5 {
+                        eprintln!("snap-debug panel candidate [{:.3},{:.3},{:.3},{:.3}] sides {sides:?}",
+                            rect.x0, rect.y0, rect.x1, rect.y1);
+                    }
+                    if sides.iter().any(|s| *s < 0.88) { continue; }
+                    let mean = sides.iter().sum::<f32>() / 4.0;
+                    if mean < 0.92 { continue; }
+                    // A panel border is a thin stroke: just
+                    // inside each side is mostly paper. This
+                    // rejects rectangles assembled from a bar
+                    // edge + panel sides + a text line, whose
+                    // "sides" have solid fill inside them.
+                    let inside = [
+                        side_coverage(img, x0, y0 + 0.012, x1, y0 + 0.012),
+                        side_coverage(img, x0, y1 - 0.012, x1, y1 - 0.012),
+                        side_coverage(img, x0 + 0.012, y0, x0 + 0.012, y1),
+                        side_coverage(img, x1 - 0.012, y0, x1 - 0.012, y1),
+                    ];
+                    if std::env::var("PT_SNAP_DEBUG").is_ok() {
+                        eprintln!("snap-debug panel [{:.3},{:.3},{:.3},{:.3}] inside {inside:?}",
+                            rect.x0, rect.y0, rect.x1, rect.y1);
+                    }
+                    if inside.iter().any(|s| *s > 0.45) { continue; }
+                    // Two side-by-side panels also form an
+                    // outer rectangle; a full border line
+                    // dividing the interior means it is two
+                    // panels, not one.
+                    let divided = vlines.iter().any(|&vx| {
+                        vx > x0 + 0.03 && vx < x1 - 0.03
+                            && side_coverage(img, vx, y0, vx, y1) > 0.85
+                    }) || hlines.iter().any(|&hy| {
+                        hy > y0 + 0.03 && hy < y1 - 0.03
+                            && side_coverage(img, x0, hy, x1, hy) > 0.85
+                    });
+                    if divided { continue; }
+                    // Panels do not swallow a section bar.
+                    let swallows_bar = layout.blocks.iter().any(|b| {
+                        b.kind == BlockKind::SectionBar
+                            && rect.intersection_area(&b.bbox)
+                                > 0.10 * rect.area()
+                    });
+                    if swallows_bar { continue; }
+                    // Ink near each corner: a rounded arc
+                    // passes through the corner square even
+                    // though the corner point itself is white;
+                    // a bar top edge + panel sides rectangle
+                    // has empty top corners and is rejected.
+                    let corner_ok = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)]
+                        .iter().all(|&(cx, cy)| {
+                            let (iw, ih) = (img.width() as f32,
+                                            img.height() as f32);
+                            let (mut ink, mut total) = (0u32, 0u32);
+                            let mut fy = cy - 0.025;
+                            while fy < cy + 0.025 {
+                                let mut fx = cx - 0.025;
+                                while fx < cx + 0.025 {
+                                    if fx >= 0.0 && fx < 1.0
+                                        && fy >= 0.0 && fy < 1.0 {
+                                        total += 1;
+                                        if is_ink_any(img.get_pixel(
+                                            (fx * iw) as u32,
+                                            (fy * ih) as u32).0) {
+                                            ink += 1;
+                                        }
+                                    }
+                                    fx += 0.0025;
+                                }
+                                fy += 0.0025;
+                            }
+                            total > 0 && ink as f32 / total as f32 > 0.008
+                        });
+                    if !corner_ok { continue; }
+                    let contained = layout.blocks.iter().filter(|b| {
+                        let (cx, cy) = ((b.bbox.x0 + b.bbox.x1) / 2.0,
+                                        (b.bbox.y0 + b.bbox.y1) / 2.0);
+                        cx > x0 && cx < x1 && cy > y0 && cy < y1
+                    }).count();
+                    if std::env::var("PT_SNAP_DEBUG").is_ok() {
+                        eprintln!("snap-debug panel [{:.3},{:.3},{:.3},{:.3}] divided {divided} swallows {swallows_bar} corner {corner_ok} contained {contained}",
+                            rect.x0, rect.y0, rect.x1, rect.y1);
+                    }
+                    if contained < 2 { continue; }
+                    let edge_sides = [x0 < 0.004, x1 > 0.996,
+                                      y0 < 0.004, y1 > 0.996]
+                        .iter().filter(|e| **e).count() as f32;
+                    candidates.push((
+                        mean.powi(4) * rect.area() - 0.05 * edge_sides,
+                        rect));
+                }
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut accepted: Vec<BBox> = Vec::new();
+    for (_, rect) in candidates {
+        if accepted.iter().any(|a| iou(&rect, a) > 0.45) { continue; }
+        accepted.push(rect);
+        if accepted.len() >= 6 { break; }
+    }
+    if accepted.is_empty() { return; }
+    let template = layout.blocks.first().cloned();
+    for rect in accepted {
+        let Some(mut block) = template.clone() else { break };
+        block.kind = BlockKind::Box;
+        block.bbox = rect;
+        block.text = String::new();
+        block.rows = Vec::new();
+        block.grid = false;
+        block.fill = None;
+        block.fill2 = None;
+        block.gradient_stops = Vec::new();
+        block.stroke = None;
+        block.shape = None;
+        block.color = None;
+        block.font_size_pt = None;
+        block.obscured = false;
+        block.from_panel_table = true;
+        block.corner_radius_pt = Some(10.0);
+        block.line_width_pt = Some(1.0);
+        notes.push(format!(
+            "ink-snap: synthesized panel box [{:.3},{:.3},{:.3},{:.3}] from source border lines (model emitted no box/table)",
+            rect.x0, rect.y0, rect.x1, rect.y1));
+        layout.blocks.push(block);
+    }
+}
+
+/// Coverage completion: significant source ink not covered by
+/// any block becomes a cleaned diagram crop, so nothing
+/// silently drops (the heart artwork and the "support!" line
+/// the model omitted). Covered = crop/bar/text/badge/table
+/// bboxes plus panel border rings. Nearby unclaimed
+/// components merge (letters of a missed word, heart+orbit).
+fn coverage_completion(layout: &mut PageLayout, img: &RgbImage,
+                       notes: &mut Vec<String>) {
+    let step = 2u32;
+    let (gw, gh) = ((img.width() / step).max(1), (img.height() / step).max(1));
+    let mut covered = vec![false; (gw * gh) as usize];
+    let fill_rect = |covered: &mut Vec<bool>, b: BBox, pad: f32| {
+        let x0 = (((b.x0 - pad) * gw as f32) as i32).max(0) as u32;
+        let y0 = (((b.y0 - pad) * gh as f32) as i32).max(0) as u32;
+        let x1 = (((b.x1 + pad) * gw as f32).ceil() as i32)
+            .clamp(0, gw as i32) as u32;
+        let y1 = (((b.y1 + pad) * gh as f32).ceil() as i32)
+            .clamp(0, gh as i32) as u32;
+        for gy in y0..y1.min(gh) {
+            for gx in x0..x1.min(gw) {
+                covered[(gy * gw + gx) as usize] = true;
+            }
+        }
+    };
+    for b in &layout.blocks {
+        match b.kind {
+            BlockKind::Box => {
+                // Border ring only; the interior must still
+                // account for its own content.
+                let ring = 0.008;
+                fill_rect(&mut covered, BBox {
+                    x0: b.bbox.x0, y0: b.bbox.y0,
+                    x1: b.bbox.x1, y1: b.bbox.y0 + ring }, 0.002);
+                fill_rect(&mut covered, BBox {
+                    x0: b.bbox.x0, y0: b.bbox.y1 - ring,
+                    x1: b.bbox.x1, y1: b.bbox.y1 }, 0.002);
+                fill_rect(&mut covered, BBox {
+                    x0: b.bbox.x0, y0: b.bbox.y0,
+                    x1: b.bbox.x0 + ring, y1: b.bbox.y1 }, 0.002);
+                fill_rect(&mut covered, BBox {
+                    x0: b.bbox.x1 - ring, y0: b.bbox.y0,
+                    x1: b.bbox.x1, y1: b.bbox.y1 }, 0.002);
+                if !b.text.trim().is_empty() {
+                    fill_rect(&mut covered, b.bbox, 0.004);
+                }
+            }
+            BlockKind::Text => fill_rect(&mut covered, b.bbox, 0.005),
+            _ => fill_rect(&mut covered, b.bbox, 0.003),
+        }
+    }
+    // Unclaimed ink components.
+    let mut mask = vec![false; (gw * gh) as usize];
+    for gy in 0..gh {
+        for gx in 0..gw {
+            let idx = (gy * gw + gx) as usize;
+            mask[idx] = !covered[idx]
+                && is_ink_any(img.get_pixel(gx * step, gy * step).0);
+        }
+    }
+    let mut seen = vec![false; mask.len()];
+    let mut comps: Vec<(BBox, usize)> = Vec::new();
+    for start in 0..mask.len() {
+        if !mask[start] || seen[start] { continue; }
+        let (mut mnx, mut mny, mut mxx, mut mxy, mut count) =
+            (u32::MAX, u32::MAX, 0u32, 0u32, 0usize);
+        let mut stack = vec![start];
+        seen[start] = true;
+        while let Some(idx) = stack.pop() {
+            let (x, y) = ((idx as u32) % gw, (idx as u32) / gw);
+            mnx = mnx.min(x); mny = mny.min(y);
+            mxx = mxx.max(x); mxy = mxy.max(y);
+            count += 1;
+            for (nx, ny) in [(x.wrapping_sub(1), y), (x + 1, y),
+                             (x, y.wrapping_sub(1)), (x, y + 1)] {
+                if nx < gw && ny < gh {
+                    let nidx = (ny * gw + nx) as usize;
+                    if mask[nidx] && !seen[nidx] {
+                        seen[nidx] = true;
+                        stack.push(nidx);
+                    }
+                }
+            }
+        }
+        comps.push((BBox {
+            x0: mnx as f32 / gw as f32, y0: mny as f32 / gh as f32,
+            x1: (mxx + 1) as f32 / gw as f32,
+            y1: (mxy + 1) as f32 / gh as f32,
+        }, count));
+    }
+    // Merge nearby components into groups.
+    let n = comps.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut Vec<usize>, mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let (a, b) = (comps[i].0, comps[j].0);
+            let gap_x = (a.x0 - b.x1).max(b.x0 - a.x1);
+            let gap_y = (a.y0 - b.y1).max(b.y0 - a.y1);
+            if gap_x < 0.018 && gap_y < 0.014 {
+                let (ra, rb) = (find(&mut parent, i), find(&mut parent, j));
+                if ra != rb { parent[ra] = rb; }
+            }
+        }
+    }
+    let mut groups: std::collections::HashMap<usize, (BBox, usize)> =
+        std::collections::HashMap::new();
+    for (i, (bbox, count)) in comps.into_iter().enumerate() {
+        let root = find(&mut parent, i);
+        let e = groups.entry(root).or_insert((bbox, 0));
+        e.0 = BBox {
+            x0: e.0.x0.min(bbox.x0), y0: e.0.y0.min(bbox.y0),
+            x1: e.0.x1.max(bbox.x1), y1: e.0.y1.max(bbox.y1),
+        };
+        e.1 += count;
+    }
+    let box_boxes: Vec<BBox> = layout.blocks.iter()
+        .filter(|b| b.kind == BlockKind::Box).map(|b| b.bbox).collect();
+    let mut additions: Vec<(usize, BBox)> = Vec::new();
+    for (bbox, count) in groups.into_values() {
+        if count < 50 { continue; }
+        if bbox.width() < 0.018 && bbox.height() < 0.018 { continue; }
+        if bbox.area() > 0.30 { continue; }
+        let density = count as f32
+            / (bbox.width() * gw as f32 * bbox.height() * gh as f32).max(1.0);
+        if density < 0.06 { continue; }
+        // Thin remnants hugging a panel border (rounded
+        // corners, anti-aliased edge) are the border itself.
+        let thin = (bbox.width() > 0.18 && bbox.height() < 0.012)
+            || (bbox.height() > 0.18 && bbox.width() < 0.012);
+        let near_border = box_boxes.iter().any(|p| {
+            let cx = (bbox.x0 + bbox.x1) / 2.0;
+            let cy = (bbox.y0 + bbox.y1) / 2.0;
+            ((cx - p.x0).abs() < 0.014 || (cx - p.x1).abs() < 0.014)
+                && cy > p.y0 - 0.02 && cy < p.y1 + 0.02
+                || ((cy - p.y0).abs() < 0.014 || (cy - p.y1).abs() < 0.014)
+                    && cx > p.x0 - 0.02 && cx < p.x1 + 0.02
+        });
+        if thin && near_border { continue; }
+        // Scan-edge strips along the page boundary are not
+        // document content.
+        let edge_strip = (bbox.height() < 0.012
+                && (bbox.y0 < 0.004 || bbox.y1 > 0.996))
+            || (bbox.width() < 0.012
+                && (bbox.x0 < 0.004 || bbox.x1 > 0.996));
+        if edge_strip { continue; }
+        if near_border && bbox.width() < 0.045 && bbox.height() < 0.045
+            && count < 250 {
+            continue;
+        }
+        additions.push((count, bbox));
+    }
+    additions.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let template = layout.blocks.first().cloned();
+    for (count, bbox) in additions.into_iter().take(10) {
+        let Some(mut block) = template.clone() else { break };
+        let padded = BBox {
+            x0: (bbox.x0 - 0.004).max(0.0),
+            y0: (bbox.y0 - 0.004).max(0.0),
+            x1: (bbox.x1 + 0.004).min(1.0),
+            y1: (bbox.y1 + 0.004).min(1.0),
+        };
+        block.kind = BlockKind::Diagram;
+        block.bbox = padded;
+        block.text = String::new();
+        block.rows = Vec::new();
+        block.grid = false;
+        block.fill = None;
+        block.fill2 = None;
+        block.gradient_stops = Vec::new();
+        block.stroke = None;
+        block.shape = None;
+        block.color = None;
+        block.font_size_pt = None;
+        block.obscured = false;
+        block.from_panel_table = false;
+        block.corner_radius_pt = None;
+        notes.push(format!(
+            "ink-snap: coverage crop added for unclaimed ink [{:.3},{:.3},{:.3},{:.3}] ({count} ink samples; model omitted it)",
+            padded.x0, padded.y0, padded.x1, padded.y1));
+        layout.blocks.push(block);
+    }
+}
+
 /// Snap layout boxes to source ink. `page_h_pt` is the real page
 /// height (font/pitch maths must not assume Letter).
 pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
@@ -1064,7 +1674,7 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
                     if is_coloured(img.get_pixel(x, y).0) { c += 1; }
                     y += 2;
                 }
-                c as f32 > (y_hi - y_lo) as f32 * 0.3
+                c as f32 > (y_hi - y_lo) as f32 * 0.18
             };
             if !col_hit(x) { x += 2; continue; }
             let start = x;
@@ -1111,22 +1721,115 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
                         "ink-snap: section_bar {bi} [{:.3},{:.3},{:.3},{:.3}] -> [{:.3},{:.3},{:.3},{:.3}]",
                         old.x0, old.y0, old.x1, old.y1, b.x0, b.y0, b.x1, b.y1));
                 }
+                // Ribbon tails: columns at both ends are
+                // coloured only in the middle of the band
+                // (the folded tails), while the body columns
+                // are coloured full-height. The model omitted
+                // shape this run, so the banners drew as flat
+                // bright rectangles with the title overflowing.
+                {
+                    let (iw, ih) = (img.width() as f32, img.height() as f32);
+                    let col_frac = |fx: f32| -> f32 {
+                        let x = ((fx * iw) as u32).min(img.width() - 1);
+                        let (y0, y1) = ((b.y0 * ih) as u32,
+                                        ((b.y1 * ih) as u32).min(img.height()));
+                        let (mut c, mut total) = (0u32, 0u32);
+                        let mut y = y0;
+                        while y < y1 {
+                            total += 1;
+                            if is_coloured(img.get_pixel(x, y).0) { c += 1; }
+                            y += 2;
+                        }
+                        if total == 0 { 0.0 } else { c as f32 / total as f32 }
+                    };
+                    let width = b.x1 - b.x0;
+                    let mut body_x0 = b.x1;
+                    let mut body_x1 = b.x0;
+                    let mut fx = b.x0;
+                    while fx < b.x1 {
+                        if col_frac(fx) > 0.85 {
+                            body_x0 = body_x0.min(fx);
+                            body_x1 = body_x1.max(fx);
+                        }
+                        fx += 0.002;
+                    }
+                    let tail_l = body_x0 - b.x0;
+                    let tail_r = b.x1 - body_x1;
+                    if tail_l > width * 0.04 && tail_r > width * 0.04
+                        && body_x1 > body_x0 {
+                        if layout.blocks[bi].shape.as_deref() != Some("ribbon") {
+                            layout.blocks[bi].shape = Some("ribbon".to_string());
+                            notes.push(format!(
+                                "ink-snap: section_bar {bi} ribbon tails detected (body [{body_x0:.3},{body_x1:.3}] inside [{:.3},{:.3}]); shape=ribbon",
+                                b.x0, b.x1));
+                        }
+                    }
+                    // Actual fill colour from the body ink.
+                    let body = BBox {
+                        x0: body_x0.max(b.x0), y0: b.y0,
+                        x1: body_x1.min(b.x1), y1: b.y1,
+                    };
+                    if body.width() > 0.05 {
+                        if let Some(fill) = sample_fill_colour(img, body) {
+                            let differs = layout.blocks[bi].fill.map(|f| {
+                                (f.0 - fill.0).abs() + (f.1 - fill.1).abs()
+                                    + (f.2 - fill.2).abs() > 0.18
+                            }).unwrap_or(true);
+                            if differs {
+                                notes.push(format!(
+                                    "ink-snap: section_bar {bi} fill sampled from source ink (#{:02x}{:02x}{:02x})",
+                                    (fill.0 * 255.0) as u8,
+                                    (fill.1 * 255.0) as u8,
+                                    (fill.2 * 255.0) as u8));
+                            }
+                            layout.blocks[bi].fill = Some(fill);
+                            layout.blocks[bi].fill2 = None;
+                            layout.blocks[bi].gradient_stops = Vec::new();
+                        }
+                    }
+                }
             }
         }
     }
 
-    // Boxes: nearest enclosing rectangle from long border lines.
+    // Boxes: enclosing rectangle from long border lines,
+    // chosen by side ink coverage over the model extent —
+    // nearest-line snapping grabbed text-row edges inside
+    // the panel as its top border.
     let vlines = line_positions(img, true, 0.28);
     let hlines = line_positions(img, false, 0.18);
     for (bi, block) in layout.blocks.iter_mut().enumerate() {
         if block.kind != BlockKind::Box { continue; }
         let c = block.bbox;
         let (cx, cy) = ((c.x0 + c.x1) / 2.0, (c.y0 + c.y1) / 2.0);
-        let left = vlines.iter().filter(|&&x| x < cx).max_by(|a, b| a.total_cmp(b));
-        let right = vlines.iter().filter(|&&x| x > cx).min_by(|a, b| a.total_cmp(b));
-        let top = hlines.iter().filter(|&&y| y < cy).max_by(|a, b| a.total_cmp(b));
-        let bottom = hlines.iter().filter(|&&y| y > cy).min_by(|a, b| a.total_cmp(b));
-        if let (Some(&x0), Some(&x1), Some(&y0), Some(&y1)) = (left, right, top, bottom) {
+        // (position, coverage, inside coverage, centre):
+        // a border is a thin stroke with paper just inside.
+        // Among strong candidates take the one nearest the
+        // centre — the neighbouring panel's border is also
+        // strong and often nearer the invented model edge.
+        let pick = |candidates: Vec<(f32, f32, f32, f32)>| -> Option<f32> {
+            candidates.into_iter()
+                .filter(|(_, cov, inside, _)| *cov > 0.45 && *inside < 0.50)
+                .min_by(|a, b| (a.0 - a.3).abs().total_cmp(&(b.0 - b.3).abs()))
+                .map(|(pos, _, _, _)| pos)
+        };
+        let left = pick(vlines.iter().filter(|&&x| x < cx)
+            .map(|&x| (x, side_coverage(img, x, c.y0, x, c.y1),
+                       side_coverage(img, x + 0.012, c.y0, x + 0.012, c.y1),
+                       cx)).collect());
+        let right = pick(vlines.iter().filter(|&&x| x > cx)
+            .map(|&x| (x, side_coverage(img, x, c.y0, x, c.y1),
+                       side_coverage(img, x - 0.012, c.y0, x - 0.012, c.y1),
+                       cx)).collect());
+        let top = pick(hlines.iter().filter(|&&y| y < cy)
+            .map(|&y| (y, side_coverage(img, c.x0, y, c.x1, y),
+                       side_coverage(img, c.x0, y + 0.012, c.x1, y + 0.012),
+                       cy)).collect());
+        let bottom = pick(hlines.iter().filter(|&&y| y > cy)
+            .map(|&y| (y, side_coverage(img, c.x0, y, c.x1, y),
+                       side_coverage(img, c.x0, y - 0.012, c.x1, y - 0.012),
+                       cy)).collect());
+        if let (Some(x0), Some(x1), Some(y0), Some(y1)) = (left, right, top, bottom) {
             if x1 - x0 > 0.08 && y1 - y0 > 0.08 {
                 if (c.x0 - x0).abs() > 0.015 || (c.x1 - x1).abs() > 0.015
                     || (c.y0 - y0).abs() > 0.015 || (c.y1 - y1).abs() > 0.015 {
@@ -1139,17 +1842,75 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
         }
     }
 
-    // Diagrams/images: nearest sizeable ink component that is not
-    // a bar/box frame (those span most of the page).
-    let comps: Vec<(BBox, usize, usize)> = ink_components(img).into_iter()
+    // Missing panels: synthesize from border lines (after
+    // existing boxes snap to their borders, so duplicates are
+    // recognised; synthesized boxes are already exact and
+    // must not be re-snapped to a nearer inner line).
+    synthesize_panels(layout, img, &mut notes);
+
+    // Diagrams/images: artwork component GROUPS. A seal ring
+    // broken by white scallops is several components; snapping
+    // to the nearest single component landed on a narrow sliver
+    // of the fridge seal and the crop then cut the seal in
+    // half. Nearby components merge into one artwork group,
+    // and scoring penalises size mismatch so a sliver inside
+    // the model box cannot beat the full artwork.
+    let bar_boxes_now: Vec<BBox> = layout.blocks.iter()
+        .filter(|b| b.kind == BlockKind::SectionBar).map(|b| b.bbox).collect();
+    let raw_comps: Vec<(BBox, usize, usize)> = ink_components(img).into_iter()
         .filter(|(b, _, _)| b.area() > 0.0015 && b.area() < 0.22
             && b.width() < 0.62 && b.height() < 0.62
             // Long thin components are panel borders / rules,
             // never artwork: snapping a diagram to the panel's
             // bottom border drew a green line as a "diagram".
             && !(b.width() > 0.25 && b.height() < 0.02)
-            && !(b.height() > 0.25 && b.width() < 0.02))
+            && !(b.height() > 0.25 && b.width() < 0.02)
+            // Ribbon/bar fill is not artwork.
+            && !bar_boxes_now.iter().any(|bar| {
+                b.intersection_area(bar) > 0.5 * b.area().max(f32::EPSILON)
+            }))
         .collect();
+    let comps: Vec<(BBox, usize, usize)> = {
+        let n = raw_comps.len();
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn find(parent: &mut Vec<usize>, mut i: usize) -> usize {
+            while parent[i] != i {
+                parent[i] = parent[parent[i]];
+                i = parent[i];
+            }
+            i
+        }
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let (a, b) = (raw_comps[i].0, raw_comps[j].0);
+                let gap_x = (a.x0 - b.x1).max(b.x0 - a.x1);
+                let gap_y = (a.y0 - b.y1).max(b.y0 - a.y1);
+                if gap_x < 0.022 && gap_y < 0.022 {
+                    let (ra, rb) = (find(&mut parent, i), find(&mut parent, j));
+                    if ra != rb { parent[ra] = rb; }
+                }
+            }
+        }
+        let mut groups: std::collections::HashMap<usize, (BBox, usize, usize)> =
+            std::collections::HashMap::new();
+        for (i, (bbox, count, coloured)) in raw_comps.into_iter().enumerate() {
+            let root = find(&mut parent, i);
+            let e = groups.entry(root).or_insert((bbox, 0, 0));
+            e.0 = BBox {
+                x0: e.0.x0.min(bbox.x0), y0: e.0.y0.min(bbox.y0),
+                x1: e.0.x1.max(bbox.x1), y1: e.0.y1.max(bbox.y1),
+            };
+            e.1 += count;
+            e.2 += coloured;
+        }
+        let mut groups: Vec<(BBox, usize, usize)> =
+            groups.into_values()
+                .filter(|(b, _, _)| b.area() < 0.30
+                    && b.width() < 0.70 && b.height() < 0.70)
+                .collect();
+        groups.sort_by_key(|c| std::cmp::Reverse(c.1));
+        groups
+    };
     let mut used_comp = vec![false; comps.len()];
     for (bi, block) in layout.blocks.iter_mut().enumerate() {
         if !matches!(block.kind, BlockKind::Diagram | BlockKind::Image) { continue; }
@@ -1159,24 +1920,31 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
             .filter(|(i, _)| !used_comp[*i])
             .filter(|(_, (b, _, _))| {
                 let (bcx, bcy) = ((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0);
-                c.intersection_area(b) > 0.3 * b.area().max(f32::EPSILON)
-                    || (bcx >= c.x0 - 0.10 && bcx <= c.x1 + 0.10
-                        && bcy >= c.y0 - 0.10 && bcy <= c.y1 + 0.10)
+                c.intersection_area(b) > 0.0
+                    || (bcx >= c.x0 - 0.12 && bcx <= c.x1 + 0.12
+                        && bcy >= c.y0 - 0.12 && bcy <= c.y1 + 0.12)
+                    || (cx >= b.x0 - 0.12 && cx <= b.x1 + 0.12
+                        && cy >= b.y0 - 0.12 && cy <= b.y1 + 0.12)
             })
             .map(|(i, (b, _, _))| {
                 let d = ((b.x0 + b.x1) / 2.0 - cx).powi(2)
                     + ((b.y0 + b.y1) / 2.0 - cy).powi(2);
-                (i, d - c.intersection_area(b))
+                let overlap_frac = c.intersection_area(b)
+                    / c.area().max(f32::EPSILON);
+                let size_penalty = 0.05
+                    * (b.area().max(f32::EPSILON)
+                        / c.area().max(f32::EPSILON)).ln().abs();
+                (i, d * 2.0 + size_penalty - overlap_frac)
             })
             .min_by(|a, b| a.1.total_cmp(&b.1));
         if let Some((i, score)) = best {
-            if score < 0.09 {
+            if score < 0.25 {
                 used_comp[i] = true;
                 let b = comps[i].0;
                 if (c.x0 - b.x0).abs() > 0.02 || (c.y0 - b.y0).abs() > 0.02
                     || (c.x1 - b.x1).abs() > 0.02 || (c.y1 - b.y1).abs() > 0.02 {
                     notes.push(format!(
-                        "ink-snap: {} {bi} [{:.3},{:.3},{:.3},{:.3}] -> [{:.3},{:.3},{:.3},{:.3}]",
+                        "ink-snap: {} {bi} [{:.3},{:.3},{:.3},{:.3}] -> [{:.3},{:.3},{:.3},{:.3}] (artwork component group)",
                         block.kind.as_str(), c.x0, c.y0, c.x1, c.y1,
                         b.x0, b.y0, b.x1, b.y1));
                 }
@@ -1538,21 +2306,424 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
         }
     }
 
-    // Heading colour for ordinary text blocks the model left
-    // colourless (or white): sample the ink in the tight bbox.
-    for (bi, block) in layout.blocks.iter_mut().enumerate() {
-        if block.kind != BlockKind::Text || block.obscured { continue; }
-        if block.color.is_some() && !is_near_white(block.color) { continue; }
-        if block.bbox.area() > 0.12 || block.text.chars().count() > 80 {
-            continue;
+    // General text ink-snap. The old path only fixed clusters
+    // whose pitch was far below the font size — but repair had
+    // already clamped the font to the invented slot (12pt ->
+    // 6.75pt), so pitch 15.9pt no longer looked impossible and
+    // the whole right column stayed shifted right, overflowing
+    // the page edge, at half size with huge line spacing.
+    // Now every non-panel text block is placed on real ink
+    // line segments in its region (panel interior when panels
+    // exist, else a gutter column), assigned by DP alignment
+    // in reading order: a block may consume several segments
+    // (wrapped prose), segments may be skipped (missed lines /
+    // artwork the coverage step then crops), and the cost is
+    // dominated by ink width vs character count. Font size
+    // comes from segment pitch/height and ink width, never
+    // from the model's invented slot. Colour is sampled only
+    // after snapping, inside the tight segment, so artwork /
+    // border hues cannot paint captions and headings.
+    {
+        // Regions: sizeable boxes (panels), else gutter columns.
+        let mut regions: Vec<BBox> = layout.blocks.iter()
+            .filter(|b| b.kind == BlockKind::Box && b.bbox.area() > 0.04)
+            .map(|b| b.bbox).collect();
+        regions.sort_by(|a, b| a.x0.total_cmp(&b.x0).then(a.y0.total_cmp(&b.y0)));
+        regions.dedup_by(|a, b| {
+            (a.x0 - b.x0).abs() < 0.01 && (a.y0 - b.y0).abs() < 0.01
+                && (a.x1 - b.x1).abs() < 0.01 && (a.y1 - b.y1).abs() < 0.01
+        });
+        if regions.is_empty() {
+            // Widest near-empty vertical gutter in mid-page.
+            let (w, h) = (img.width(), img.height());
+            let mut empty = vec![false; w as usize];
+            for x in 0..w {
+                let mut count = 0u32;
+                let mut y = 0;
+                while y < h {
+                    if is_ink_any(img.get_pixel(x, y).0) { count += 1; }
+                    y += 2;
+                }
+                empty[x as usize] = (count as f32) < h as f32 * 0.01;
+            }
+            let (mut best_mid, mut best_w) = (0.5f32, 0.0f32);
+            let mut x = (w as f32 * 0.2) as usize;
+            let x_end = (w as f32 * 0.8) as usize;
+            while x < x_end {
+                if !empty[x] { x += 1; continue; }
+                let start = x;
+                while x < x_end && empty[x] { x += 1; }
+                let width = (x - start) as f32 / w as f32;
+                if width > best_w {
+                    best_w = width;
+                    best_mid = (start + x) as f32 / 2.0 / w as f32;
+                }
+            }
+            regions = if best_w > 0.015 {
+                vec![
+                    BBox { x0: 0.0, y0: 0.0, x1: best_mid, y1: 1.0 },
+                    BBox { x0: best_mid, y0: 0.0, x1: 1.0, y1: 1.0 },
+                ]
+            } else {
+                vec![BBox { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }]
+            };
         }
-        if let Some((colour, share)) = sample_text_colour(img, block.bbox) {
-            block.color = Some(colour);
-            notes.push(format!(
-                "ink-snap: text {bi} colour sampled from source ink ({:.0}% coloured ink)",
-                share * 100.0));
-        } else if is_near_white(block.color) {
-            block.color = None;
+        let crop_boxes: Vec<BBox> = layout.blocks.iter()
+            .filter(|b| b.kind.is_crop()).map(|b| b.bbox).collect();
+        let bar_boxes: Vec<BBox> = layout.blocks.iter()
+            .filter(|b| b.kind == BlockKind::SectionBar)
+            .map(|b| b.bbox).collect();
+        let box_boxes: Vec<BBox> = layout.blocks.iter()
+            .filter(|b| b.kind == BlockKind::Box)
+            .map(|b| b.bbox).collect();
+        // Assign each text block to the smallest region holding
+        // its centre (nearest region when the model shifted it
+        // outside every panel).
+        let text_idx: Vec<usize> = layout.blocks.iter().enumerate()
+            .filter(|(_, b)| b.kind == BlockKind::Text && !b.obscured
+                && !b.from_panel_table && !b.text.trim().is_empty()
+                && b.rotation_deg.abs() < 5.0)
+            .map(|(i, _)| i).collect();
+        let mut by_region: Vec<Vec<usize>> = vec![Vec::new(); regions.len()];
+        for &bi in &text_idx {
+            let b = &layout.blocks[bi].bbox;
+            let (cx, cy) = ((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0);
+            let containing = regions.iter().enumerate()
+                .filter(|(_, r)| cx >= r.x0 - 0.02 && cx <= r.x1 + 0.02
+                    && cy >= r.y0 - 0.02 && cy <= r.y1 + 0.02)
+                .min_by(|(_, a), (_, b2)| a.area().total_cmp(&b2.area()))
+                .map(|(i, _)| i);
+            let ri = containing.unwrap_or_else(|| {
+                regions.iter().enumerate()
+                    .min_by_key(|(_, r)| {
+                        let dx = (cx - (r.x0 + r.x1) / 2.0).abs();
+                        let dy = (cy - (r.y0 + r.y1) / 2.0).abs();
+                        ((dx + dy) * 1e6) as i64
+                    })
+                    .map(|(i, _)| i).unwrap_or(0)
+            });
+            by_region[ri].push(bi);
+        }
+        if std::env::var("PT_SNAP_DEBUG").is_ok() {
+            eprintln!("snap-debug regions {regions:?} by_region {by_region:?}");
+            for (i, b) in layout.blocks.iter().enumerate() {
+                eprintln!("snap-debug block {i} {} [{:.3},{:.3},{:.3},{:.3}] {}",
+                    b.kind.as_str(), b.bbox.x0, b.bbox.y0, b.bbox.x1, b.bbox.y1,
+                    b.text.chars().take(30).collect::<String>());
+            }
+        }
+        let mut snapped: std::collections::HashSet<usize> =
+            std::collections::HashSet::new();
+        for (ri, region) in regions.iter().enumerate() {
+            let mut blocks_here = by_region[ri].clone();
+            if blocks_here.is_empty() { continue; }
+            blocks_here.sort_by(|&a, &b| {
+                layout.blocks[a].bbox.y0.total_cmp(&layout.blocks[b].bbox.y0)
+                    .then(layout.blocks[a].bbox.x0
+                        .total_cmp(&layout.blocks[b].bbox.x0))
+            });
+            let segments = text_segments_masked(
+                img, *region, &crop_boxes, &bar_boxes, &box_boxes, page_h_pt);
+            if std::env::var("PT_SNAP_DEBUG").is_ok() {
+                eprintln!("snap-debug region [{:.3},{:.3},{:.3},{:.3}] blocks {blocks_here:?} segments {} {:?}",
+                    region.x0, region.y0, region.x1, region.y1,
+                    segments.len(),
+                    segments.iter().map(|sg| (format!("{:.3}", sg.x0),
+                        format!("{:.3}", sg.y0), format!("{:.3}", sg.x1),
+                        format!("{:.3}", sg.y1))).collect::<Vec<_>>());
+            }
+            if segments.len() < blocks_here.len() {
+                notes.push(format!(
+                    "warning: text ink-snap found {} ink segment(s) for {} text block(s) in region [{:.3},{:.3},{:.3},{:.3}]; model positions kept",
+                    segments.len(), blocks_here.len(),
+                    region.x0, region.y0, region.x1, region.y1));
+                continue;
+            }
+            // Region typography from the segments themselves.
+            let mut band_hs: Vec<f32> = segments.iter()
+                .map(|s| (s.y1 - s.y0) * page_h_pt).collect();
+            band_hs.sort_by(|a, b| a.total_cmp(b));
+            let median_band_h = band_hs[band_hs.len() / 2].max(4.0);
+            let mut pitches: Vec<f32> = segments.windows(2)
+                .map(|w| (w[1].y0 - w[0].y0) * page_h_pt)
+                .filter(|p| *p > median_band_h * 0.8 && *p < median_band_h * 2.1)
+                .collect();
+            pitches.sort_by(|a, b| a.total_cmp(b));
+            let median_pitch_pt = if pitches.is_empty() {
+                median_band_h * 1.3
+            } else {
+                pitches[pitches.len() / 2]
+            };
+            let char_w_pt = median_band_h * 0.52;
+            let inner_w_pt = (region.width() - 0.03).max(0.05) * page_w_pt;
+            let chars_per_line = (inner_w_pt / char_w_pt).max(8.0);
+            let nb = blocks_here.len();
+            let ns = segments.len();
+            let est_lines: Vec<usize> = blocks_here.iter().map(|&bi| {
+                let b = &layout.blocks[bi];
+                let explicit = b.text.lines().count().max(1);
+                let wrapped = ((b.text.chars().count() as f32
+                    / chars_per_line).ceil() as usize).max(1);
+                explicit.max(wrapped.min(explicit + 2))
+            }).collect();
+            // DP alignment: dp[b][s], blocks x segments, with
+            // segment skips allowed.
+            let consume_cost = |b: usize, s0: usize, k: usize| -> f32 {
+                let bi = blocks_here[b];
+                let block = &layout.blocks[bi];
+                let chars = block.text.chars()
+                    .filter(|c| !c.is_whitespace()).count().max(1) as f32
+                    + block.text.split_whitespace().count() as f32;
+                let ink_w_pt: f32 = segments[s0..s0 + k].iter()
+                    .map(|s| (s.x1 - s.x0) * page_w_pt).sum();
+                let expected = chars * char_w_pt;
+                let ratio = (ink_w_pt / expected).max(0.05);
+                let mut cost = 2.0 * ratio.ln().powi(2);
+                // Consuming more lines than the text can fill
+                // steals a neighbour's line (sign-off swallowing
+                // "support!"); skipping is cheaper and coverage
+                // crops the missed line instead.
+                if k > est_lines[b] {
+                    cost += 2.5 * (k - est_lines[b]) as f32;
+                }
+                // Same-band segments are side-by-side captions,
+                // not wrapped lines of one block.
+                if k > 1 {
+                    for w in segments[s0..s0 + k].windows(2) {
+                        if (w[1].y0 - w[0].y0) * page_h_pt
+                            < median_band_h * 0.5 {
+                            cost += 3.0;
+                        }
+                        let gap_pt = (w[1].y0 - w[0].y0) * page_h_pt;
+                        if gap_pt > median_pitch_pt * 2.4 {
+                            cost += 1.5;
+                        }
+                    }
+                }
+                cost += (segments[s0].y0 - block.bbox.y0).abs() * 6.0;
+                cost += (segments[s0].x0 - block.bbox.x0).abs() * 1.0;
+                cost
+            };
+            let inf = f32::INFINITY;
+            let mut dp = vec![vec![inf; ns + 1]; nb + 1];
+            // choice[b][s]: 0 = skip segment s-1, k>0 = block
+            // b-1 consumes k segments ending at s.
+            let mut choice = vec![vec![0usize; ns + 1]; nb + 1];
+            dp[0][0] = 0.0;
+            for s in 1..=ns {
+                dp[0][s] = dp[0][s - 1] + 1.2;
+            }
+            for b in 1..=nb {
+                for s in 1..=ns {
+                    // Skip segment s-1.
+                    let mut best = dp[b][s - 1] + 1.2;
+                    let mut best_choice = 0usize;
+                    for k in 1..=3usize {
+                        if s < k { break; }
+                        let prev = dp[b - 1][s - k];
+                        if !prev.is_finite() { continue; }
+                        let cost = prev + consume_cost(b - 1, s - k, k);
+                        if cost < best {
+                            best = cost;
+                            best_choice = k;
+                        }
+                    }
+                    dp[b][s] = best;
+                    choice[b][s] = best_choice;
+                }
+            }
+            if !dp[nb][ns].is_finite() { continue; }
+            // Backtrack assignments.
+            let mut assignments: Vec<(usize, usize)> = vec![(0, 1); nb];
+            let (mut b, mut s) = (nb, ns);
+            while b > 0 {
+                if s == 0 { break; }
+                let k = choice[b][s];
+                if k == 0 {
+                    s -= 1;
+                } else {
+                    assignments[b - 1] = (s - k, k);
+                    s -= k;
+                    b -= 1;
+                }
+            }
+            if b > 0 { continue; }
+            let pitch = median_pitch_pt / page_h_pt;
+            for (ti, &bi) in blocks_here.iter().enumerate() {
+                let (s0, k) = assignments[ti];
+                let segs = &segments[s0..s0 + k];
+                let first = segs[0];
+                let last = segs[k - 1];
+                let x0 = segs.iter().map(|sg| sg.x0).fold(f32::MAX, f32::min);
+                let x1 = segs.iter().map(|sg| sg.x1).fold(0.0f32, f32::max);
+                let old = layout.blocks[bi].bbox;
+                let new_bbox = BBox {
+                    x0: x0.max(0.002),
+                    x1: (x1 + 0.004).min(0.998),
+                    y0: (first.y0 - pitch * 0.15).max(0.0),
+                    y1: (last.y1 + pitch * 0.25).min(1.0),
+                };
+                // Font from pitch, scaled by this line's ink
+                // height (headings), blended with ink width
+                // per character.
+                let band_h_pt = segs.iter()
+                    .map(|sg| (sg.y1 - sg.y0) * page_h_pt)
+                    .fold(0.0f32, f32::max);
+                let font_pitch = median_pitch_pt / 1.22
+                    * (band_h_pt / median_band_h).clamp(0.85, 1.35);
+                let chars = layout.blocks[bi].text.chars().count().max(1) as f32;
+                let ink_w_pt: f32 = segs.iter()
+                    .map(|sg| (sg.x1 - sg.x0) * page_w_pt).sum();
+                let font_width = ink_w_pt / (chars * 0.48);
+                let font_base = median_pitch_pt / 1.22;
+                let font = if k > 1 {
+                    0.35 * font_pitch + 0.65 * font_width
+                } else {
+                    0.5 * font_pitch + 0.5 * font_width
+                }
+                    .clamp(font_base * 0.75, font_base * 1.5)
+                    .clamp(5.0, 40.0);
+                layout.blocks[bi].font_size_pt = Some(font);
+                layout.blocks[bi].bbox = new_bbox;
+                snapped.insert(bi);
+                if k == 1 {
+                    let seg_bbox = BBox {
+                        x0: first.x0, y0: first.y0,
+                        x1: first.x1, y1: first.y1,
+                    };
+                    if !layout.blocks[bi].text.trim_start()
+                            .starts_with(['\u{2022}', '\u{25cf}'])
+                        && segment_starts_with_bullet(img, first) {
+                        layout.blocks[bi].text = format!(
+                            "\u{25cf}{}", layout.blocks[bi].text.trim_start());
+                        notes.push(format!(
+                            "ink-snap: text {bi} printed bullet restored from source ink"));
+                    }
+                    if !layout.blocks[bi].bold
+                        && ink_density(img, seg_bbox) > 0.42 {
+                        layout.blocks[bi].bold = true;
+                        notes.push(format!(
+                            "ink-snap: text {bi} bold from ink density"));
+                    }
+                }
+                notes.push(format!(
+                    "ink-snap: text {bi} [{:.3},{:.3},{:.3},{:.3}] -> [{:.3},{:.3},{:.3},{:.3}] ({k} ink segment(s), font {font:.1}pt)",
+                    old.x0, old.y0, old.x1, old.y1,
+                    new_bbox.x0, new_bbox.y0, new_bbox.x1, new_bbox.y1));
+            }
+        }
+        // Colour after snapping, from the tight segment only.
+        // A snapped block whose ink is neutral dark loses any
+        // model colour (green captions, red body line); a
+        // dominant hue wins over the model claim (red
+        // headings the model left colourless or green).
+        for (bi, block) in layout.blocks.iter_mut().enumerate() {
+            if block.kind != BlockKind::Text || block.obscured { continue; }
+            if snapped.contains(&bi) {
+                // Exclude a leading printed bullet from the
+                // sample: its black disc dilutes the heading
+                // colour below the dominance threshold.
+                let mut sample_bbox = block.bbox;
+                if block.text.trim_start()
+                        .starts_with(['\u{2022}', '\u{25cf}']) {
+                    sample_bbox.x0 = (sample_bbox.x0
+                        + sample_bbox.height() * page_h_pt / page_w_pt * 1.15)
+                        .min(sample_bbox.x1 - 0.01);
+                }
+                if std::env::var("PT_SNAP_DEBUG").is_ok() {
+                    eprintln!("snap-debug colour {bi} sample [{:.3},{:.3},{:.3},{:.3}] -> {:?}",
+                        sample_bbox.x0, sample_bbox.y0,
+                        sample_bbox.x1, sample_bbox.y1,
+                        sample_text_colour(img, sample_bbox));
+                }
+                if let Some((colour, share)) =
+                    sample_text_colour(img, sample_bbox) {
+                    let differs = block.color.map(|c| {
+                        (c.0 - colour.0).abs() + (c.1 - colour.1).abs()
+                            + (c.2 - colour.2).abs() > 0.25
+                    }).unwrap_or(true);
+                    if differs {
+                        notes.push(format!(
+                            "ink-snap: text {bi} colour sampled from snapped ink ({:.0}% coloured ink)",
+                            share * 100.0));
+                    }
+                    block.color = Some(colour);
+                } else if ink_is_neutral_dark(img, sample_bbox)
+                    && block.color.is_some()
+                    && !is_near_white(block.color) {
+                    notes.push(format!(
+                        "ink-snap: text {bi} model colour cleared (snapped ink is neutral dark)"));
+                    block.color = None;
+                } else if is_near_white(block.color) {
+                    block.color = None;
+                }
+            } else if !block.from_panel_table {
+                // Unsnapped: sample only a tight bbox that does
+                // not overlap artwork/bars (border/artwork hues
+                // must not paint the text).
+                let overlaps_art = crop_boxes.iter().chain(bar_boxes.iter())
+                    .any(|cb| block.bbox.intersection_area(cb)
+                        > 0.10 * block.bbox.area().max(f32::EPSILON));
+                if block.bbox.height() <= 0.06 && !overlaps_art
+                    && block.text.chars().count() <= 80 {
+                    if let Some((colour, share)) =
+                        sample_text_colour(img, block.bbox) {
+                        if block.color.is_none()
+                            || is_near_white(block.color) {
+                            block.color = Some(colour);
+                            notes.push(format!(
+                                "ink-snap: text {bi} colour sampled from source ink ({:.0}% coloured ink)",
+                                share * 100.0));
+                        }
+                    } else if is_near_white(block.color) {
+                        block.color = None;
+                    }
+                } else if is_near_white(block.color) {
+                    block.color = None;
+                }
+            }
+        }
+        // Icons must not overlap captions: trim a crop edge
+        // that extends into a snapped text block below/above
+        // it (the caption area is white in the source).
+        let text_boxes: Vec<BBox> = layout.blocks.iter()
+            .filter(|b| b.kind == BlockKind::Text && !b.obscured)
+            .map(|b| b.bbox).collect();
+        for (bi, block) in layout.blocks.iter_mut().enumerate() {
+            if !block.kind.is_crop() || block.kind == BlockKind::Qr {
+                continue;
+            }
+            for t in &text_boxes {
+                let overlap_x = block.bbox.x1.min(t.x1)
+                    - block.bbox.x0.max(t.x0);
+                if overlap_x <= 0.02 { continue; }
+                let crop_cy = (block.bbox.y0 + block.bbox.y1) / 2.0;
+                let text_cy = (t.y0 + t.y1) / 2.0;
+                if text_cy > crop_cy && block.bbox.y1 > t.y0 + 0.004
+                    && block.bbox.y1 < t.y1 + 0.02 {
+                    let new_y1 = (t.y0 - 0.004).max(block.bbox.y0 + 0.02);
+                    if new_y1 < block.bbox.y1
+                        && new_y1 - block.bbox.y0
+                            > block.bbox.height() * 0.5 {
+                        notes.push(format!(
+                            "ink-snap: crop {bi} bottom trimmed {:.3} -> {new_y1:.3} (was overlapping caption)",
+                            block.bbox.y1));
+                        block.bbox.y1 = new_y1;
+                    }
+                } else if text_cy < crop_cy
+                    && block.bbox.y0 < t.y1 - 0.004
+                    && block.bbox.y0 > t.y0 - 0.02 {
+                    let new_y0 = (t.y1 + 0.004).min(block.bbox.y1 - 0.02);
+                    if new_y0 > block.bbox.y0
+                        && block.bbox.y1 - new_y0
+                            > block.bbox.height() * 0.5 {
+                        notes.push(format!(
+                            "ink-snap: crop {bi} top trimmed {:.3} -> {new_y0:.3} (was overlapping caption)",
+                            block.bbox.y0));
+                        block.bbox.y0 = new_y0;
+                    }
+                }
+            }
         }
     }
 
@@ -1626,214 +2797,8 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
         }
     }
 
-    // Text clusters with impossible pitch: consecutive text
-    // blocks in one column whose line pitch is far below their
-    // font size are on an invented grid. Reassign them, in
-    // order, to real dark-ink line bands in that column.
-    // Column split at the widest low-ink vertical gutter.
-    let gutter = {
-        // Widest near-empty vertical strip in the middle of the
-        // page by column ink projection.
-        let (w, h) = (img.width(), img.height());
-        let mut empty = vec![false; w as usize];
-        for x in 0..w {
-            let mut count = 0u32;
-            let mut y = 0;
-            while y < h {
-                if is_ink_any(img.get_pixel(x, y).0) { count += 1; }
-                y += 2;
-            }
-            empty[x as usize] = (count as f32) < h as f32 * 0.01;
-        }
-        let (mut best_mid, mut best_w) = (0.5f32, 0.0f32);
-        let mut x = (w as f32 * 0.2) as usize;
-        let x_end = (w as f32 * 0.8) as usize;
-        while x < x_end {
-            if !empty[x] { x += 1; continue; }
-            let start = x;
-            while x < x_end && empty[x] { x += 1; }
-            let width = (x - start) as f32 / w as f32;
-            if width > best_w {
-                best_w = width;
-                best_mid = (start + x) as f32 / 2.0 / w as f32;
-            }
-        }
-        if best_w > 0.015 { Some(best_mid) } else { None }
-    };
-    let columns: Vec<(f32, f32)> = match gutter {
-        Some(g) => vec![(0.0, g), (g, 1.0)],
-        None => vec![(0.0, 1.0)],
-    };
-    for &(xa, xb) in &columns {
-        // Text blocks whose centre sits in this column, in order.
-        let mut idx: Vec<usize> = layout.blocks.iter().enumerate()
-            .filter(|(_, b)| b.kind == BlockKind::Text && !b.obscured
-                && !b.from_panel_table
-                && !b.text.trim().is_empty())
-            .filter(|(_, b)| {
-                let cx = (b.bbox.x0 + b.bbox.x1) / 2.0;
-                cx >= xa && cx < xb
-            })
-            .map(|(i, _)| i).collect();
-        idx.sort_by(|&a, &b| layout.blocks[a].bbox.y0
-            .total_cmp(&layout.blocks[b].bbox.y0));
-        // Clusters of >=3 blocks with tight, uniform pitch.
-        let mut clusters: Vec<Vec<usize>> = Vec::new();
-        for &bi in &idx {
-            let join = clusters.last().and_then(|c: &Vec<usize>| c.last())
-                .map(|&prev| {
-                    let (a, b) = (&layout.blocks[prev], &layout.blocks[bi]);
-                    let pitch_pt = (b.bbox.y0 - a.bbox.y0) * page_h_pt;
-                    let font = b.font_size_pt.or(a.font_size_pt).unwrap_or(10.0);
-                    pitch_pt > 0.0 && pitch_pt < font * 1.05
-                        && (a.bbox.x0 - b.bbox.x0).abs() < 0.05
-                }).unwrap_or(false);
-            if join { clusters.last_mut().unwrap().push(bi); }
-            else { clusters.push(vec![bi]); }
-        }
-        for cluster in clusters.into_iter().filter(|c| c.len() >= 3) {
-            // Estimated printed lines per block: explicit breaks,
-            // else wrap estimate at the column text width.
-            let col_w_pt = (xb - xa) * page_w_pt;
-            let est_lines: Vec<usize> = cluster.iter().map(|&bi| {
-                let b = &layout.blocks[bi];
-                let explicit = b.text.lines().count();
-                if explicit > 1 { return explicit; }
-                let font = b.font_size_pt.unwrap_or(10.0);
-                let text_w = b.text.chars().count() as f32 * font * 0.48;
-                ((text_w / (col_w_pt * 0.86)).ceil() as usize).max(1)
-            }).collect();
-            let total_lines: usize = est_lines.iter().sum();
-            // Real text bands in this column.
-            let bands: Vec<Band> = row_bands(img, xa, xb, is_dark, 0.012, 0.0015)
-                .into_iter()
-                .filter(|b| {
-                    let h_pt = (b.y1 - b.y0) * page_h_pt;
-                    (4.0..=30.0).contains(&h_pt) && b.x1 - b.x0 > 0.03
-                }).collect();
-            if std::env::var("PT_SNAP_DEBUG").is_ok() {
-                eprintln!("snap-debug col [{xa:.3},{xb:.3}] cluster {cluster:?} est {est_lines:?} total {total_lines} bands {} {:?}",
-                    bands.len(), bands.iter().map(|b| (b.y0, b.y1)).collect::<Vec<_>>());
-            }
-            // Candidate bands: all text bands in the column
-            // except those inside a section bar. When the
-            // cluster is every text block in the column, it
-            // owns all of them (estimated wrap counts are too
-            // unreliable to choose a subsequence by); otherwise
-            // bands after the previous non-cluster text block.
-            let bar_ranges: Vec<(f32, f32)> = layout.blocks.iter()
-                .filter(|b| b.kind == BlockKind::SectionBar)
-                .map(|b| (b.bbox.y0, b.bbox.y1)).collect();
-            let cluster_set: std::collections::HashSet<usize> =
-                cluster.iter().copied().collect();
-            let prev_y = idx.iter()
-                .filter(|i| !cluster_set.contains(i))
-                .map(|&i| layout.blocks[i].bbox.y1)
-                .filter(|&y| y < layout.blocks[cluster[0]].bbox.y0 + 0.05)
-                .fold(0.0f32, f32::max);
-            let cand: Vec<&Band> = bands.iter()
-                .filter(|b| !bar_ranges.iter()
-                    .any(|&(y0, y1)| b.y0 >= y0 - 0.01 && b.y1 <= y1 + 0.01))
-                .filter(|b| prev_y == 0.0 || b.y0 > prev_y)
-                .collect();
-            // Distribute candidate bands: one per block, extras
-            // to the longest blocks (they wrapped to more lines).
-            let (sub_owned, lines_per_block): (Vec<Band>, Vec<usize>) =
-                if cand.len() >= cluster.len()
-                    && cand.len() <= cluster.len() * 2 + 4 {
-                    let mut lines = vec![1usize; cluster.len()];
-                    let mut extra = cand.len() - cluster.len();
-                    while extra > 0 {
-                        let pick = (0..cluster.len()).max_by_key(|&ci| {
-                            let chars = layout.blocks[cluster[ci]]
-                                .text.chars().count();
-                            chars / lines[ci]
-                        }).unwrap();
-                        lines[pick] += 1;
-                        extra -= 1;
-                    }
-                    (cand.iter().map(|b| Band {
-                        y0: b.y0, y1: b.y1, x0: b.x0, x1: b.x1,
-                    }).collect(), lines)
-                } else {
-                    if bands.len() < total_lines { continue; }
-                    let font = cluster.iter()
-                        .filter_map(|&bi| layout.blocks[bi].font_size_pt)
-                        .next().unwrap_or(10.0);
-                    let mut best: Option<(f32, usize)> = None;
-                    for start in 0..=(bands.len() - total_lines) {
-                        let sub = &bands[start..start + total_lines];
-                        let pitches: Vec<f32> = sub.windows(2)
-                            .map(|w| (w[1].y0 - w[0].y0) * page_h_pt).collect();
-                        if pitches.iter().any(|&p| p < font * 0.9 || p > font * 4.2) {
-                            continue;
-                        }
-                        let mean = pitches.iter().sum::<f32>()
-                            / pitches.len().max(1) as f32;
-                        let var = pitches.iter()
-                            .map(|p| (p - mean).powi(2)).sum::<f32>()
-                            / pitches.len().max(1) as f32;
-                        let band_h = sub.iter()
-                            .map(|b| (b.y1 - b.y0) * page_h_pt)
-                            .sum::<f32>() / sub.len() as f32;
-                        let score = (var.sqrt() / mean.max(1.0)).min(0.6)
-                            + ((band_h - font * 0.95).abs() / font) * 0.5;
-                        if best.map_or(true, |(bs, _)| score < bs) {
-                            best = Some((score, start));
-                        }
-                    }
-                    let Some((score, start)) = best else { continue };
-                    if score > 0.85 { continue; }
-                    (bands[start..start + total_lines].iter().map(|b| Band {
-                        y0: b.y0, y1: b.y1, x0: b.x0, x1: b.x1,
-                    }).collect(), est_lines.clone())
-                };
-            let total_lines = sub_owned.len();
-            let est_lines = lines_per_block;
-            let sub = &sub_owned[..];
-            let font = cluster.iter()
-                .filter_map(|&bi| layout.blocks[bi].font_size_pt)
-                .next().unwrap_or(10.0);
-            let mut li = 0usize;
-            for (ci, &bi) in cluster.iter().enumerate() {
-                let n = est_lines[ci];
-                let first = &sub[li];
-                let last = &sub[li + n - 1];
-                let pitch = if total_lines > 1 {
-                    (sub[1].y0 - sub[0].y0).max(0.01)
-                } else { (first.y1 - first.y0) * 1.3 };
-                let old = layout.blocks[bi].bbox;
-                let x0 = sub[li..li + n].iter().map(|b| b.x0)
-                    .fold(f32::MAX, f32::min);
-                let x1 = sub[li..li + n].iter().map(|b| b.x1)
-                    .fold(0.0f32, f32::max);
-                let (mut x0, mut x1) = (x0.max(0.002), x1.min(0.995));
-                for b in layout.blocks.iter() {
-                    if b.kind == BlockKind::Box
-                        && old.x0 > b.bbox.x0 - 0.1 && old.x1 < b.bbox.x1 + 0.1 {
-                        x0 = x0.max(b.bbox.x0 + 0.004);
-                        x1 = x1.min(b.bbox.x1 - 0.004);
-                    }
-                }
-                layout.blocks[bi].bbox = BBox {
-                    x0, x1,
-                    y0: (first.y0 - pitch * 0.18).max(0.0),
-                    y1: (last.y1 + pitch * 0.30).min(1.0),
-                };
-                // Font from real band height (cap+ascender ink
-                // is roughly 0.85em), bounded near the estimate.
-                let band_h_pt = (first.y1 - first.y0) * page_h_pt;
-                layout.blocks[bi].font_size_pt =
-                    Some((band_h_pt / 0.85).clamp(font * 0.75, font * 1.6));
-                notes.push(format!(
-                    "ink-snap: text {bi} [{:.3},{:.3},{:.3},{:.3}] -> [{:.3},{:.3},{:.3},{:.3}] (invented-grid pitch, {n} line(s))",
-                    old.x0, old.y0, old.x1, old.y1,
-                    layout.blocks[bi].bbox.x0, layout.blocks[bi].bbox.y0,
-                    layout.blocks[bi].bbox.x1, layout.blocks[bi].bbox.y1));
-                li += n;
-            }
-        }
-    }
+    // Nothing silently drops: unclaimed ink becomes a crop.
+    coverage_completion(layout, img, &mut notes);
     notes
 }
 
@@ -1904,6 +2869,118 @@ mod snap_tests {
         assert!((t1.y0 - t0.y0) * 397.0 > 10.0, "pitch {:?} {:?}", t0, t1);
         assert!(t0.x0 > 0.52 && t0.x0 < 0.58, "{t0:?}");
         assert!(l.blocks[5].font_size_pt.unwrap() > 10.0);
+    }
+
+    #[test]
+    fn bundle75_synthetic_no_panels_ribbon_grid_coverage() {
+        // Bundle 75e8298f shape: ribbon banners the model
+        // called flat bars, no panel box/table at all, fridge
+        // seal snapped to a sliver, invented text grid with
+        // wrong colours, heart off-page, one line omitted.
+        let mut img = RgbImage::from_pixel(1200, 800, Rgb([255, 255, 255]));
+        let green = Rgb([140, 190, 60]);
+        let black = Rgb([0, 0, 0]);
+        let red = Rgb([220, 60, 50]);
+        let pink = Rgb([240, 150, 190]);
+        let rect = |img: &mut RgbImage, x0: u32, y0: u32, x1: u32, y1: u32, c: Rgb<u8>| {
+            for y in y0..y1 { for x in x0..x1 { img.put_pixel(x, y, c); } }
+        };
+        // Ribbon banners: body + shorter tails both sides.
+        for (body0, body1) in [(100u32, 500u32), (700, 1100)] {
+            rect(&mut img, body0, 30, body1, 95, green);
+            rect(&mut img, body0 - 45, 48, body0, 77, green);
+            rect(&mut img, body1, 48, body1 + 45, 77, green);
+        }
+        // Panel borders (rounded-ish square corners here).
+        for (x0, x1) in [(40u32, 580u32), (630, 1160)] {
+            rect(&mut img, x0, 130, x1, 134, green);
+            rect(&mut img, x0, 766, x1, 770, green);
+            rect(&mut img, x0, 130, x0 + 4, 770, green);
+            rect(&mut img, x1 - 4, 130, x1, 770, green);
+        }
+        // Seals as broken rings (several components each).
+        for (x0, x1) in [(90u32, 230u32), (360, 500)] {
+            rect(&mut img, x0 + 15, 160, x1 - 15, 178, green);
+            rect(&mut img, x0 + 15, 282, x1 - 15, 300, green);
+            rect(&mut img, x0, 185, x0 + 18, 275, green);
+            rect(&mut img, x1 - 18, 185, x1, 275, green);
+            rect(&mut img, x0 + 55, 210, x1 - 55, 250, green);
+        }
+        let text_line = |img: &mut RgbImage, x0: u32, x1: u32,
+                         y: u32, c: Rgb<u8>| {
+            let mut x = x0;
+            while x < x1 {
+                rect(img, x, y, (x + 40).min(x1), y + 15, c);
+                x += 55;
+            }
+        };
+        text_line(&mut img, 90, 230, 330, black);      // caption
+        text_line(&mut img, 370, 490, 330, black);     // caption
+        text_line(&mut img, 60, 550, 600, black);      // prose
+        text_line(&mut img, 60, 550, 630, black);
+        text_line(&mut img, 700, 1050, 160, black);    // thank-you
+        rect(&mut img, 660, 198, 675, 217, black);     // bullet
+        text_line(&mut img, 685, 880, 200, red);       // red heading
+        text_line(&mut img, 660, 1120, 240, black);    // prose
+        text_line(&mut img, 660, 1120, 270, black);
+        text_line(&mut img, 660, 760, 620, black);     // support! (omitted)
+        text_line(&mut img, 660, 1000, 660, black);    // sign-off
+        rect(&mut img, 1050, 650, 1130, 720, pink);    // heart
+        let mut l = parse_layout(r##"{"blocks":[
+          {"kind":"section_bar","bbox":[0,35,596,130],"text":"Instructions for Use","fill":"#66cc66","color":"#ffffff"},
+          {"kind":"section_bar","bbox":[601,35,1000,130],"text":"EONJOE Product Warranty Card","fill":"#66cc66","color":"#ffffff"},
+          {"kind":"diagram","bbox":[100,195,240,335]},
+          {"kind":"diagram","bbox":[400,195,540,335]},
+          {"kind":"text","bbox":[100,435,540,455],"text":"Dishwasher safe","font_size_pt":12},
+          {"kind":"text","bbox":[400,435,540,455],"text":"Fridge safe","font_size_pt":12,"color":"#8bc34a"},
+          {"kind":"text","bbox":[100,735,540,755],"text":"To extend the lifespan of the glass jar, please avoid using it in sudden temperature changes.","font_size_pt":12},
+          {"kind":"text","bbox":[601,235,1000,255],"text":"Thank you for choosing EONJOE!","font_size_pt":12,"bold":true},
+          {"kind":"text","bbox":[601,275,1000,295],"text":"Important Notice:","font_size_pt":12,"color":"#8bc34a"},
+          {"kind":"text","bbox":[601,315,1000,335],"text":"Glass products are fragile, please handle with care.","font_size_pt":12},
+          {"kind":"text","bbox":[601,355,1000,375],"text":"If you receive damaged items, please contact us.","font_size_pt":12},
+          {"kind":"text","bbox":[601,835,1000,855],"text":"EONJOE Team/Sincere Greetings","font_size_pt":12,"color":"#8bc34a"},
+          {"kind":"image","bbox":[1000,835,1050,885]}
+        ]}"##).unwrap();
+        let mut notes = repair_layout_page(&mut l, 397.0);
+        notes.extend(snap_layout_to_ink(&mut l, &img, 596.0, 397.0));
+        notes.extend(repair_layout_page(&mut l, 397.0));
+        assert_eq!(l.count(BlockKind::Box), 2,
+            "panels synthesized from border lines: {notes:?}");
+        for b in l.blocks.iter().filter(|b| b.kind == BlockKind::SectionBar) {
+            assert_eq!(b.shape.as_deref(), Some("ribbon"), "ribbon tails: {notes:?}");
+            let f = b.fill.expect("fill sampled");
+            assert!(f.1 > 0.65 && f.0 < 0.65, "real fill, not bright guess: {f:?}");
+        }
+        let fridge = &l.blocks[3];
+        assert!(fridge.bbox.x0 < 0.33 && fridge.bbox.x1 > 0.40,
+            "fridge seal whole group, not sliver: {:?}", fridge.bbox);
+        let heading = l.blocks.iter()
+            .find(|b| b.text.contains("Important Notice")).unwrap();
+        assert!(heading.text.starts_with('\u{25cf}'), "bullet: {:?}", heading.text);
+        let hc = heading.color.expect("heading colour sampled");
+        assert!(hc.0 > 0.6 && hc.1 < 0.45, "red heading: {hc:?}");
+        assert!(heading.bbox.x0 > 0.52 && heading.bbox.x1 < 0.97,
+            "heading on ink: {:?}", heading.bbox);
+        let caption = l.blocks.iter().find(|b| b.text == "Fridge safe").unwrap();
+        assert!(caption.color.is_none(),
+            "caption neutral, model green cleared: {:?}", caption.color);
+        let thank = l.blocks.iter()
+            .find(|b| b.text.starts_with("Thank you")).unwrap();
+        assert!(thank.bbox.x1 < 0.97 && thank.font_size_pt.unwrap() > 9.0,
+            "right column inside panel at real size: {:?} {:?}",
+            thank.bbox, thank.font_size_pt);
+        assert!(l.blocks.iter().filter(|b| b.kind == BlockKind::Text)
+            .all(|b| b.bbox.x1 < 0.985), "no text to page edge: {notes:?}");
+        let heart = l.blocks.iter().filter(|b| b.kind.is_crop())
+            .find(|b| b.bbox.x0 > 0.82 && b.bbox.y0 > 0.75)
+            .expect("off-page heart rescued");
+        assert!(heart.bbox.x1 > 0.92, "heart: {:?}", heart.bbox);
+        let support = l.blocks.iter()
+            .filter(|b| b.kind == BlockKind::Diagram)
+            .find(|b| b.bbox.x0 > 0.52 && b.bbox.x0 < 0.62
+                && b.bbox.y0 > 0.72 && b.bbox.y0 < 0.84)
+            .expect("omitted line coverage crop");
+        assert!(support.bbox.width() < 0.16, "support crop: {:?}", support.bbox);
     }
 
     #[test]
@@ -2132,4 +3209,127 @@ mod snap_real {
             println!("wrote {out}");
         }
     }
+    /// Bundle 75e8298f replica (no panel box/table, flat bars,
+    /// invented text grid x601-1000 pitch 40, wrong colours,
+    /// off-page heart, missing "support!") against the real
+    /// source raster:
+    /// PT_SNAP_IMG=/tmp/bundle75/source-1.png cargo test snap_bundle75 -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn snap_bundle75_no_panels_invented_grid() {
+        let path = std::env::var("PT_SNAP_IMG").unwrap();
+        let img = image::open(&path).unwrap().to_rgb8();
+        let mut l = parse_layout(r##"{"blocks":[
+          {"kind":"section_bar","bbox":[0,35,596,130],"text":"Instructions for Use","fill":"#66cc66","color":"#ffffff"},
+          {"kind":"section_bar","bbox":[601,35,1000,130],"text":"EONJOE Product Warranty Card","fill":"#66cc66","color":"#ffffff"},
+          {"kind":"diagram","bbox":[100,195,240,335]},
+          {"kind":"diagram","bbox":[400,195,540,335]},
+          {"kind":"text","bbox":[100,435,540,455],"text":"Dishwasher safe","font_size_pt":12},
+          {"kind":"text","bbox":[400,435,540,455],"text":"Fridge safe","font_size_pt":12,"color":"#8bc34a"},
+          {"kind":"image","bbox":[100,495,240,635]},
+          {"kind":"image","bbox":[400,495,540,635]},
+          {"kind":"text","bbox":[100,675,540,695],"text":"Prohibit microwave heating","font_size_pt":12,"color":"#c62828"},
+          {"kind":"text","bbox":[400,675,540,695],"text":"Prohibition freezing","font_size_pt":12,"color":"#8bc34a"},
+          {"kind":"text","bbox":[100,735,540,755],"text":"To extend the lifespan of the glass jar, please avoid using it in sudden temperature changes.","font_size_pt":12},
+          {"kind":"text","bbox":[100,775,540,795],"text":"The optimal temperature range is 5°C to 80°C;","font_size_pt":12,"color":"#8bc34a"},
+          {"kind":"text","bbox":[100,815,540,835],"text":"otherwise, it may cause the jar to break.","font_size_pt":12},
+          {"kind":"text","bbox":[601,235,1000,255],"text":"Thank you for choosing EONJOE!","font_size_pt":12,"bold":true},
+          {"kind":"text","bbox":[601,275,1000,295],"text":"Important Notice:","font_size_pt":12,"color":"#8bc34a"},
+          {"kind":"text","bbox":[601,315,1000,335],"text":"Glass products are fragile, please handle with","font_size_pt":12},
+          {"kind":"text","bbox":[601,355,1000,375],"text":"care. If you receive damaged items or any","font_size_pt":12},
+          {"kind":"text","bbox":[601,395,1000,415],"text":"product defects caused by any reason, please","font_size_pt":12},
+          {"kind":"text","bbox":[601,435,1000,455],"text":"contact us through Amazon immediately.","font_size_pt":12},
+          {"kind":"text","bbox":[601,475,1000,495],"text":"We guarantee 100% satisfaction and will","font_size_pt":12},
+          {"kind":"text","bbox":[601,535,1000,555],"text":"provide you with a satisfactory solution.","font_size_pt":12},
+          {"kind":"text","bbox":[601,575,1000,595],"text":"Product replacement/refund policy:","font_size_pt":12,"color":"#8bc34a"},
+          {"kind":"text","bbox":[601,615,1000,635],"text":"If your product is intact but damaged within","font_size_pt":12,"color":"#e53935"},
+          {"kind":"text","bbox":[601,655,1000,675],"text":"six months of purchase,","font_size_pt":12},
+          {"kind":"text","bbox":[601,695,1000,715],"text":"You can still contact us for replacement or","font_size_pt":12},
+          {"kind":"text","bbox":[601,735,1000,755],"text":"refund.","font_size_pt":12},
+          {"kind":"text","bbox":[601,795,1000,815],"text":"Thank you for your understanding and","font_size_pt":12},
+          {"kind":"text","bbox":[601,835,1000,855],"text":"EONJOE Team/Sincere Greetings","font_size_pt":12,"color":"#8bc34a"},
+          {"kind":"image","bbox":[1000,835,1050,885]}
+        ]}"##).unwrap();
+        let mut notes = repair_layout_page(&mut l, 397.0);
+        notes.extend(snap_layout_to_ink(&mut l, &img, 596.0, 397.0));
+        notes.extend(repair_layout_page(&mut l, 397.0));
+        for n in &notes { println!("{n}"); }
+        for (i, b) in l.blocks.iter().enumerate() {
+            println!("{i} {} [{:.3},{:.3},{:.3},{:.3}] font {:?} color {:?} fill {:?} stroke {:?} shape {:?} bold {} {}",
+                b.kind.as_str(), b.bbox.x0, b.bbox.y0, b.bbox.x1, b.bbox.y1,
+                b.font_size_pt, b.color, b.fill, b.stroke, b.shape, b.bold,
+                b.text.chars().take(50).collect::<String>());
+        }
+        // Panels synthesized, ribbons detected with real fill.
+        assert_eq!(l.count(BlockKind::Box), 2, "panels synthesized: {notes:?}");
+        for b in l.blocks.iter().filter(|b| b.kind == BlockKind::SectionBar) {
+            assert_eq!(b.shape.as_deref(), Some("ribbon"), "ribbon: {:?}", b.bbox);
+            let f = b.fill.expect("fill sampled");
+            assert!(f.1 > f.0 && f.0 > 0.35, "real ribbon green, not bright guess: {f:?}");
+            assert!(b.bbox.x0 < 0.60 && b.bbox.x1 > b.bbox.x0 + 0.35);
+        }
+        // Fridge seal whole, not the narrow sliver.
+        let fridge = &l.blocks[3];
+        assert!(fridge.bbox.x0 < 0.33 && fridge.bbox.x1 > 0.40
+            && fridge.bbox.y1 > 0.36, "fridge seal group: {:?}", fridge.bbox);
+        // Right column on real ink, inside the panel, real font.
+        let thank = l.blocks.iter()
+            .find(|b| b.text.starts_with("Thank you for choosing")).unwrap();
+        assert!(thank.bbox.x0 > 0.55 && thank.bbox.x0 < 0.65
+            && thank.bbox.x1 < 0.97 && thank.bbox.y0 > 0.18
+            && thank.bbox.y0 < 0.25, "thank-you snapped: {:?}", thank.bbox);
+        assert!(thank.font_size_pt.unwrap() > 9.0, "font {:?}", thank.font_size_pt);
+        // Red headings red, captions/body neutral.
+        for name in ["Important Notice", "Product replacement"] {
+            let h = l.blocks.iter().find(|b| b.text.contains(name)).unwrap();
+            let c = h.color.expect("heading colour");
+            assert!(c.0 > 0.6 && c.1 < 0.45, "{name} red: {c:?}");
+            assert!(h.text.starts_with('\u{25cf}'), "{name} bullet: {:?}", h.text);
+        }
+        for name in ["Fridge safe", "Prohibit microwave", "Prohibition freezing",
+                     "The optimal temperature", "If your product is intact",
+                     "EONJOE Team"] {
+            let t = l.blocks.iter().find(|b| b.text.contains(name)).unwrap();
+            assert!(t.color.is_none(), "{name} neutral, got {:?}", t.color);
+        }
+        // Heart rescued from off-page; support! covered by crop.
+        let heart = l.blocks.iter()
+            .filter(|b| b.kind.is_crop())
+            .find(|b| b.bbox.x0 > 0.82 && b.bbox.y0 > 0.78)
+            .expect("heart artwork present");
+        assert!(heart.bbox.x1 > 0.93, "heart: {:?}", heart.bbox);
+        let support = l.blocks.iter()
+            .filter(|b| b.kind == BlockKind::Diagram)
+            .find(|b| b.bbox.x0 > 0.52 && b.bbox.x0 < 0.62
+                && b.bbox.y0 > 0.72 && b.bbox.y0 < 0.82)
+            .expect("support! coverage crop");
+        assert!(support.bbox.width() < 0.16, "support crop: {:?}", support.bbox);
+        // No text runs to the page edge; captions clear of icons.
+        for b in l.blocks.iter().filter(|b| b.kind == BlockKind::Text) {
+            assert!(b.bbox.x1 < 0.985, "text inside page: {:?}", b.bbox);
+        }
+        if let Ok(out) = std::env::var("PT_FIXED_OUT") {
+            let crops = crate::cleanup::prepare_crops_with(&img, &mut l, 0.04);
+            for (i, b) in l.blocks.iter().enumerate() {
+                println!("crop-check {i} {} [{:.3},{:.3},{:.3},{:.3}]",
+                    b.kind.as_str(), b.bbox.x0, b.bbox.y0, b.bbox.x1, b.bbox.y1);
+            }
+            let page = crate::cleanup::PreparedPage {
+                index: 0, width_pt: 596.0, height_pt: 397.0,
+                layout: l, crops,
+                source_mask: crate::render::InkMask {
+                    width: 1, height: 1, bits: vec![0],
+                    ink_fraction: 0.0, edge_ink_fraction: 0.0,
+                },
+                timings: crate::cleanup::PageTimings::default(),
+                geometry_notes: Vec::new(),
+                repair_notes: notes,
+            };
+            crate::rebuild::rebuild_pdf(
+                std::slice::from_ref(&page),
+                std::path::Path::new(&out), "PaperTrail fixed check").unwrap();
+            println!("wrote {out}");
+        }
+    }
+
 }

@@ -558,6 +558,42 @@ fn parse_gradient_stops(raw: &Option<Vec<serde_json::Value>>) -> Vec<GradientSto
     stops
 }
 
+/// Rescue a crop block whose bbox lies just off-page (the
+/// EONJOE heart at [1.0,0.835,1.05,0.885] was dropped at parse
+/// time, before ink-snap could look for the artwork). The box
+/// is re-anchored inside the nearest page edge at its reported
+/// size; ink-snap then moves it onto the real unclaimed
+/// artwork component, and coverage completion is the backstop.
+/// Only crop kinds with a modest overshoot are rescued — an
+/// off-page text block stays dropped.
+fn salvage_offpage_crop(v: &serde_json::Value) -> Option<BBox> {
+    let arr = v.as_array()?;
+    if arr.len() != 4 { return None; }
+    let mut c = [0f32; 4];
+    for (i, item) in arr.iter().enumerate() {
+        c[i] = item.as_f64()? as f32;
+        if !c[i].is_finite() { return None; }
+    }
+    if c.iter().fold(f32::MIN, |a, x| a.max(*x)) > 2.0 {
+        for x in &mut c {
+            if *x > 2.0 || *x < -2.0 { *x /= 1000.0; }
+        }
+    }
+    let (x0, x1) = (c[0].min(c[2]), c[0].max(c[2]));
+    let (y0, y1) = (c[1].min(c[3]), c[1].max(c[3]));
+    let (w, h) = (x1 - x0, y1 - y0);
+    if !(0.005..=0.45).contains(&w) || !(0.005..=0.45).contains(&h) {
+        return None;
+    }
+    let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+    if !(-0.20..=1.20).contains(&cx) || !(-0.20..=1.20).contains(&cy) {
+        return None;
+    }
+    let nx0 = cx.clamp(w / 2.0, 1.0 - w / 2.0) - w / 2.0;
+    let ny0 = cy.clamp(h / 2.0, 1.0 - h / 2.0) - h / 2.0;
+    Some(BBox { x0: nx0, y0: ny0, x1: nx0 + w, y1: ny0 + h })
+}
+
 /// Parse + validate one page of vision layout JSON. `content` is the
 /// raw model reply; markdown fences and leading prose are tolerated,
 /// anything structurally wrong is an error naming the block.
@@ -580,9 +616,23 @@ pub fn parse_layout_aspect(content: &str, aspect: Option<f32>) -> Result<PageLay
         let bbox = match parse_bbox_aspect(&rb.bbox, aspect) {
             Ok(b) => b,
             Err(e) => {
-                layout.warnings.push(format!(
-                    "block {i} ({}) dropped, page salvaged: {e}", kind.as_str()));
-                continue;
+                // Off-page artwork is rescued, not dropped:
+                // ink-snap searches unclaimed ink for it.
+                match if kind.is_crop() {
+                    salvage_offpage_crop(&rb.bbox)
+                } else { None } {
+                    Some(b) => {
+                        layout.warnings.push(format!(
+                            "block {i} ({}) bbox off-page; kept at page edge for ink rescue: {e}",
+                            kind.as_str()));
+                        b
+                    }
+                    None => {
+                        layout.warnings.push(format!(
+                            "block {i} ({}) dropped, page salvaged: {e}", kind.as_str()));
+                        continue;
+                    }
+                }
             }
         };
         let obscured = rb.obscured.unwrap_or(false);
@@ -998,6 +1048,22 @@ mod tests {
             r#"{"blocks":[{"kind":"box","bbox":[0.037,1.267,0.977,1.337]}]}"#,
             Some(11.0 / 8.5)).unwrap();
         assert!(l2.blocks[0].bbox.y1 <= 1.0 && l2.blocks[0].bbox.y0 > 0.9);
+    }
+
+    #[test]
+    fn offpage_crop_kept_for_ink_rescue_text_dropped() {
+        // EONJOE heart at [1.0,0.835,1.05,0.885]: dropped at
+        // parse time before ink-snap could search for it.
+        let l = parse_layout(
+            r#"{"blocks":[
+              {"kind":"image","bbox":[1000,835,1050,885]},
+              {"kind":"text","bbox":[1000,100,1200,150],"text":"offpage"}
+            ]}"#,
+        ).unwrap();
+        assert_eq!(l.blocks.len(), 1);
+        assert_eq!(l.blocks[0].kind, BlockKind::Image);
+        assert!(l.blocks[0].bbox.x1 <= 1.0 && l.blocks[0].bbox.x0 > 0.9);
+        assert!(l.warnings.iter().any(|w| w.contains("ink rescue")));
     }
 
     #[test]

@@ -301,41 +301,154 @@ pub fn prepare_crops_with(
     let text_boxes: Vec<crate::layout::BBox> = layout.blocks.iter()
         .filter(|b| b.kind == crate::layout::BlockKind::Text && !b.obscured)
         .map(|b| b.bbox).collect();
-    for block in layout.blocks.iter_mut() {
+    // Other crops a crop must not expand into (a coverage crop
+    // of arc text above an icon expanded down through the
+    // whole icon, duplicating it).
+    let crop_boxes: Vec<(usize, crate::layout::BBox)> = layout.blocks.iter()
+        .enumerate()
+        .filter(|(_, b)| b.kind.is_crop())
+        .map(|(i, b)| (i, b.bbox)).collect();
+    for (block_idx, block) in layout.blocks.iter_mut().enumerate() {
         if !block.kind.is_crop() {
             out.push(None);
             continue;
         }
-        let limit = if block.kind == BlockKind::Qr { 0.01 } else { 0.12 };
-        for _ in 0..4 {
-            let (x, y, w, h) = block.bbox.to_pixels(pw, ph);
-            let raw = crop_rgb(page, x, y, w, h);
-            if edge_ink_fraction(&raw) <= limit {
-                break;
+        // Per-edge expansion until a white margin: the old
+        // 4 steps of 1.5% on every side stopped with the
+        // fridge seal still cut in half (its snap had landed
+        // on a narrow component, so the real artwork lay
+        // >6% beyond the left edge while other edges were
+        // already clean and kept growing into captions).
+        // Each edge now expands on its own, in small steps,
+        // while ink touches that edge, up to 30% of the page
+        // per side — stopping at the page edge, at text, or
+        // at a long straight line (panel border / rule) in
+        // the strip being added, which is not artwork.
+        let is_ink = |p: [u8; 3]| {
+            luminance(p) < 205
+                || (*p.iter().max().unwrap() as i32
+                    - *p.iter().min().unwrap() as i32 > 45
+                    && luminance(p) < 238)
+        };
+        // Ink fraction along one bbox edge (0=left,1=top,
+        // 2=right,3=bottom), sampled just inside it.
+        let edge_frac = |bbox: crate::layout::BBox, edge: usize| -> f32 {
+            let (x, y, w, h) = bbox.to_pixels(pw, ph);
+            let (mut ink, mut total) = (0u32, 0u32);
+            match edge {
+                0 | 2 => {
+                    let ex = if edge == 0 { x } else { x + w - 1 };
+                    let mut yy = y;
+                    while yy < y + h {
+                        total += 1;
+                        if is_ink(page.get_pixel(ex, yy).0) { ink += 1; }
+                        yy += 2;
+                    }
+                }
+                _ => {
+                    let ey = if edge == 1 { y } else { y + h - 1 };
+                    let mut xx = x;
+                    while xx < x + w {
+                        total += 1;
+                        if is_ink(page.get_pixel(xx, ey).0) { ink += 1; }
+                        xx += 2;
+                    }
+                }
             }
-            let step_x = 0.015;
-            let step_y = 0.015 * pw as f32 / ph.max(1) as f32;
+            if total == 0 { 0.0 } else { ink as f32 / total as f32 }
+        };
+        // A strip about to be added contains a border/rule:
+        // a line parallel to the edge covering >85% of it.
+        let strip_has_border = |bbox: crate::layout::BBox, edge: usize,
+                                step: f32| -> bool {
+            let (x, y, w, h) = bbox.to_pixels(pw, ph);
+            let strip = ((step * pw as f32) as u32).max(1);
+            match edge {
+                0 | 2 => {
+                    let (sx0, sx1) = if edge == 0 {
+                        (x.saturating_sub(strip), x)
+                    } else {
+                        (x + w, (x + w + strip).min(pw))
+                    };
+                    // A panel border continues well past the
+                    // crop; an artwork wall ends with it.
+                    let ey0 = y.saturating_sub(h / 2);
+                    let ey1 = (y + h + h / 2).min(ph);
+                    (sx0..sx1).any(|cx| {
+                        let mut ink = 0u32;
+                        let mut yy = ey0;
+                        while yy < ey1 {
+                            if is_ink(page.get_pixel(cx, yy).0) { ink += 1; }
+                            yy += 2;
+                        }
+                        ink as f32 > ((ey1 - ey0) / 2) as f32 * 0.80
+                    })
+                }
+                _ => {
+                    let strip_y = ((step * ph as f32) as u32).max(1);
+                    let (sy0, sy1) = if edge == 1 {
+                        (y.saturating_sub(strip_y), y)
+                    } else {
+                        (y + h, (y + h + strip_y).min(ph))
+                    };
+                    let ex0 = x.saturating_sub(w / 2);
+                    let ex1 = (x + w + w / 2).min(pw);
+                    (sy0..sy1).any(|cy| {
+                        let mut ink = 0u32;
+                        let mut xx = ex0;
+                        while xx < ex1 {
+                            if is_ink(page.get_pixel(xx, cy).0) { ink += 1; }
+                            xx += 2;
+                        }
+                        ink as f32 > ((ex1 - ex0) / 2) as f32 * 0.80
+                    })
+                }
+            }
+        };
+        let (max_steps, edge_limit) = if block.kind == BlockKind::Qr {
+            (4, 0.01)
+        } else {
+            (40, 0.02)
+        };
+        let origin = block.bbox;
+        let mut expanded = [0.0f32; 4];
+        for _ in 0..max_steps {
+            let step_x = 0.0075;
+            let step_y = 0.0075 * pw as f32 / ph.max(1) as f32;
             let before = block.bbox;
             let hits_text = |candidate: crate::layout::BBox| {
                 text_boxes.iter().any(|t| {
                     candidate.intersection_area(t)
-                        > before.intersection_area(t) + 0.15 * t.area()
-                })
+                        > origin.intersection_area(t) + 0.15 * t.area()
+                }) || crop_boxes.iter()
+                    .filter(|(i, _)| *i != block_idx)
+                    .any(|(_, t)| {
+                        candidate.intersection_area(t)
+                            > origin.intersection_area(t) + 0.10 * t.area()
+                    })
             };
-            let mut candidate = before;
-            candidate.x0 = (candidate.x0 - step_x).max(0.0);
-            if !hits_text(candidate) { block.bbox.x0 = candidate.x0; }
-            candidate = block.bbox;
-            candidate.y0 = (candidate.y0 - step_y).max(0.0);
-            if !hits_text(candidate) { block.bbox.y0 = candidate.y0; }
-            candidate = block.bbox;
-            candidate.x1 = (candidate.x1 + step_x).min(1.0);
-            if !hits_text(candidate) { block.bbox.x1 = candidate.x1; }
-            candidate = block.bbox;
-            candidate.y1 = (candidate.y1 + step_y).min(1.0);
-            if !hits_text(candidate) { block.bbox.y1 = candidate.y1; }
+            for edge in 0..4 {
+                if expanded[edge] >= 0.30 { continue; }
+                if edge_frac(block.bbox, edge) <= edge_limit { continue; }
+                let step = if edge % 2 == 0 { step_x } else { step_y };
+                if block.kind != BlockKind::Qr
+                    && strip_has_border(block.bbox, edge, step) {
+                    continue;
+                }
+                let mut candidate = block.bbox;
+                match edge {
+                    0 => candidate.x0 = (candidate.x0 - step).max(0.0),
+                    1 => candidate.y0 = (candidate.y0 - step).max(0.0),
+                    2 => candidate.x1 = (candidate.x1 + step).min(1.0),
+                    _ => candidate.y1 = (candidate.y1 + step).min(1.0),
+                }
+                if candidate != block.bbox && !hits_text(candidate) {
+                    expanded[edge] += step;
+                    block.bbox = candidate;
+                }
+            }
             if block.bbox == before {
-                break; // already at the page edge
+                break;
             }
             let note = format!(
                 "{} crop expanded to recover edge ink (miscrop repair)",
@@ -352,7 +465,7 @@ pub fn prepare_crops_with(
             // Ink still on the edge at the page boundary: pad a
             // white quiet zone so the code can scan. The bbox is
             // unchanged; rebuild scales the padded crop into it.
-            let (rgb, cw, ch) = if edge > limit {
+            let (rgb, cw, ch) = if edge > 0.01 {
                 let pad = (w.min(h) / 12).max(8);
                 let mut padded =
                     RgbImage::from_pixel(w + pad * 2, h + pad * 2, image::Rgb([255, 255, 255]));
@@ -474,6 +587,36 @@ mod tests {
         assert!(layout.blocks[0].bbox.x0 < 0.3, "bbox expanded");
         assert!(crops[0].as_ref().unwrap().width > 80);
         assert!(!layout.warnings.is_empty());
+    }
+
+    #[test]
+    fn miscrop_expansion_is_per_edge_until_white_margin() {
+        // Fridge-seal shape: artwork extends far past the
+        // left edge only; the old uniform 4x1.5% expansion
+        // stopped with it still cut and grew clean edges.
+        let mut page = RgbImage::from_pixel(400, 200, image::Rgb([255, 255, 255]));
+        // Seal ring outline x40..180, y40..160.
+        for x in 40..180 {
+            for t in 0..4 {
+                page.put_pixel(x, 40 + t, image::Rgb([120, 180, 40]));
+                page.put_pixel(x, 156 + t, image::Rgb([120, 180, 40]));
+            }
+        }
+        for y in 40..160 {
+            for t in 0..4 {
+                page.put_pixel(40 + t, y, image::Rgb([120, 180, 40]));
+                page.put_pixel(176 + t, y, image::Rgb([120, 180, 40]));
+            }
+        }
+        // Model bbox cuts the seal at x=140 (0.35), clean right.
+        let mut layout = parse_layout(
+            r#"{"blocks":[{"kind":"diagram","bbox":[350,150,500,850]}]}"#,
+        )
+        .unwrap();
+        let _crops = prepare_crops(&page, &mut layout);
+        let b = layout.blocks[0].bbox;
+        assert!(b.x0 < 0.11, "left edge recovered to white margin: {b:?}");
+        assert!(b.x1 < 0.54, "clean right edge barely grew: {b:?}");
     }
 
     #[test]

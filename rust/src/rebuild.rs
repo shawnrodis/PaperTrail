@@ -224,7 +224,11 @@ fn fit_line(natural_w: f32, width: f32, font_size: f32) -> (f32, f32, f32) {
         font *= factor;
         natural *= factor;
     }
-    let scale = (width / natural * 100.0).clamp(70.0, 115.0);
+    // Tz stretch justifies a line to its box width, but never
+    // past it: a ribbon title at Tz 115 overflowed the bar
+    // edge when its natural width was already near the body.
+    let scale = (width / natural * 100.0).clamp(70.0, 115.0)
+        .min(width / natural * 100.0);
     (font, scale, natural * scale / 100.0)
 }
 
@@ -2111,6 +2115,10 @@ mod tests {
         assert_eq!(font, 12.0);
         assert!((70.0..=115.0).contains(&scale));
         assert!(drawn <= 100.5);
+        // Ribbon title near body width: Tz stretch must not
+        // push the drawn line past the box edge.
+        let (_, scale, drawn) = fit_line(230.0, 234.0, 17.0);
+        assert!(drawn <= 234.5, "drawn {drawn} scale {scale}");
         // Narrow line: stretch capped at Tz 115.
         let (_, scale, _) = fit_line(50.0, 100.0, 12.0);
         assert_eq!(scale, 115.0);
