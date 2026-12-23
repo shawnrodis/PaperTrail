@@ -44,8 +44,11 @@ impl VisionClient {
         })
     }
 
+    /// Returns (reply, truncated): truncated = Ollama stopped
+    /// at the token limit (done_reason=length), so the layout
+    /// is missing whatever came after the cut.
     fn chat_with(&self, prompt: &str, png: &[u8], num_ctx: u32, num_predict: u32)
-        -> Result<String, String> {
+        -> Result<(String, bool), String> {
         let body = serde_json::json!({
             "model": self.model,
             "stream": false,
@@ -102,16 +105,16 @@ impl VisionClient {
                 .unwrap_or("no error detail");
             return Err(format!("Ollama vision request failed: HTTP {status}: {msg}"));
         }
-        if let Some(reason) = v.get("done_reason").and_then(|r| r.as_str()) {
-            if reason != "stop" {
-                crate::progress::log_line(format!(
-                    "vision: done_reason={reason} (reply may be truncated)"));
-            }
+        let truncated = v.get("done_reason").and_then(|r| r.as_str())
+            == Some("length");
+        if truncated {
+            crate::progress::log_line(
+                "vision: done_reason=length (reply truncated at token limit)".into());
         }
         v.get("message")
             .and_then(|m| m.get("content"))
             .and_then(|c| c.as_str())
-            .map(|s| s.to_string())
+            .map(|s| (s.to_string(), truncated))
             .ok_or_else(|| "Ollama vision reply had no message content".to_string())
     }
 
@@ -136,11 +139,16 @@ impl VisionClient {
     fn chat_resilient(&self, page: u32, prompt: &str, png: &[u8])
         -> Result<(String, Vec<String>), String> {
         // (max image dimension, num_ctx, num_predict); None = as-is.
+        // Context never shrinks: a dense page's prompt+image is
+        // ~9500 tokens, so the old 8192/4096 rungs failed with
+        // HTTP 400 "exceeds the available context size" and the
+        // ladder gave up (bundle d0875a72 page 3 retry). Only
+        // the image (and finally predict) gets smaller.
         const LADDER: &[(Option<u32>, u32, u32)] = &[
             (None, 16384, 6144),
-            (Some(2048), 8192, 4096),
-            (Some(1536), 8192, 4096),
-            (Some(1152), 4096, 3072),
+            (Some(2048), 16384, 6144),
+            (Some(1536), 16384, 6144),
+            (Some(1152), 16384, 4096),
         ];
         let mut notes = Vec::new();
         let mut last_err = String::new();
@@ -169,7 +177,40 @@ impl VisionClient {
                 None => std::borrow::Cow::Borrowed(png),
             };
             match self.chat_with(prompt, &image, ctx, predict) {
-                Ok(reply) => {
+                Ok((reply, truncated)) => {
+                    // Truncated reply = later columns/sections
+                    // never transcribed (Soft-Tex p3: 60 line
+                    // blocks hit the cap, Spanish/French lost).
+                    // One compact re-ask with more room; keep
+                    // whichever reply is longer.
+                    let reply = if truncated {
+                        let compact = format!(
+                            "{prompt}\n\nIMPORTANT: your previous reply was cut off at the token limit. Reply COMPACTLY: one block per paragraph/section (NEVER one block per line), only kind, bbox and text per block, omit every optional field. Cover EVERY column/section of the page.");
+                        let small = downscale_png(png, 1400)
+                            .unwrap_or_else(|_| png.to_vec());
+                        crate::progress::log_line(format!(
+                            "vision page {page}: truncated reply ({} bytes), compact re-ask ctx=24576 predict=8192",
+                            reply.len()));
+                        match self.chat_with(&compact, &small, 24576, 8192) {
+                            Ok((again, again_trunc)) if again.len() > reply.len() => {
+                                notes.push(format!(
+                                    "vision reply truncated at token limit; compact re-ask recovered {} bytes{}",
+                                    again.len(),
+                                    if again_trunc { " (still truncated)" } else { "" }));
+                                again
+                            }
+                            Ok(_) => {
+                                notes.push(
+                                    "vision reply truncated at token limit; compact re-ask no better, truncated layout salvaged".into());
+                                reply
+                            }
+                            Err(e) => {
+                                notes.push(format!(
+                                    "vision reply truncated at token limit; compact re-ask failed ({e}), truncated layout salvaged"));
+                                reply
+                            }
+                        }
+                    } else { reply };
                     if attempt > 0 {
                         notes.push(format!(
                             "vision recovered on attempt {} after Ollama/GPU \
@@ -325,6 +366,8 @@ fn is_transient(err: &str) -> bool {
         || e.contains("reset")
         || e.contains("broken pipe")
         || e.contains("not json")
+        // Context-size 400: next rung's smaller image fits.
+        || e.contains("exceeds the available context")
 }
 
 /// Downscale a PNG so its longest side is at most `max_dim`,
@@ -355,6 +398,9 @@ mod tests {
         assert!(is_transient("Ollama vision request failed: connection reset"));
         assert!(!is_transient(
             "Ollama vision request failed: HTTP 404 Not Found: model not found"));
+        // Context-size 400 recovers on the smaller-image rung.
+        assert!(is_transient(
+            "Ollama vision request failed: HTTP 400 Bad Request: request (9448 tokens) exceeds the available context size (8192 tokens)"));
     }
 
     #[test]

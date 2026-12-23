@@ -269,6 +269,69 @@ fn dedupe_blocks(layout: &mut PageLayout, notes: &mut Vec<String>) {
             }
         }
     }
+    // Contained miniature duplicate: the model sometimes emits
+    // the real paragraph blocks AND one extra block holding a
+    // whole column's text again, which ink-snap squeezes into a
+    // gap at miniature size (bundle d0875a72 page 1). A long
+    // text block whose tokens are >=85% contained in the other
+    // text blocks, at far higher chars-per-area than them (or
+    // overlapping them), is that duplicate — drop it. A legit
+    // repeated long disclaimer in another column sits at normal
+    // density and does not overlap, so it survives.
+    {
+        let toks = |t: &str| -> Vec<String> {
+            norm_text(t).split_whitespace()
+                .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_string())
+                .filter(|w| !w.is_empty()).collect()
+        };
+        let densities: Vec<f32> = layout.blocks.iter().enumerate()
+            .filter(|(i, b)| !drop[*i] && b.kind == BlockKind::Text
+                && b.text.chars().count() >= 120)
+            .map(|(_, b)| b.text.chars().count() as f32
+                / b.bbox.area().max(f32::EPSILON)).collect();
+        let mut sorted = densities.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let median_density = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
+        for i in 0..layout.blocks.len() {
+            if drop[i] { continue; }
+            let victim = &layout.blocks[i];
+            if victim.kind != BlockKind::Text || victim.obscured
+                || victim.text.chars().count() < 240 { continue; }
+            let vt = toks(&victim.text);
+            if vt.len() < 40 { continue; }
+            let mut pool: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+            let mut contributors = 0usize;
+            let mut overlap_frac = 0.0f32;
+            for (j, b) in layout.blocks.iter().enumerate() {
+                if j == i || drop[j] || b.kind != BlockKind::Text
+                    || b.text.trim().is_empty() { continue; }
+                let bt = toks(&b.text);
+                if bt.iter().any(|t| vt.contains(t)) { contributors += 1; }
+                for t in bt { *pool.entry(t).or_default() += 1; }
+                overlap_frac += victim.bbox.intersection_area(&b.bbox)
+                    / victim.bbox.area().max(f32::EPSILON);
+            }
+            if contributors < 2 { continue; }
+            let mut matched = 0usize;
+            for t in &vt {
+                if let Some(n) = pool.get_mut(t) {
+                    if *n > 0 { *n -= 1; matched += 1; }
+                }
+            }
+            let contained = matched as f32 / vt.len() as f32;
+            let density = victim.text.chars().count() as f32
+                / victim.bbox.area().max(f32::EPSILON);
+            if contained >= 0.85
+                && (overlap_frac > 0.20
+                    || (median_density > 0.0 && density > median_density * 2.5)) {
+                drop[i] = true;
+                notes.push(format!(
+                    "auto-repair: dropped contained miniature duplicate text block {i} ({:.0}% of its text already in other blocks)",
+                    contained * 100.0));
+            }
+        }
+    }
     if drop.iter().any(|d| *d) {
         let mut idx = 0;
         layout.blocks.retain(|_| {
@@ -597,6 +660,27 @@ mod tests {
         let notes = repair_layout_page(&mut l, 792.0);
         assert!(l.blocks[0].text.is_empty(), "{notes:?}");
         assert_eq!(l.blocks[1].text, "Figure 1: panel");
+    }
+
+
+    #[test]
+    fn contained_miniature_duplicate_dropped_legit_repeat_kept() {
+        // Bundle d0875a72 p1: real paragraphs plus one extra
+        // block repeating the whole column, squeezed miniature.
+        let para_a = "The warranty covers manufacturing defects present before first use and any abnormal deterioration of the internal core component including feather fibre foam and the cover material itself.";
+        let para_b = "If a warranty problem occurs our customer service department is here to assist you simply call the toll free number during business hours with your original receipt and proof of purchase ready.";
+        let json = format!(r#"{{"blocks":[
+          {{"kind":"text","bbox":[20,100,320,300],"text":"{para_a}"}},
+          {{"kind":"text","bbox":[20,320,320,520],"text":"{para_b}"}},
+          {{"kind":"text","bbox":[20,540,320,580],"text":"{para_a} {para_b}"}},
+          {{"kind":"text","bbox":[680,100,980,300],"text":"{para_a}"}}
+        ]}}"#);
+        let mut l = parse_layout(&json).unwrap();
+        let notes = repair_layout_page(&mut l, 792.0);
+        // Miniature contained copy dropped; the same-size
+        // repeat in the other column (legit) survives.
+        assert_eq!(l.blocks.len(), 3, "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("miniature duplicate")), "{notes:?}");
     }
 
     #[test]
@@ -1694,7 +1778,42 @@ fn coverage_completion(layout: &mut PageLayout, img: &RgbImage,
     for (bbox, count) in groups.into_values() {
         if count < 50 { continue; }
         if bbox.width() < 0.018 && bbox.height() < 0.018 { continue; }
-        if bbox.area() > 0.30 { continue; }
+        if bbox.area() > 0.30 {
+            // A whole missing column merges with its neighbours
+            // (bars/dividers) into one huge group; skipping it
+            // dropped the Spanish/French columns entirely when
+            // vision truncated (bundle d0875a72 page 3). Split
+            // by detected columns (else thirds) and crop each
+            // slice that still holds unclaimed ink; the
+            // covered-fraction check below rejects slices that
+            // duplicate native blocks.
+            let slices: Vec<BBox> = match column_regions(img, layout) {
+                Some(cols) => cols,
+                None => (0..3).map(|i| BBox {
+                    x0: i as f32 / 3.0, y0: 0.0,
+                    x1: (i + 1) as f32 / 3.0, y1: 1.0 }).collect(),
+            };
+            for col in slices {
+                let tile = BBox {
+                    x0: bbox.x0.max(col.x0), y0: bbox.y0,
+                    x1: bbox.x1.min(col.x1), y1: bbox.y1 };
+                if tile.width() < 0.05 || tile.height() < 0.05 { continue; }
+                let (tx0, ty0) = ((tile.x0 * gw as f32) as u32,
+                                  (tile.y0 * gh as f32) as u32);
+                let (tx1, ty1) = (((tile.x1 * gw as f32).ceil() as u32).min(gw),
+                                  ((tile.y1 * gh as f32).ceil() as u32).min(gh));
+                let mut tile_ink = 0usize;
+                for gy in ty0..ty1 {
+                    for gx in tx0..tx1 {
+                        if mask[(gy * gw + gx) as usize] { tile_ink += 1; }
+                    }
+                }
+                if tile_ink >= 50 {
+                    additions.push((tile_ink, tile));
+                }
+            }
+            continue;
+        }
         let density = count as f32
             / (bbox.width() * gw as f32 * bbox.height() * gh as f32).max(1.0);
         if density < 0.06 { continue; }
@@ -1729,7 +1848,7 @@ fn coverage_completion(layout: &mut PageLayout, img: &RgbImage,
     let existing_boxes: Vec<BBox> = layout.blocks.iter()
         .filter(|b| b.kind != BlockKind::Box)
         .map(|b| b.bbox).collect();
-    for (count, bbox) in additions.into_iter().take(10) {
+    for (count, bbox) in additions.into_iter().take(14) {
         // A coverage bbox mostly covered by existing blocks
         // would duplicate content already drawn (miniature
         // duplicate text columns); the unclaimed ink inside
@@ -3962,5 +4081,38 @@ mod snap_real {
         let groups = text_column_groups(&l, &idx);
         assert_eq!(groups, vec![vec![0, 1], vec![2, 3], vec![4, 5]]);
         assert!(regions_from_boundaries(&[0.05]).is_none());
+    }
+
+    #[test]
+    fn missing_columns_become_coverage_crops() {
+        // Bundle d0875a72 p3: vision truncated after the first
+        // column; the other columns' ink merged into one group
+        // over the 30% area cap and was skipped, leaving them
+        // blank. They must return as coverage crops.
+        let mut img = RgbImage::from_pixel(1200, 1600, image::Rgb([255, 255, 255]));
+        let black = image::Rgb([0, 0, 0]);
+        for x in [395u32, 795] {
+            for y in 80..1520 { img.put_pixel(x, y, black); img.put_pixel(x + 1, y, black); }
+        }
+        for col in 0..3u32 {
+            for i in 0..40u32 {
+                for y in (100 + i * 34)..(114 + i * 34) {
+                    for x in (20 + col * 400)..(380 + col * 400) {
+                        img.put_pixel(x, y, black);
+                    }
+                }
+            }
+        }
+        // Only the middle column transcribed.
+        let mut l = parse_layout(r#"{"blocks":[
+          {"kind":"text","bbox":[340,60,660,940],"text":"middle column text"}
+        ]}"#).unwrap();
+        let notes = snap_layout_to_ink(&mut l, &img, 598.0, 790.0);
+        let crops: Vec<_> = l.blocks.iter()
+            .filter(|b| b.kind == BlockKind::Diagram).collect();
+        assert!(crops.iter().any(|b| b.bbox.x0 < 0.1 && b.bbox.x1 < 0.4),
+            "left column crop: {crops:?} {notes:?}");
+        assert!(crops.iter().any(|b| b.bbox.x0 > 0.6),
+            "right column crop: {crops:?} {notes:?}");
     }
 }

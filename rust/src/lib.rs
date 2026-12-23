@@ -1174,9 +1174,16 @@ fn retry_page(
             let text = lopdf::Document::load(path).ok()
                 .and_then(|d| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.extract_text(&[(idx+1) as u32]).unwrap_or_default())).ok())
                 .unwrap_or_default();
-            Some(verify::verify_page(&prepared, &mask, &text).score())
+            // Ink-only score: both pages judged against the
+            // source ink, never against the retry's own layout
+            // text (a truncated retry layout made the fuller
+            // first attempt score worse and got spliced over).
+            Some(verify::verify_page(&prepared, &mask, &text).ink_score())
         };
         if let (Some(new_score), Some(old_score)) = (score_of(&tmp_path, 0), score_of(out_path, page)) {
+            progress::log_line(format!(
+                "retry/splice: page {} ink score new {new_score:.1} vs old {old_score:.1}",
+                page + 1));
             if new_score > old_score {
                 let _ = std::fs::remove_file(&tmp_path);
                 return fail(format!("retry verification worse (score {new_score:.1} vs {old_score:.1}); first attempt kept"));

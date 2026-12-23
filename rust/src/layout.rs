@@ -1019,7 +1019,10 @@ pub fn vision_prompt_preset(
          regular grid of your own.\n\
          Kinds:\n\
          - text: a paragraph, heading, caption, label, or list. One block per \
-         paragraph/column; keep line breaks as \\n inside \"text\". Copy the text \
+         paragraph/section, NEVER one block per printed line — a dense page \
+         is at most ~40 blocks total, and per-line blocks run out of reply \
+         space before the last columns are transcribed. Keep line breaks as \
+         \\n inside \"text\". Copy the text \
          EXACTLY as printed, every word, number, and punctuation mark; do not \
          correct, translate, or summarise. Add \"font_size_pt\" (estimated print \
          size in points), \"bold\", \"italic\", \"align\" (left/center/right), \

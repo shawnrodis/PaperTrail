@@ -144,13 +144,22 @@ impl PageVerification {
     /// Garbage-page gate: verification this bad must auto-retry
     /// the page with flag context, never ship silently.
     pub fn score(&self) -> f32 {
-        self.ink_grid_mae * 100.0 + self.missing_ink_cells as f32
-            + self.extra_ink_cells as f32 * 1.0
+        self.ink_score()
             + (1.0 - self.text_token_recall) * 50.0
             + self.overlaps.len() as f32 * 25.0
+    }
+    /// Layout-independent part of the score: ink placement only.
+    /// Retry-vs-original comparison MUST use this — scoring the
+    /// old page against the retry's own layout text penalises
+    /// the old page for not matching a truncated retry layout,
+    /// which let a mostly-blank retry page win and splice over
+    /// a fuller first attempt (bundle d0875a72 page 2).
+    pub fn ink_score(&self) -> f32 {
+        self.ink_grid_mae * 100.0 + self.missing_ink_cells as f32
+            + self.extra_ink_cells as f32 * 1.0
             + if self.ink_ratio > 0.0 {
                 self.ink_ratio.ln().abs() * 20.0
-            } else { 0.0 }
+            } else { 40.0 }
     }
     pub fn needs_retry(&self) -> Option<String> {
         // A blank scan rebuilt blank is correct, not a failure:
@@ -404,6 +413,21 @@ mod tests {
         assert!(v.missing_ink_cells > 24);
         assert!(v.text_token_recall < 0.92);
         assert!(!v.warnings.is_empty());
+    }
+
+    #[test]
+    fn ink_score_rejects_blank_retry_over_fuller_attempt() {
+        // Bundle d0875a72 p2: first attempt ink_ratio 0.40,
+        // MAE 0.204, 113 missing; blank-ish retry must score
+        // worse on ink alone, whatever its layout text says.
+        let first = PageVerification {
+            ink_grid_mae: 0.204, missing_ink_cells: 113,
+            ink_ratio: 0.40, ..Default::default() };
+        let blank_retry = PageVerification {
+            ink_grid_mae: 0.15, missing_ink_cells: 190,
+            ink_ratio: 0.12, ..Default::default() };
+        assert!(blank_retry.ink_score() > first.ink_score(),
+            "{} vs {}", blank_retry.ink_score(), first.ink_score());
     }
 
     #[test]
