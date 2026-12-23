@@ -288,7 +288,25 @@ fn draw_line(
     let natural_w = fonts.width_em(&shaped, style.typeface, style.bold, style.italic)
         * font_size
         + spacing * shaped.chars().count().saturating_sub(1) as f32;
-    let (font_size, scale, drawn_w) = fit_line(natural_w, width, font_size);
+    let (mut font_size, mut scale, mut drawn_w) = fit_line(natural_w, width, font_size);
+    // Justified body text (EONJOE bundle: source flush to both
+    // column edges, output ragged): stretch the WORD GAPS to
+    // the box width instead of Tz-stretching glyphs. Tw does
+    // not apply to subsetted external fonts, so words are
+    // positioned explicitly below. Last line of a paragraph
+    // is passed as Left by the caller, as printed.
+    let justify_extra = if align == Align::Justify
+        && natural_w < width && natural_w > width * 0.55
+        && !is_rtl_text(&clean) {
+        let spaces = clean.matches(' ').count();
+        if spaces > 0 {
+            scale = scale.min(100.0);
+            let extra = ((width - natural_w * scale / 100.0)
+                / spaces as f32).clamp(0.0, font_size * 0.6);
+            drawn_w = natural_w * scale / 100.0 + extra * spaces as f32;
+            extra
+        } else { 0.0 }
+    } else { 0.0 };
     let theta = style.rotation_deg.to_radians();
     // Direction of travel and "up" in page coords (y up, rotation
     // clockwise as seen on the page).
@@ -298,6 +316,7 @@ fn draw_line(
         Align::Left => 0.0,
         Align::Center => ((width - drawn_w) / 2.0).max(0.0),
         Align::Right => (width - drawn_w).max(0.0),
+        Align::Justify => 0.0,
     };
     let start = (
         origin.0 + dir.0 * align_offset,
@@ -310,9 +329,23 @@ fn draw_line(
         layer.set_character_spacing(spacing);
     }
     let mut advance = 0.0f32;
-    for (run, file, synth_bold, synth_italic) in
-        fonts.runs(&shaped, style.typeface, style.bold, style.italic)
-    {
+    // Segments: whole line normally; word+space pieces with a
+    // justification gap after each when justified.
+    let segments: Vec<(String, f32)> = if justify_extra > 0.0 {
+        let words: Vec<&str> = clean.split(' ').filter(|w| !w.is_empty()).collect();
+        let n = words.len();
+        words.into_iter().enumerate().map(|(i, w)| {
+            if i + 1 < n { (format!("{w} "), justify_extra) }
+            else { (w.to_string(), 0.0) }
+        }).collect()
+    } else {
+        vec![(shaped.clone(), 0.0)]
+    };
+    for (segment, gap_after) in &segments {
+      let seg_shaped = shape_line(segment);
+      for (run, file, synth_bold, synth_italic) in
+        fonts.runs(&seg_shaped, style.typeface, style.bold, style.italic)
+      {
         let font = fonts.reference(file);
         let run_w = fonts.width_em(&run, style.typeface, style.bold, style.italic)
             * font_size
@@ -340,6 +373,8 @@ fn draw_line(
             layer.set_text_rendering_mode(TextRenderingMode::Fill);
         }
         advance += run_w;
+      }
+      advance += gap_after;
     }
     layer.end_text_section();
     // Underline / strikethrough along the line direction.
@@ -532,8 +567,8 @@ fn draw_text_block(
         };
         if let Some((bullet, rest)) = bullet_split {
             let bullet_text = bullet.to_string();
-            let disc = font_size * 0.58;
-            let bullet_w = disc + font_size * 0.30;
+            let disc = font_size * 0.72;
+            let bullet_w = disc + font_size * 0.16;
             let mut bullet_style = LineStyle::from_block(block, BLACK);
             bullet_style.color = BLACK;
             // Glyph first (keeps the bullet selectable), disc
@@ -555,8 +590,12 @@ fn draw_text_block(
                       (line_len - bullet_w).max(1.0),
                       font_size, &style, Align::Left);
         } else {
+            // Justified paragraphs: every line but the last is
+            // flush both edges; the last line stays left.
+            let line_align = if align == Align::Justify
+                && i + 1 >= lines.len() { Align::Left } else { align };
             draw_line(
-                layer, fonts, line, origin, line_len, font_size, &style, align,
+                layer, fonts, line, origin, line_len, font_size, &style, line_align,
             );
         }
     }
@@ -2124,6 +2163,30 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn justified_paragraph_extracts_with_spaces() {
+        // EONJOE bundle ea7b1e9f: source body justified flush
+        // to both edges, output ragged. Word-gap justification
+        // must keep every word selectable with spaces.
+        let page = prepared(
+            r##"{"blocks":[
+              {"kind":"text","bbox":[80,80,920,300],
+               "text":"We guarantee one hundred percent satisfaction and will provide you with a satisfactory solution for every single item purchased",
+               "font_size_pt":12,"align":"justify"}
+            ]}"##,
+        );
+        assert_eq!(page.layout.blocks[0].align, Align::Justify);
+        let dir = std::env::temp_dir().join("papertrail-justify-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("out.pdf");
+        rebuild_pdf(std::slice::from_ref(&page), &out, "t").unwrap();
+        let text = lopdf::Document::load(&out).unwrap()
+            .extract_text(&[1]).unwrap();
+        for w in ["guarantee", "satisfaction", "satisfactory", "purchased"] {
+            assert!(text.contains(w), "missing {w}: {text:?}");
+        }
+    }
 
     #[test]
     fn line_fitting_never_extreme_squeeze() {

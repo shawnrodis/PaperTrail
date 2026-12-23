@@ -898,6 +898,10 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
     let _ = std::fs::remove_dir_all(&checkpoint_dir);
     if let Some(tmp) = &source_copy { let _ = std::fs::remove_file(tmp); }
     report.ok = true;
+    // Detach from source/output files before returning: no
+    // Pdfium document may stay open in this process (Windows
+    // locked the output PDF after conversion otherwise).
+    render::release_cached_documents();
     report
 }
 
@@ -1004,7 +1008,11 @@ fn render_page_png(path: &str, page: usize, dpi: f32) -> RenderPageReport {
         ));
     };
     let dpi = dpi.clamp(36.0, 300.0);
-    match render::render_page(Path::new(path), page, size.width_pt, size.height_pt, dpi)
+    let rendered = render::render_page(Path::new(path), page, size.width_pt, size.height_pt, dpi);
+    // Review renders run on a long-lived thread; detach from
+    // the PDF so Explorer can move/delete it right away.
+    render::release_cached_documents();
+    match rendered
         .and_then(|img| {
             let (w, h) = (img.width(), img.height());
             render::encode_png(&img).map(|png| (w, h, png))

@@ -109,6 +109,7 @@ pub enum Align {
     Left,
     Center,
     Right,
+    Justify,
 }
 
 /// One colour stop of a gradient (offset 0..=1 along the axis,
@@ -701,6 +702,7 @@ pub fn parse_layout_aspect(content: &str, aspect: Option<f32>) -> Result<PageLay
             align: match rb.align.as_deref().map(|a| a.trim().to_ascii_lowercase()) {
                 Some(a) if a == "center" || a == "centre" => Align::Center,
                 Some(a) if a == "right" => Align::Right,
+                Some(a) if a == "justify" || a == "justified" => Align::Justify,
                 _ => Align::Left,
             },
             color: parse_color(&rb.color),

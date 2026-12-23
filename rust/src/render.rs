@@ -373,6 +373,16 @@ struct PdfiumInstance {
     doc: Option<(PathBuf, Handle, Handle, Box<[u8; 1024]>)>,
 }
 
+impl Drop for PdfiumInstance {
+    fn drop(&mut self) {
+        // Never leak an open document: on Windows the cached
+        // FPDF handle keeps the source/output PDF locked
+        // ("file is in use in papertrail_flutter") long after
+        // conversion finished.
+        self.close_doc();
+    }
+}
+
 impl PdfiumInstance {
     fn close_doc(&mut self) {
         if let Some((_, doc, form, _info)) = self.doc.take() {
@@ -424,6 +434,7 @@ impl PdfiumInstance {
         let (doc, form) = (*doc, *form);
         let page = unsafe { (self.load_page)(doc, index as c_int) };
         if page.is_null() {
+            self.close_doc();
             return Err(format!("could not load page {}", index + 1));
         }
         let px_w = ((width_pt / 72.0) * dpi).round().max(1.0) as c_int;
@@ -434,6 +445,7 @@ impl PdfiumInstance {
         let bitmap = unsafe { (self.bitmap_create)(px_w, px_h, 0) };
         if bitmap.is_null() {
             unsafe { (self.close_page)(page) };
+            self.close_doc();
             return Err(format!("Pdfium bitmap allocation failed on page {}", index + 1));
         }
         let result = (|| {
@@ -478,6 +490,14 @@ impl PdfiumInstance {
             (self.bitmap_destroy)(bitmap);
             (self.close_page)(page);
         }
+        // Detach from the file immediately. Caching the open
+        // document across renders kept source AND output PDFs
+        // locked on Windows after conversion/review (Explorer:
+        // "file is in use in papertrail_flutter"), because
+        // review renders run on a long-lived UI thread and
+        // worker thread-locals outlive the conversion. Reopening
+        // per page is milliseconds next to a 300 dpi render.
+        self.close_doc();
         result
     }
 }
@@ -586,6 +606,20 @@ fn render_page_parallel(
             Err(e) => Err(format!("setup: {e}")),
         }
     })
+}
+
+/// Close any document this thread's Pdfium instance still
+/// holds open. Renders already close after every page; this is
+/// the belt-and-braces detach callers make when a conversion /
+/// review render finishes so no PDF stays locked by the app.
+pub fn release_cached_documents() {
+    INSTANCE.with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut() {
+            if let Some(Ok(instance)) = slot.as_mut() {
+                instance.close_doc();
+            }
+        }
+    });
 }
 
 /// True when per-thread Pdfium copies are in use on this thread
