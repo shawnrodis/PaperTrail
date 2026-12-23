@@ -872,6 +872,7 @@ pub fn run_pipeline_preset(
                     let mut repairs = repair_layout_page(layout_ref, ph_pt);
                     repairs.extend(crate::repair::snap_layout_to_ink(
                         layout_ref, image_ref, pw_pt, ph_pt));
+                    repairs.extend(repair_layout_page(layout_ref, ph_pt));
                     let crops = prepare_crops_with(image_ref, layout_ref, preset.grey_wash_min_fraction());
                     (crops, repairs)
                 }));

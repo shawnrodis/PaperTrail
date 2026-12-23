@@ -143,6 +143,12 @@ pub fn text_recall(expected: &str, actual: &str) -> (f32, usize, Vec<String>) {
 impl PageVerification {
     /// Garbage-page gate: verification this bad must auto-retry
     /// the page with flag context, never ship silently.
+    pub fn score(&self) -> f32 {
+        self.ink_grid_mae * 100.0 + self.missing_ink_cells as f32
+            + self.extra_ink_cells as f32 * 0.5
+            + (1.0 - self.text_token_recall) * 50.0
+            + self.overlaps.len() as f32 * 10.0
+    }
     pub fn needs_retry(&self) -> Option<String> {
         if self.ink_grid_mae > 0.18 {
             return Some(format!("ink grid MAE {:.3} > 0.18", self.ink_grid_mae));

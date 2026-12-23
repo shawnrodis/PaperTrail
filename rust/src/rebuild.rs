@@ -331,36 +331,56 @@ fn draw_text_block(
     if block.obscured || block.text.trim().is_empty() {
         return;
     }
-    let r = rect_pt(&block.bbox, page_w, page_h);
-    let lines: Vec<&str> = block.text.lines().collect();
-    let n = lines.len().max(1) as f32;
+    let mut r = rect_pt(&block.bbox, page_w, page_h);
+    // Never draw text to the physical page edge: model bboxes
+    // often run to x=1.0, which overflowed the EONJOE card.
+    if block.kind == BlockKind::Text {
+        let inset = (page_w * 0.02).min(18.0);
+        if r.x + r.w > page_w - inset { r.w = (page_w - inset - r.x).max(10.0); }
+        if r.x < inset * 0.5 { r.w -= inset * 0.5 - r.x; r.x = inset * 0.5; }
+    }
     let rotated = block.rotation_deg.abs() > 0.5;
     let vertical = block.rotation_deg.to_radians().sin().abs() > 0.7;
-    let (line_len, stack_len) = if vertical {
-        (r.h, r.w)
-    } else {
-        (r.w, r.h)
+    let (line_len, stack_len) = if vertical { (r.h, r.w) } else { (r.w, r.h) };
+    // Wrap paragraph text to the bbox. The model often returns a
+    // whole paragraph as one line; drawing it unwrapped shrank
+    // it to microscopic single-line overflow (EONJOE bundle).
+    let wrap = |font: f32| -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for raw in block.text.lines() {
+            let mut cur = String::new();
+            for word in raw.split_whitespace() {
+                let trial = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
+                let w = fonts.width_em(&shape_line(&sanitize(&trial)), block.typeface, block.bold, block.italic) * font;
+                if w > line_len * 0.98 && !cur.is_empty() { out.push(cur); cur = word.to_string(); }
+                else { cur = trial; }
+            }
+            out.push(cur);
+        }
+        if out.is_empty() { out.push(String::new()); }
+        out
     };
-    let slot = stack_len / n;
-    // Fit to bbox: model font_size_pt is an estimate and was
-    // trusted blindly — on the EONJOE card it produced 43pt
-    // badge text and body text overflowing its slot into the
-    // next line. Cap by line slot AND by widest line width;
-    // scale UP a too-small estimate toward the slot so text
-    // fills its original box instead of shrinking to a corner.
-    let max_em = lines.iter().map(|l| fonts.width_em(
-        &shape_line(&sanitize(l)), block.typeface, block.bold, block.italic))
-        .fold(0.0f32, f32::max);
-    let width_fit = if max_em > 0.1 { line_len * 0.98 / max_em } else { 144.0 };
-    let slot_fit = (slot * 0.92).max(3.0);
-    let mut font_size = block.font_size_pt
-        .unwrap_or_else(|| (slot * 0.78).clamp(4.0, 96.0))
-        .clamp(3.0, 144.0);
-    font_size = font_size.min(slot_fit).min(width_fit.max(3.0));
-    if font_size < slot * 0.45 {
-        font_size = (slot * 0.78).min(width_fit).max(font_size);
+    let explicit_lines = block.text.lines().count().max(1);
+    let mut font_size = block.font_size_pt.unwrap_or_else(|| {
+        if explicit_lines > 1 { (stack_len / explicit_lines as f32 * 0.78).clamp(4.0, 96.0) } else { 12.0 }
+    }).clamp(3.0, 144.0);
+    // Fit wrapped text into bbox height; grow modestly when the
+    // model size leaves the box mostly empty, but never to slot
+    // scale for plain text (that made 40pt headings).
+    let grow_cap = if matches!(block.kind, BlockKind::SectionBar | BlockKind::Badge) {
+        (stack_len * 0.62).max(font_size)
+    } else { font_size * 1.5 };
+    loop {
+        let lines = wrap(font_size);
+        let need = lines.len() as f32 * font_size * 1.22;
+        if need > stack_len && font_size > 3.5 { font_size *= 0.92; continue; }
+        if need < stack_len * 0.55 && font_size < grow_cap { font_size = (font_size * 1.08).min(grow_cap); continue; }
+        break;
     }
-    let font_size = font_size.clamp(3.0, 144.0);
+    let lines_owned = wrap(font_size);
+    let lines: Vec<&str> = lines_owned.iter().map(|l| l.as_str()).collect();
+    let n = lines.len().max(1) as f32;
+    let slot = stack_len / n;
     let style = LineStyle::from_block(block, default_color);
     // RTL text with no reported alignment sits at the right edge,
     // where it started on the printed page.
@@ -699,9 +719,9 @@ fn draw_table(
     let rows = block.rows.len();
     let cols = block.rows.iter().map(|row| row.len()).max().unwrap_or(0);
     if rows == 0 || cols == 0 {
-        if block.grid {
-            stroke_rect(layer, &r, block.stroke.unwrap_or(BLACK), 0.75);
-        }
+        // A cell-less table is a container/panel the model
+        // mislabelled (EONJOE rounded cards): draw its border.
+        rounded_box(layer, &r, block.fill, block.stroke.unwrap_or((0.35,0.65,0.1)), block.line_width_pt.unwrap_or(1.0), block.corner_radius_pt.or(Some(10.0)));
         return;
     }
     let col_bounds: Vec<f32> = if block.col_x.len() == cols + 1 {
@@ -1707,6 +1727,14 @@ pub fn rebuild_pdf(pages: &[PreparedPage], output: &Path, title: &str) -> Result
                             .unwrap_or(ClipShape::Rect),
                     ) {
                         gradients.push(g);
+                    } else if block.shape.as_deref() == Some("ribbon") {
+                        let f = block.fill.unwrap_or(BLACK);
+                        layer.set_fill_color(rgb(f));
+                        let (x,y,w,h)=(r.x,r.y_bottom,r.w,r.h);
+                        let tail=w*0.09; let notch=h*0.28;
+                        let pts=[(x,y+h*0.18),(x+tail,y+h*0.18),(x+tail,y+h),(x+w-tail,y+h),(x+w-tail,y+h*0.18),(x+w,y+h*0.18),(x+w-notch,y+h*0.5),(x+w,y+h*0.82),(x+w-tail,y+h*0.82),(x+w-tail,y),(x+tail,y),(x+tail,y+h*0.82),(x,y+h*0.82),(x+notch,y+h*0.5)];
+                        let mut poly=Polygon::from_iter(pts.iter().map(|&(px,py)|(Point::new(pt_to_mm(px),pt_to_mm(py)),false)));
+                        poly.mode=PaintMode::Fill; layer.add_polygon(poly);
                     } else {
                         fill_rect(&layer, &r, block.fill.unwrap_or(BLACK));
                     }
@@ -1780,10 +1808,17 @@ pub fn rebuild_pdf(pages: &[PreparedPage], output: &Path, title: &str) -> Result
                             },
                         );
                     }
-                    // Text attached to a crop block is still
-                    // document text: draw it natively over the
-                    // crop instead of dropping it.
-                    draw_text_block(&layer, &fonts, block, pw, ph, BLACK, None);
+                    // Caption text attached to a crop belongs
+                    // under it, visible, not painted over artwork.
+                    if !block.text.trim().is_empty() {
+                        let mut cap = block.clone();
+                        cap.kind = BlockKind::Text;
+                        cap.align = Align::Center; cap.align_explicit = true;
+                        cap.font_size_pt = Some(block.font_size_pt.unwrap_or(11.0).min(14.0));
+                        let cap_h = 0.045f32.min((1.0-block.bbox.y1).max(0.02));
+                        cap.bbox.y0 = block.bbox.y1; cap.bbox.y1 = (block.bbox.y1+cap_h).min(1.0);
+                        draw_text_block(&layer, &fonts, &cap, pw, ph, BLACK, Some(Align::Center));
+                    }
                 }
                 BlockKind::Badge => draw_badge(&layer, &fonts, block, pw, ph, i, &mut gradients),
                 BlockKind::Text => draw_text_block(&layer, &fonts, block, pw, ph, BLACK, None),

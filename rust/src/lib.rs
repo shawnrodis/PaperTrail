@@ -1050,6 +1050,7 @@ fn retry_page(
     };
     let mut repair_notes = repair::repair_layout_page(&mut layout, height_pt);
     repair_notes.extend(repair::snap_layout_to_ink(&mut layout, &image, width_pt, height_pt));
+    repair_notes.extend(repair::repair_layout_page(&mut layout, height_pt));
     let crops = cleanup::prepare_crops_with(&image, &mut layout, preset.grey_wash_min_fraction());
     let blocks = layout.blocks.len();
     let prepared = cleanup::PreparedPage {
@@ -1074,6 +1075,24 @@ fn retry_page(
     // the original output does not survive the splice.
     let _ = rebuild::ensure_selectable_text(
         &tmp_path, std::slice::from_ref(&prepared));
+    // Re-verify the retry and keep whichever attempt is better;
+    // splicing an unverified retry shipped worse pages silently.
+    {
+        let score_of = |path: &Path, idx: usize| -> Option<f32> {
+            let img = render::render_page(path, idx, prepared.width_pt, prepared.height_pt, render::RENDER_DPI).ok()?;
+            let mask = render::ink_mask(&img);
+            let text = lopdf::Document::load(path).ok()
+                .and_then(|d| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.extract_text(&[(idx+1) as u32]).unwrap_or_default())).ok())
+                .unwrap_or_default();
+            Some(verify::verify_page(&prepared, &mask, &text).score())
+        };
+        if let (Some(new_score), Some(old_score)) = (score_of(&tmp_path, 0), score_of(out_path, page)) {
+            if new_score > old_score {
+                let _ = std::fs::remove_file(&tmp_path);
+                return fail(format!("retry verification worse (score {new_score:.1} vs {old_score:.1}); first attempt kept"));
+            }
+        }
+    }
     // Keep the pre-retry output as a version (undo source).
     let version = training::snapshot_version(out_path)
         .ok()

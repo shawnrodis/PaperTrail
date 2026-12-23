@@ -74,7 +74,7 @@ pub fn repair_layout_page(layout: &mut PageLayout, page_h_pt: f32) -> Vec<String
                 continue;
             }
             let (a, b) = (&layout.blocks[i], &layout.blocks[j]);
-            if a.kind != b.kind || a.obscured || b.obscured {
+            if (a.kind != b.kind && !(a.kind.is_crop() && b.kind.is_crop())) || a.obscured || b.obscured {
                 continue;
             }
             let same_text = !a.text.trim().is_empty()
@@ -85,7 +85,7 @@ pub fn repair_layout_page(layout: &mut PageLayout, page_h_pt: f32) -> Vec<String
             }
             let inter = a.bbox.intersection_area(&b.bbox);
             let smaller = a.bbox.area().min(b.bbox.area()).max(f32::EPSILON);
-            if inter / smaller > 0.6 {
+            if inter / smaller > if a.kind.is_crop() { 0.35 } else { 0.6 } {
                 let victim = if a.bbox.area() >= b.bbox.area() { j } else { i };
                 drop[victim] = true;
                 notes.push(format!(
@@ -170,6 +170,15 @@ pub fn repair_layout_page(layout: &mut PageLayout, page_h_pt: f32) -> Vec<String
         }
     }
 
+    // 2c. Cell-less table = mislabelled panel container.
+    for block in layout.blocks.iter_mut() {
+        if block.kind == BlockKind::Table && block.rows.iter().all(|r| r.iter().all(|c| c.trim().is_empty())) {
+            block.kind = BlockKind::Box;
+            if block.stroke.is_none() { block.stroke = block.fill; }
+            block.fill = None;
+            notes.push("auto-repair: cell-less table converted to panel box (border drawn)".into());
+        }
+    }
     // 3. Absurd font sizes: a reported size whose line height
     //    exceeds the bbox slot by >2.5x would bury neighbouring
     //    blocks; clamp to the slot, using the real page height.
@@ -254,6 +263,19 @@ mod tests {
         assert!(!notes.is_empty());
     }
 
+    #[test]
+    fn bundle_flaws_dedupe_and_panel() {
+        // EONJOE bundle: duplicate seals after ink-snap, cell-less tables.
+        let mut l = parse_layout(r#"{"blocks":[
+          {"kind":"diagram","bbox":[69,191,208,388]},
+          {"kind":"diagram","bbox":[31,182,173,436]},
+          {"kind":"table","bbox":[0,130,596,855],"rows":[]},
+          {"kind":"image","bbox":[75,503,199,688],"text":"Prohibit microwave heating"}
+        ]}"#).unwrap();
+        let notes = repair_layout(&mut l);
+        assert_eq!(l.blocks.iter().filter(|b| b.kind==BlockKind::Diagram).count(), 1, "{notes:?}");
+        assert!(l.blocks.iter().any(|b| b.kind==BlockKind::Box));
+    }
     #[test]
     fn clean_layout_untouched() {
         let mut l = parse_layout(

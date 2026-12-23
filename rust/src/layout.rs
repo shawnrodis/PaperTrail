@@ -895,7 +895,7 @@ pub fn vision_prompt_preset(
          for a linear gradient, or \"gradient_type\": \"radial\" with \
          \"gradient_center\": [x, y] (0-1000 within the bbox) for a radial \
          one. Also report the start colour as \"fill\". For a rounded panel add \
-         \"corner_radius_pt\". Badges: add \"shape\" (circle, ellipse, rect, \
+         \"corner_radius_pt\". Ribbon banners: section_bar shape ribbon, bbox incl tails. Panel borders are box, never table without rows. Captions separate text under artwork. Exact text colour. Badges: add \"shape\" (circle, ellipse, rect, \
          rounded, pill, diamond, triangle, or hexagon). Numbered \
          circle/pill markers are \"badge\" blocks."
     )
