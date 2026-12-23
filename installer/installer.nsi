@@ -56,7 +56,7 @@ Section "PaperTrail" SecApp
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PaperTrail" "URLInfoAbout" "${APP_URL}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PaperTrail" "UninstallString" "$\"$INSTDIR\Uninstall.exe$\""
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PaperTrail" "DisplayIcon" "$INSTDIR\papertrail_flutter.exe"
-  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PaperTrail" "EstimatedSize" 25000
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PaperTrail" "EstimatedSize" 35000
 
   ; Start Menu shortcuts (per-user).
   CreateDirectory "$SMPROGRAMS\PaperTrail"
@@ -88,6 +88,8 @@ FunctionEnd
 Section "Uninstall"
   Delete "$INSTDIR\papertrail_flutter.exe"
   Delete "$INSTDIR\papertrail_core.dll"
+  Delete "$INSTDIR\pdfium.dll"
+  Delete "$INSTDIR\PDFium-LICENSE.txt"
   Delete "$INSTDIR\flutter_windows.dll"
   Delete "$INSTDIR\*.dll"
   Delete "$INSTDIR\Uninstall.exe"

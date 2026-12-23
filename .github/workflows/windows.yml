@@ -24,6 +24,20 @@ jobs:
           channel: stable
       - name: Build Rust core (papertrail_core.dll)
         run: cargo build --release --manifest-path rust/Cargo.toml
+      # Pdfium is loaded at runtime by pdfium-render; it must ship
+      # beside the exe or conversion fails with a named error.
+      # Pinned to chromium/8179, matching pdfium-render 0.9.8 in
+      # rust/Cargo.toml — bump both together. SHA-256 verified.
+      - name: Download bundled Pdfium (chromium/8179, win-x64)
+        run: |
+          $url = 'https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F8179/pdfium-win-x64.tgz'
+          Invoke-WebRequest -Uri $url -OutFile pdfium-win-x64.tgz
+          $hash = (Get-FileHash pdfium-win-x64.tgz -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne '836a77c9053f624839c66010cddea7b675628a36b8831d2330178bb169d241b6') { throw "pdfium-win-x64.tgz SHA-256 mismatch: $hash" }
+          New-Item -ItemType Directory -Force pdfium | Out-Null
+          tar -xzf pdfium-win-x64.tgz -C pdfium
+          if (-not (Test-Path 'pdfium/bin/pdfium.dll')) { throw 'pdfium.dll missing from archive' }
+          Get-Item pdfium/bin/pdfium.dll
       - name: Generate Windows runner and use repo app code
         run: |
           flutter create --platforms=windows --project-name papertrail_flutter app
@@ -54,10 +68,13 @@ jobs:
           cd app
           flutter pub get
           flutter build windows --release
-      - name: Copy Rust core DLL into the Release folder
+      - name: Copy Rust core + Pdfium DLLs into the Release folder
         run: |
           Copy-Item -Force rust/target/release/papertrail_core.dll app/build/windows/x64/runner/Release/
+          Copy-Item -Force pdfium/bin/pdfium.dll app/build/windows/x64/runner/Release/
+          Copy-Item -Force pdfium/LICENSE app/build/windows/x64/runner/Release/PDFium-LICENSE.txt
           if (-not (Test-Path 'app/build/windows/x64/runner/Release/papertrail_core.dll')) { throw 'papertrail_core.dll missing — Rust core build failed, do not ship a pure-Dart build' }
+          if (-not (Test-Path 'app/build/windows/x64/runner/Release/pdfium.dll')) { throw 'pdfium.dll missing — facsimile renderer would not load, do not ship' }
           Get-ChildItem app/build/windows/x64/runner/Release/
       - name: Zip the Release folder (exe alone will not run)
         run: |

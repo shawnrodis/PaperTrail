@@ -3,8 +3,9 @@
 // Rebuilds scanned manuals into native-looking PDFs: real
 // selectable text, clean vector rules/boxes, and cleaned line-art
 // crops for diagrams, instead of a blurry page scan with a hidden
-// OCR layer. The conversion pipeline itself (render, cleanup, OCR
-// fallback ladder, rebuild, verify) lives in the Rust core and is
+// OCR layer. The conversion pipeline itself (Pdfium 300 dpi
+// render, Ollama vision layout, cleanup, rebuild, verify) lives
+// in the Rust core and is
 // called through lib/rust_bridge.dart (pt_version / pt_convert /
 // pt_ollama_check); Dart code in this file is UI only and must not
 // reimplement conversion.
@@ -580,12 +581,12 @@ class _HomePageState extends State<HomePage>
     }
     setState(() => converting = true);
     if (ollamaRunning != true || !_modelReady) {
-      // Not a hard block: the pipeline falls back to embedded
-      // text / Tesseract without Ollama, but scanned pages need
-      // the vision model for best results.
+      // Hard requirement: without the vision model the core
+      // stops with a named error. There is no text-only fallback
+      // (it would silently lose layout, diagrams, and scans).
       _appendLog('Note: Ollama / ${settings.model} is not ready '
-          '($ollamaStatus) — continuing with fallbacks. '
-          'Set it up in Settings for scanned pages.');
+          '($ollamaStatus) — conversion will stop until it is. '
+          'Set it up in Settings.');
     }
     _appendLog('Converting ${p.basename(input)} '
         '(model ${settings.model} at ${settings.ollamaUrl})…');

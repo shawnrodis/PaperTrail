@@ -1,0 +1,553 @@
+//! Parallel pipeline: CPU pools around a single GPU vision queue.
+//!
+//! ```text
+//! render pool (CPU) --[bounded]--> vision queue (1 GPU worker,
+//!   Ollama num_gpu=-1, keep_alive) --[bounded]--> cleanup pool
+//!   (CPU) --[bounded]--> collector
+//! ```
+//!
+//! Bounded `sync_channel`s give backpressure: at most
+//! `workers + queue` full 300 dpi pages exist at once, however long
+//! the document is. While Ollama is busy on page N, the CPU pools
+//! render/encode page N+1.. and clean up page N-1... — the GPU
+//! never waits on PNG encoding and the CPU never waits on vision
+//! except through the bounded queues.
+//!
+//! Any stage error aborts the whole conversion: the error is
+//! recorded, workers drain their queues so nobody deadlocks, and
+//! the caller reports the failure. No page is ever replaced with a
+//! text-only reflow or a placeholder.
+
+use crate::cleanup::{prepare_crops, PageTimings, PreparedPage};
+use crate::layout::PageLayout;
+use crate::render::{encode_png, ink_mask, render_page, InkMask, PageSize, RENDER_DPI};
+use crate::vision::VisionClient;
+use image::RgbImage;
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Pages waiting for the GPU. Small on purpose: each queued page is
+/// a 300 dpi raster + PNG in RAM.
+pub const VISION_QUEUE_CAPACITY: usize = 2;
+pub const CLEANUP_QUEUE_CAPACITY: usize = 2;
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct PipelineStats {
+    pub cpu_workers_render: usize,
+    pub cpu_workers_cleanup: usize,
+    pub vision_queue_capacity: usize,
+    pub cleanup_queue_capacity: usize,
+    pub vision_queue_max_depth: usize,
+    pub cleanup_queue_max_depth: usize,
+    pub wall_ms: u64,
+    pub render_total_ms: u64,
+    pub png_encode_total_ms: u64,
+    pub vision_total_ms: u64,
+    pub vision_queue_wait_total_ms: u64,
+    pub cleanup_total_ms: u64,
+    pub rebuild_ms: u64,
+    pub verify_total_ms: u64,
+    /// Sum of CPU stage busy time / (wall x CPU workers), 0..=1.
+    pub cpu_pool_utilization: f32,
+    /// Process CPU time where the OS exposes it cheaply (Linux
+    /// /proc); null elsewhere rather than a made-up number.
+    pub process_cpu_ms: Option<u64>,
+    /// From `nvidia-smi` sampling during the run; null when
+    /// nvidia-smi is absent (Mac, no NVIDIA GPU) — never guessed.
+    pub gpu_util_avg_pct: Option<f32>,
+    pub gpu_util_max_pct: Option<f32>,
+    pub gpu_memory_used_max_mib: Option<u64>,
+    pub gpu_samples: usize,
+    pub gpu_note: String,
+}
+
+struct RenderedPage {
+    index: usize,
+    width_pt: f32,
+    height_pt: f32,
+    image: RgbImage,
+    png: Vec<u8>,
+    source_mask: InkMask,
+    timings: PageTimings,
+    enqueued_at: Instant,
+}
+
+struct VisionPage {
+    rendered: RenderedPage,
+    layout: PageLayout,
+}
+
+fn cpu_workers() -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    (cores / 2).clamp(2, 4)
+}
+
+fn record_error(slot: &Mutex<Option<String>>, abort: &AtomicBool, msg: String) {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = Some(msg);
+    }
+    abort.store(true, Ordering::SeqCst);
+}
+
+/// Optional GPU sampler: polls nvidia-smi while the pipeline runs.
+struct GpuSampler {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<(Vec<f32>, Vec<u64>, bool)>>,
+}
+
+impl GpuSampler {
+    fn start() -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let handle = std::thread::spawn(move || {
+            let mut utils = Vec::new();
+            let mut mems = Vec::new();
+            let mut available = false;
+            while !flag.load(Ordering::SeqCst) {
+                match std::process::Command::new("nvidia-smi")
+                    .args([
+                        "--query-gpu=utilization.gpu,memory.used",
+                        "--format=csv,noheader,nounits",
+                    ])
+                    .output()
+                {
+                    Ok(out) if out.status.success() => {
+                        available = true;
+                        let text = String::from_utf8_lossy(&out.stdout);
+                        if let Some(line) = text.lines().next() {
+                            let mut parts = line.split(',').map(|s| s.trim());
+                            if let (Some(u), Some(m)) = (parts.next(), parts.next()) {
+                                if let Ok(u) = u.parse::<f32>() {
+                                    utils.push(u);
+                                }
+                                if let Ok(m) = m.parse::<u64>() {
+                                    mems.push(m);
+                                }
+                            }
+                        }
+                    }
+                    _ => break, // no nvidia-smi / no NVIDIA GPU
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            (utils, mems, available)
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn finish(mut self, stats: &mut PipelineStats) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            if let Ok((utils, mems, available)) = handle.join() {
+                stats.gpu_samples = utils.len();
+                if available && !utils.is_empty() {
+                    stats.gpu_util_avg_pct =
+                        Some(utils.iter().sum::<f32>() / utils.len() as f32);
+                    stats.gpu_util_max_pct =
+                        utils.iter().cloned().fold(None, |a: Option<f32>, u| {
+                            Some(a.map_or(u, |x| x.max(u)))
+                        });
+                    stats.gpu_memory_used_max_mib = mems.iter().max().cloned();
+                    stats.gpu_note = "nvidia-smi sampled every 500 ms".to_string();
+                } else {
+                    stats.gpu_note =
+                        "nvidia-smi unavailable; GPU utilization not measured".to_string();
+                }
+            }
+        }
+    }
+}
+
+/// Linux process CPU time (user+system) from /proc/self/stat.
+fn process_cpu_ms() -> Option<u64> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let after_comm = stat.rsplit(')').next()?;
+    let fields: Vec<&str> = after_comm.split_whitespace().collect();
+    // fields[0] is state (field 3 overall); utime/stime are fields
+    // 14/15 overall, i.e. indices 11/12 here. USER_HZ is 100 on
+    // effectively every Linux PaperTrail would run on.
+    let utime: u64 = fields.get(11)?.parse().ok()?;
+    let stime: u64 = fields.get(12)?.parse().ok()?;
+    Some((utime + stime) * 10)
+}
+
+pub struct PipelineOutput {
+    pub pages: Vec<PreparedPage>,
+    pub stats: PipelineStats,
+}
+
+/// Run render -> vision -> cleanup for every page. `sizes` comes
+/// from a prior Pdfium pass so workers know each page's geometry.
+pub fn run_pipeline(
+    input: &Path,
+    sizes: &[PageSize],
+    ollama_url: &str,
+    model: &str,
+) -> Result<PipelineOutput, String> {
+    let wall = Instant::now();
+    let cpu_start = process_cpu_ms();
+    let workers = cpu_workers();
+    let page_count = sizes.len();
+    let input_buf: PathBuf = input.to_path_buf();
+
+    let abort = Arc::new(AtomicBool::new(false));
+    let error_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let vision_depth = Arc::new(AtomicUsize::new(0));
+    let vision_max = Arc::new(AtomicUsize::new(0));
+    let cleanup_depth = Arc::new(AtomicUsize::new(0));
+    let cleanup_max = Arc::new(AtomicUsize::new(0));
+
+    let (vision_tx, vision_rx) = sync_channel::<RenderedPage>(VISION_QUEUE_CAPACITY);
+    let (cleanup_tx, cleanup_rx) = sync_channel::<VisionPage>(CLEANUP_QUEUE_CAPACITY);
+    let (done_tx, done_rx) = sync_channel::<PreparedPage>(CLEANUP_QUEUE_CAPACITY + workers);
+
+    let gpu = GpuSampler::start();
+
+    let pages_result = std::thread::scope(|scope| {
+        // ---- CPU render pool -------------------------------------
+        let next_page = Arc::new(AtomicUsize::new(0));
+        let mut render_handles = Vec::new();
+        for _ in 0..workers {
+            let vision_tx = vision_tx.clone();
+            let next_page = next_page.clone();
+            let abort = abort.clone();
+            let error_slot = error_slot.clone();
+            let vision_depth = vision_depth.clone();
+            let vision_max = vision_max.clone();
+            let input_buf = input_buf.clone();
+            render_handles.push(scope.spawn(move || {
+                loop {
+                    if abort.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let index = next_page.fetch_add(1, Ordering::SeqCst);
+                    if index >= page_count {
+                        return;
+                    }
+                    let (w_pt, h_pt) = (sizes[index].width_pt, sizes[index].height_pt);
+                    let job = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let t = Instant::now();
+                        let image = render_page(&input_buf, index, w_pt, h_pt, RENDER_DPI)?;
+                        let render_ms = t.elapsed().as_millis() as u64;
+                        let t = Instant::now();
+                        let png = encode_png(&image)?;
+                        let png_encode_ms = t.elapsed().as_millis() as u64;
+                        let source_mask = ink_mask(&image);
+                        Ok::<_, String>(RenderedPage {
+                            index,
+                            width_pt: w_pt,
+                            height_pt: h_pt,
+                            image,
+                            png,
+                            source_mask,
+                            timings: PageTimings {
+                                render_ms,
+                                png_encode_ms,
+                                ..Default::default()
+                            },
+                            enqueued_at: Instant::now(),
+                        })
+                    }));
+                    match job {
+                        Ok(Ok(page)) => {
+                            let depth = vision_depth.fetch_add(1, Ordering::SeqCst) + 1;
+                            vision_max.fetch_max(depth, Ordering::SeqCst);
+                            if vision_tx.send(page).is_err() {
+                                vision_depth.fetch_sub(1, Ordering::SeqCst);
+                                return;
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            record_error(&error_slot, &abort, e);
+                            return;
+                        }
+                        Err(_) => {
+                            record_error(
+                                &error_slot,
+                                &abort,
+                                format!("render worker panicked on page {}", index + 1),
+                            );
+                            return;
+                        }
+                    }
+                }
+            }));
+        }
+        drop(vision_tx);
+
+        // ---- GPU vision queue (single worker) --------------------
+        let vision_handle = {
+            let abort = abort.clone();
+            let error_slot = error_slot.clone();
+            let vision_depth = vision_depth.clone();
+            let cleanup_depth = cleanup_depth.clone();
+            let cleanup_max = cleanup_max.clone();
+            let url = ollama_url.to_string();
+            let model = model.to_string();
+            scope.spawn(move || {
+                let client = match VisionClient::new(&url, &model) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        record_error(&error_slot, &abort, e);
+                        // Drain so render workers never block forever.
+                        while vision_rx.recv().is_ok() {
+                            vision_depth.fetch_sub(1, Ordering::SeqCst);
+                        }
+                        return;
+                    }
+                };
+                while let Ok(mut page) = vision_rx.recv() {
+                    vision_depth.fetch_sub(1, Ordering::SeqCst);
+                    if abort.load(Ordering::SeqCst) {
+                        continue; // drain
+                    }
+                    page.timings.vision_queue_wait_ms =
+                        page.enqueued_at.elapsed().as_millis() as u64;
+                    let t = Instant::now();
+                    let layout = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        client.layout_for_page(
+                            (page.index + 1) as u32,
+                            page_count,
+                            page.width_pt,
+                            page.height_pt,
+                            &page.png,
+                        )
+                    }));
+                    page.timings.vision_ms = t.elapsed().as_millis() as u64;
+                    // PNG bytes are dead weight from here on.
+                    page.png = Vec::new();
+                    match layout {
+                        Ok(Ok(layout)) => {
+                            let depth = cleanup_depth.fetch_add(1, Ordering::SeqCst) + 1;
+                            cleanup_max.fetch_max(depth, Ordering::SeqCst);
+                            if cleanup_tx
+                                .send(VisionPage {
+                                    rendered: page,
+                                    layout,
+                                })
+                                .is_err()
+                            {
+                                cleanup_depth.fetch_sub(1, Ordering::SeqCst);
+                                return;
+                            }
+                        }
+                        Ok(Err(e)) => record_error(&error_slot, &abort, e),
+                        Err(_) => record_error(
+                            &error_slot,
+                            &abort,
+                            format!("vision worker panicked on page {}", page.index + 1),
+                        ),
+                    }
+                }
+            })
+        };
+
+        // ---- CPU cleanup pool ------------------------------------
+        let cleanup_rx = Arc::new(Mutex::new(cleanup_rx));
+        let mut cleanup_handles = Vec::new();
+        for _ in 0..workers {
+            let cleanup_rx = cleanup_rx.clone();
+            let done_tx = done_tx.clone();
+            let abort = abort.clone();
+            let error_slot = error_slot.clone();
+            let cleanup_depth = cleanup_depth.clone();
+            cleanup_handles.push(scope.spawn(move || loop {
+                let job = {
+                    let rx = cleanup_rx.lock().unwrap_or_else(|e| e.into_inner());
+                    rx.recv()
+                };
+                let Ok(mut vision_page) = job else { return };
+                cleanup_depth.fetch_sub(1, Ordering::SeqCst);
+                if abort.load(Ordering::SeqCst) {
+                    continue; // drain
+                }
+                let page = &mut vision_page.rendered;
+                let t = Instant::now();
+                let crops = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    prepare_crops(&page.image, &vision_page.layout)
+                }));
+                page.timings.cleanup_ms = t.elapsed().as_millis() as u64;
+                match crops {
+                    Ok(crops) => {
+                        let prepared = PreparedPage {
+                            index: page.index,
+                            width_pt: page.width_pt,
+                            height_pt: page.height_pt,
+                            layout: std::mem::take(&mut vision_page.layout),
+                            crops,
+                            source_mask: page.source_mask.clone(),
+                            timings: page.timings.clone(),
+                        };
+                        if done_tx.send(prepared).is_err() {
+                            return;
+                        }
+                    }
+                    Err(_) => record_error(
+                        &error_slot,
+                        &abort,
+                        format!("cleanup worker panicked on page {}", page.index + 1),
+                    ),
+                }
+            }));
+        }
+        drop(done_tx);
+
+        // ---- Collector (this thread) -----------------------------
+        let mut collected: Vec<PreparedPage> = Vec::with_capacity(page_count);
+        while let Ok(page) = done_rx.recv() {
+            collected.push(page);
+        }
+        for h in render_handles {
+            let _ = h.join();
+        }
+        let _ = vision_handle.join();
+        for h in cleanup_handles {
+            let _ = h.join();
+        }
+        collected
+    });
+
+    let mut stats = PipelineStats {
+        cpu_workers_render: workers,
+        cpu_workers_cleanup: workers,
+        vision_queue_capacity: VISION_QUEUE_CAPACITY,
+        cleanup_queue_capacity: CLEANUP_QUEUE_CAPACITY,
+        vision_queue_max_depth: vision_max.load(Ordering::SeqCst),
+        cleanup_queue_max_depth: cleanup_max.load(Ordering::SeqCst),
+        wall_ms: wall.elapsed().as_millis() as u64,
+        ..Default::default()
+    };
+    gpu.finish(&mut stats);
+    if let (Some(a), Some(b)) = (cpu_start, process_cpu_ms()) {
+        stats.process_cpu_ms = Some(b.saturating_sub(a));
+    }
+
+    if let Some(err) = error_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        return Err(err);
+    }
+    let mut pages = pages_result;
+    if pages.len() != page_count {
+        return Err(format!(
+            "pipeline produced {} of {} pages without an error — internal fault, \
+             conversion stopped rather than writing a partial document",
+            pages.len(),
+            page_count
+        ));
+    }
+    pages.sort_by_key(|p| p.index);
+    for p in &pages {
+        stats.render_total_ms += p.timings.render_ms;
+        stats.png_encode_total_ms += p.timings.png_encode_ms;
+        stats.vision_total_ms += p.timings.vision_ms;
+        stats.vision_queue_wait_total_ms += p.timings.vision_queue_wait_ms;
+        stats.cleanup_total_ms += p.timings.cleanup_ms;
+    }
+    let cpu_busy = stats.render_total_ms + stats.png_encode_total_ms + stats.cleanup_total_ms;
+    let denom = (stats.wall_ms.max(1) * (workers as u64 * 2)) as f32;
+    stats.cpu_pool_utilization = (cpu_busy as f32 / denom).clamp(0.0, 1.0);
+    Ok(PipelineOutput { pages, stats })
+}
+
+/// Verify-stage CPU pool: render each output page and compare ink.
+/// Returns per-page output masks in page order.
+pub fn render_output_masks(
+    output: &Path,
+    pages: &[PreparedPage],
+) -> Result<Vec<(InkMask, u64)>, String> {
+    let workers = cpu_workers();
+    let next = Arc::new(AtomicUsize::new(0));
+    let results: Arc<Mutex<Vec<Option<(InkMask, u64)>>>> =
+        Arc::new(Mutex::new((0..pages.len()).map(|_| None).collect()));
+    let error_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let abort = Arc::new(AtomicBool::new(false));
+    let output_buf = output.to_path_buf();
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..workers.min(pages.len().max(1)) {
+            let next = next.clone();
+            let results = results.clone();
+            let error_slot = error_slot.clone();
+            let abort = abort.clone();
+            let output_buf = output_buf.clone();
+            handles.push(scope.spawn(move || loop {
+                if abort.load(Ordering::SeqCst) {
+                    return;
+                }
+                let index = next.fetch_add(1, Ordering::SeqCst);
+                if index >= pages.len() {
+                    return;
+                }
+                let t = Instant::now();
+                let job = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let img = render_page(
+                        &output_buf,
+                        index,
+                        pages[index].width_pt,
+                        pages[index].height_pt,
+                        RENDER_DPI,
+                    )?;
+                    Ok::<_, String>(ink_mask(&img))
+                }));
+                match job {
+                    Ok(Ok(mask)) => {
+                        let ms = t.elapsed().as_millis() as u64;
+                        results.lock().unwrap_or_else(|e| e.into_inner())[index] =
+                            Some((mask, ms));
+                    }
+                    Ok(Err(e)) => {
+                        record_error(
+                            &error_slot,
+                            &abort,
+                            format!("verification render failed: {e}"),
+                        );
+                        return;
+                    }
+                    Err(_) => {
+                        record_error(
+                            &error_slot,
+                            &abort,
+                            format!("verification worker panicked on page {}", index + 1),
+                        );
+                        return;
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+    });
+
+    if let Some(err) = error_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        return Err(err);
+    }
+    let mut out = Vec::with_capacity(pages.len());
+    for (i, slot) in results
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter_mut()
+        .enumerate()
+    {
+        match slot.take() {
+            Some(v) => out.push(v),
+            None => {
+                return Err(format!(
+                    "verification produced no result for page {}",
+                    i + 1
+                ))
+            }
+        }
+    }
+    Ok(out)
+}

@@ -2,24 +2,28 @@
 //! same pattern as File Namer AI: no codegen, just a cdylib the Dart
 //! `ffi` package calls).
 //!
-//! Pipeline (v0.1.0):
-//!   1. Extract the embedded text layer per page with lopdf.
-//!   2. Pages whose embedded text is sparse are flagged. There is no
-//!      PDF renderer bundled yet (a renderer crate is heavy and the
-//!      prototype used `pdftoppm`), so image-only pages cannot be
-//!      sent to a vision model from here — they are reported, not
-//!      silently dropped, and get a placeholder line in the output.
-//!   3. When a local Ollama is reachable and the model is present,
-//!      each page's extracted text is sent to `/api/chat` with a
-//!      clean/structure prompt (fix line breaks, keep every word,
-//!      invent nothing). Any failure, empty reply, or reply that
-//!      loses most of the text falls back to the raw extraction.
-//!   4. Rebuild a native PDF with printpdf: real selectable text in
-//!      a builtin font, original page sizes where readable.
-//!      Diagrams/images are NOT carried over yet.
-//!   5. Verify by re-opening the output with lopdf: page count,
-//!      selectable-text chars, empty pages. Everything is returned
-//!      as one JSON report.
+//! Facsimile pipeline:
+//!   1. Preflight: bundled Pdfium must load and local Ollama must
+//!      have the vision model (qwen2.5vl by default). Either missing
+//!      is a clear error and conversion stops — there is NO silent
+//!      text-only reflow fallback and no placeholder pages.
+//!   2. CPU render pool renders every page at 300 dpi with Pdfium
+//!      and PNG-encodes it, feeding a bounded queue.
+//!   3. One GPU vision worker sends pages to Ollama
+//!      (`num_gpu: -1`, `keep_alive`) and gets layout JSON back:
+//!      text/diagram/image/rule/box/table/badge/QR/section_bar
+//!      blocks with bboxes. Obscured content is flagged, never
+//!      guessed (see `layout`).
+//!   4. CPU cleanup pool crops diagrams/images onto pure white and
+//!      QR codes untouched, at their original bboxes.
+//!   5. Rebuild at the original page sizes/positions: native
+//!      selectable text, vector bars/boxes/rules/tables/badges,
+//!      embedded crops. Written to a temp file first.
+//!   6. Verification renders the output and compares ink, text,
+//!      overlap, and miscrop against the source; only then is the
+//!      temp file moved into place. Stage timings and CPU/GPU
+//!      utilization land in the JSON report (`pipeline`, per-page
+//!      `timings`; GPU via nvidia-smi when available).
 //!
 //! C ABI (all returned strings are heap-allocated; free each with
 //! `pt_free_string`):
@@ -30,27 +34,27 @@
 //!                    const char* url, const char* model)       -> JSON
 //! NULL/empty url or model means the defaults below. Nothing here
 //! panics across the FFI boundary; failures come back as JSON with
-//! `"ok": false` and an `"error"` message.
+//! `"ok": false` and an `"error"` message, and no output file is
+//! written or left behind.
+
+mod cleanup;
+mod layout;
+mod pipeline;
+mod rebuild;
+mod render;
+mod verify;
+mod vision;
 
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
-use std::fs::File;
-use std::io::BufWriter;
 use std::os::raw::c_char;
-use std::path::Path;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_OLLAMA_URL: &str = "http://localhost:11434";
 const DEFAULT_MODEL: &str = "qwen2.5vl";
-/// Below this many non-whitespace chars a page counts as sparse
-/// (image-only scan, or a broken/absent text layer).
-const SPARSE_MIN_CHARS: usize = 20;
-/// Cap what we send Ollama per page; longer pages keep raw text.
-const MAX_OLLAMA_CHARS: usize = 12_000;
-const RENDERER_NOTE: &str = "no PDF renderer bundled: sparse/image-only pages \
-    cannot be OCR'd or sent to a vision model yet; they are flagged in the \
-    report and get a placeholder line in the output";
 
 // ---------------------------------------------------------------- helpers
 
@@ -152,282 +156,37 @@ fn ollama_check(url: &str, model: &str) -> OllamaCheck {
     out
 }
 
-/// Ask Ollama to clean/structure one page of extracted text.
-/// Returns None on any failure; the caller keeps the raw text.
-fn ollama_clean_page(url: &str, model: &str, page: u32, text: &str) -> Option<String> {
-    let prompt = format!(
-        "You are cleaning text extracted from page {page} of a scanned manual. \
-         Rejoin lines that were broken mid-sentence, keep headings on their own \
-         lines, keep lists and numbered steps as separate lines, and preserve \
-         every word, number, part label, and warning exactly. Do not add, \
-         summarise, translate, or explain anything. Output only the cleaned \
-         plain text, no markdown fences.\n\n---\n{text}"
-    );
-    let body = serde_json::json!({
-        "model": model,
-        "stream": false,
-        "messages": [{ "role": "user", "content": prompt }],
-    });
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(300))
-        .build()
-        .ok()?;
-    let resp = client
-        .post(format!("{url}/api/chat"))
-        .json(&body)
-        .send()
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let v: serde_json::Value = resp.json().ok()?;
-    let content = v
-        .get("message")?
-        .get("content")?
-        .as_str()?
-        .trim()
-        .to_string();
-    if content.is_empty() {
-        return None;
-    }
-    // Guard against a model that summarised instead of cleaning:
-    // a faithful cleanup keeps most of the characters.
-    let raw_non_ws = text.chars().filter(|c| !c.is_whitespace()).count();
-    let new_non_ws = content.chars().filter(|c| !c.is_whitespace()).count();
-    if raw_non_ws > 0 && (new_non_ws as f64) < 0.5 * (raw_non_ws as f64) {
-        return None;
-    }
-    Some(content)
-}
-
-// ------------------------------------------------------------- PDF reading
-
-struct SourcePage {
-    number: u32,
-    text: String,
-    width_pt: f32,
-    height_pt: f32,
-}
-
-fn obj_f32(o: &lopdf::Object) -> Option<f32> {
-    match o {
-        lopdf::Object::Integer(i) => Some(*i as f32),
-        lopdf::Object::Real(r) => Some(*r),
-        _ => None,
-    }
-}
-
-/// MediaBox (points), walking up the Parent chain; Letter fallback.
-fn page_size_pt(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> (f32, f32) {
-    let mut id = Some(page_id);
-    for _ in 0..10 {
-        let Some(cur) = id else { break };
-        let Ok(obj) = doc.get_object(cur) else { break };
-        let Ok(dict) = obj.as_dict() else { break };
-        if let Ok(mb) = dict.get(b"MediaBox") {
-            let arr = match mb {
-                lopdf::Object::Array(a) => Some(a.clone()),
-                lopdf::Object::Reference(r) => doc
-                    .get_object(*r)
-                    .ok()
-                    .and_then(|o| o.as_array().ok().cloned()),
-                _ => None,
-            };
-            if let Some(a) = arr {
-                if a.len() == 4 {
-                    let v: Vec<Option<f32>> = a.iter().map(obj_f32).collect();
-                    if let [Some(x0), Some(y0), Some(x1), Some(y1)] = v[..] {
-                        let (w, h) = ((x1 - x0).abs(), (y1 - y0).abs());
-                        if w > 50.0 && h > 50.0 {
-                            return (w, h);
-                        }
-                    }
-                }
-            }
-        }
-        id = match dict.get(b"Parent") {
-            Ok(lopdf::Object::Reference(r)) => Some(*r),
-            _ => None,
-        };
-    }
-    (612.0, 792.0) // US Letter
-}
-
-fn extract_pages(path: &Path) -> Result<Vec<SourcePage>, String> {
-    let doc = lopdf::Document::load(path)
-        .map_err(|e| format!("could not open PDF '{}': {e}", path.display()))?;
-    let pages = doc.get_pages(); // BTreeMap<page_number, ObjectId>
-    if pages.is_empty() {
-        return Err(format!("'{}' has no pages", path.display()));
-    }
-    let mut out = Vec::with_capacity(pages.len());
-    for (number, page_id) in pages {
-        // lopdf's extract_text can panic on malformed content streams;
-        // one bad page must not take the whole conversion down.
-        let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            doc.extract_text(&[number]).unwrap_or_default()
-        }))
-        .unwrap_or_default();
-        let (width_pt, height_pt) = page_size_pt(&doc, page_id);
-        out.push(SourcePage { number, text, width_pt, height_pt });
-    }
-    Ok(out)
-}
-
-// ------------------------------------------------------------ PDF writing
-
-/// Builtin Helvetica is WinAnsi-encoded; map common punctuation and
-/// drop anything it cannot represent instead of emitting mojibake.
-fn sanitize(line: &str) -> String {
-    let mut s = String::with_capacity(line.len());
-    for c in line.chars() {
-        match c {
-            '\t' => s.push_str("    "),
-            '\u{2018}' | '\u{2019}' => s.push('\''),
-            '\u{201C}' | '\u{201D}' => s.push('"'),
-            '\u{2013}' | '\u{2014}' => s.push('-'),
-            '\u{2022}' => s.push('-'),
-            '\u{00A0}' => s.push(' '),
-            c if (c as u32) < 0x20 => {}
-            c if (c as u32) <= 0xFF => s.push(c),
-            _ => {}
-        }
-    }
-    s.trim_end().to_string()
-}
-
-/// Word-wrap one logical line to `max_chars` (long words hard-split).
-fn wrap_line(line: &str, max_chars: usize) -> Vec<String> {
-    if line.trim().is_empty() {
-        return vec![String::new()];
-    }
-    let mut lines = Vec::new();
-    let mut cur = String::new();
-    for word in line.split_whitespace() {
-        let mut word = word.to_string();
-        while word.chars().count() > max_chars {
-            if !cur.is_empty() {
-                lines.push(std::mem::take(&mut cur));
-            }
-            let head: String = word.chars().take(max_chars).collect();
-            word = word.chars().skip(max_chars).collect();
-            lines.push(head);
-        }
-        if cur.is_empty() {
-            cur = word;
-        } else if cur.chars().count() + 1 + word.chars().count() <= max_chars {
-            cur.push(' ');
-            cur.push_str(&word);
-        } else {
-            lines.push(std::mem::take(&mut cur));
-            cur = word;
-        }
-    }
-    if !cur.is_empty() {
-        lines.push(cur);
-    }
-    if lines.is_empty() {
-        lines.push(String::new());
-    }
-    lines
-}
-
-fn is_heading(line: &str) -> bool {
-    let t = line.trim();
-    t.chars().count() >= 3
-        && t.chars().count() <= 80
-        && t.chars().any(|c| c.is_alphabetic())
-        && !t.chars().any(|c| c.is_lowercase())
-}
-
-/// Lay out cleaned pages as selectable text. Returns output page count
-/// (a source page may spill onto continuation pages of the same size).
-fn rebuild_pdf(pages: &[SourcePage], texts: &[String], output: &Path, title: &str) -> Result<usize, String> {
-    use printpdf::{BuiltinFont, Mm, PdfDocument};
-
-    const MARGIN_PT: f32 = 54.0; // 0.75 inch
-    const FONT_PT: f32 = 10.0;
-    const LEADING_PT: f32 = 13.5;
-    let pt_to_mm = |pt: f32| Mm(pt * 25.4 / 72.0);
-
-    let first = &pages[0];
-    let (doc, mut page_idx, mut layer_idx) = PdfDocument::new(
-        title,
-        pt_to_mm(first.width_pt),
-        pt_to_mm(first.height_pt),
-        "Layer 1",
-    );
-    let font = doc
-        .add_builtin_font(BuiltinFont::Helvetica)
-        .map_err(|e| format!("font: {e}"))?;
-    let font_bold = doc
-        .add_builtin_font(BuiltinFont::HelveticaBold)
-        .map_err(|e| format!("font: {e}"))?;
-
-    let mut out_pages = 0usize;
-    for (i, page) in pages.iter().enumerate() {
-        // ~0.5 * font size average glyph width for Helvetica.
-        let max_chars = (((page.width_pt - 2.0 * MARGIN_PT) / (FONT_PT * 0.5)) as usize).max(20);
-        let lines_per_page =
-            (((page.height_pt - 2.0 * MARGIN_PT) / LEADING_PT) as usize).max(5);
-
-        let mut rendered: Vec<(String, bool)> = Vec::new(); // (line, heading)
-        for raw in texts[i].lines() {
-            let clean = sanitize(raw);
-            let heading = is_heading(&clean);
-            for wrapped in wrap_line(&clean, max_chars) {
-                rendered.push((wrapped, heading));
-            }
-        }
-        if rendered.iter().all(|(l, _)| l.trim().is_empty()) {
-            rendered = vec![(
-                format!("[PaperTrail: no extractable text on source page {}]", page.number),
-                false,
-            )];
-        }
-
-        for chunk in rendered.chunks(lines_per_page) {
-            if out_pages > 0 {
-                let (p, l) = doc.add_page(pt_to_mm(page.width_pt), pt_to_mm(page.height_pt), "Layer 1");
-                page_idx = p;
-                layer_idx = l;
-            }
-            let layer = doc.get_page(page_idx).get_layer(layer_idx);
-            let mut y_pt = page.height_pt - MARGIN_PT;
-            for (line, heading) in chunk {
-                if !line.is_empty() {
-                    let (f, size) = if *heading { (&font_bold, 11.0) } else { (&font, FONT_PT) };
-                    layer.use_text(line.clone(), size, pt_to_mm(MARGIN_PT), pt_to_mm(y_pt), f);
-                }
-                y_pt -= LEADING_PT;
-            }
-            out_pages += 1;
-        }
-    }
-
-    if let Some(parent) = output.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("could not create output folder: {e}"))?;
-        }
-    }
-    let file = File::create(output)
-        .map_err(|e| format!("could not create '{}': {e}", output.display()))?;
-    doc.save(&mut BufWriter::new(file))
-        .map_err(|e| format!("could not save PDF: {e}"))?;
-    Ok(out_pages)
-}
-
 // ---------------------------------------------------------------- convert
+
+#[derive(Serialize, Default)]
+struct PageTimingsJson {
+    render_ms: u64,
+    png_encode_ms: u64,
+    vision_queue_wait_ms: u64,
+    vision_ms: u64,
+    cleanup_ms: u64,
+    verify_ms: u64,
+}
 
 #[derive(Serialize)]
 struct PageReport {
     page: u32,
-    input_chars: usize,
+    width_pt: f32,
+    height_pt: f32,
+    /// Block counts by kind, e.g. {"text": 12, "diagram": 2, ...}
+    blocks: BTreeMap<String, usize>,
+    /// Crop cleanup mode per crop block index, e.g. {"2":"bilevel","5":"qr-untouched"}
+    crop_modes: BTreeMap<String, String>,
+    obscured_blocks: usize,
+    min_block_confidence: Option<f32>,
+    layout_text_chars: usize,
+    output_text_chars: usize,
     sparse: bool,
     empty: bool,
-    /// "embedded-text" | "ollama-cleaned" | "none"
+    /// Always "vision-layout": there is no other source.
     source: String,
+    timings: PageTimingsJson,
+    verification: Option<verify::PageVerification>,
     warnings: Vec<String>,
 }
 
@@ -435,22 +194,31 @@ struct PageReport {
 struct ConvertReport {
     ok: bool,
     version: String,
+    /// Always "facsimile".
+    mode: String,
     input: String,
     output: String,
     input_pages: usize,
     output_pages: usize,
-    input_text_chars: usize,
+    /// Output page count (the UI reads `pages` as a number).
+    pages: usize,
+    render_dpi: f32,
+    pdfium_build: String,
+    layout_text_chars: usize,
     /// Selectable chars found by re-opening the output (verification).
     output_text_chars: usize,
     empty_pages: Vec<u32>,
     sparse_pages: Vec<u32>,
+    obscured_blocks: usize,
     ollama_reachable: bool,
     ollama_model: String,
     ollama_model_present: bool,
+    /// Pages laid out by the vision model (= input pages on success).
+    vision_pages: usize,
+    /// Back-compat alias for vision_pages.
     ollama_pages_cleaned: usize,
-    /// Output page count (the UI reads `pages` as a number).
-    pages: usize,
     page_reports: Vec<PageReport>,
+    pipeline: Option<pipeline::PipelineStats>,
     /// Human-readable lines for the UI log pane.
     log: Vec<String>,
     warnings: Vec<String>,
@@ -458,18 +226,91 @@ struct ConvertReport {
     error: Option<String>,
 }
 
+impl ConvertReport {
+    fn new(input: &str, output: &str, model: &str) -> Self {
+        Self {
+            ok: false,
+            version: VERSION.to_string(),
+            mode: "facsimile".to_string(),
+            input: input.to_string(),
+            output: output.to_string(),
+            input_pages: 0,
+            output_pages: 0,
+            pages: 0,
+            render_dpi: render::RENDER_DPI,
+            pdfium_build: render::PDFIUM_BUILD.to_string(),
+            layout_text_chars: 0,
+            output_text_chars: 0,
+            empty_pages: Vec::new(),
+            sparse_pages: Vec::new(),
+            obscured_blocks: 0,
+            ollama_reachable: false,
+            ollama_model: model.to_string(),
+            ollama_model_present: false,
+            vision_pages: 0,
+            ollama_pages_cleaned: 0,
+            page_reports: Vec::new(),
+            pipeline: None,
+            log: Vec::new(),
+            warnings: Vec::new(),
+            renderer_note: format!(
+                "Pdfium {} bundled beside the app; pages rendered at {} dpi",
+                render::PDFIUM_BUILD,
+                render::RENDER_DPI as u32
+            ),
+            error: None,
+        }
+    }
+}
+
 fn convert(input: &str, output: &str, url: &str, model: &str) -> ConvertReport {
     let mut report = convert_inner(input, output, url, model);
     report.pages = report.output_pages;
-    let mut log = vec![format!(
-        "{} page(s) in, {} page(s) out, {} selectable chars verified",
-        report.input_pages, report.output_pages, report.output_text_chars
-    )];
-    if report.ollama_pages_cleaned > 0 {
+    let mut log = Vec::new();
+    if report.ok {
         log.push(format!(
-            "Ollama ({}) cleaned {} page(s)",
-            report.ollama_model, report.ollama_pages_cleaned
+            "{} page(s) in, {} page(s) out (facsimile, {} dpi), {} selectable chars verified",
+            report.input_pages,
+            report.output_pages,
+            report.render_dpi as u32,
+            report.output_text_chars
         ));
+        if let Some(p) = &report.pipeline {
+            log.push(format!(
+                "pipeline: wall {} ms | render {} ms | png {} ms | vision {} ms \
+                 (queue wait {} ms) | cleanup {} ms | rebuild {} ms | verify {} ms",
+                p.wall_ms,
+                p.render_total_ms,
+                p.png_encode_total_ms,
+                p.vision_total_ms,
+                p.vision_queue_wait_total_ms,
+                p.cleanup_total_ms,
+                p.rebuild_ms,
+                p.verify_total_ms
+            ));
+            log.push(format!(
+                "cpu pools: {}+{} workers, utilization {:.0}%{} | gpu: {}",
+                p.cpu_workers_render,
+                p.cpu_workers_cleanup,
+                p.cpu_pool_utilization * 100.0,
+                p.process_cpu_ms
+                    .map(|ms| format!(", process cpu {ms} ms"))
+                    .unwrap_or_default(),
+                match (p.gpu_util_avg_pct, p.gpu_util_max_pct) {
+                    (Some(avg), Some(max)) => format!(
+                        "avg {avg:.0}%, max {max:.0}% ({} samples, nvidia-smi)",
+                        p.gpu_samples
+                    ),
+                    _ => p.gpu_note.clone(),
+                }
+            ));
+        }
+        if report.obscured_blocks > 0 {
+            log.push(format!(
+                "{} obscured block(s) left blank and flagged — not guessed",
+                report.obscured_blocks
+            ));
+        }
     }
     for pr in &report.page_reports {
         for w in &pr.warnings {
@@ -485,163 +326,223 @@ fn convert(input: &str, output: &str, url: &str, model: &str) -> ConvertReport {
 }
 
 fn convert_inner(input: &str, output: &str, url: &str, model: &str) -> ConvertReport {
-    let mut report = ConvertReport {
-        ok: false,
-        version: VERSION.to_string(),
-        input: input.to_string(),
-        output: output.to_string(),
-        input_pages: 0,
-        output_pages: 0,
-        input_text_chars: 0,
-        output_text_chars: 0,
-        empty_pages: Vec::new(),
-        sparse_pages: Vec::new(),
-        ollama_reachable: false,
-        ollama_model: model.to_string(),
-        ollama_model_present: false,
-        ollama_pages_cleaned: 0,
-        pages: 0,
-        page_reports: Vec::new(),
-        log: Vec::new(),
-        warnings: Vec::new(),
-        renderer_note: RENDERER_NOTE.to_string(),
-        error: None,
-    };
-
+    let mut report = ConvertReport::new(input, output, model);
     let in_path = Path::new(input);
+    let out_path = Path::new(output);
     if !in_path.is_file() {
         report.error = Some(format!("input file not found: {input}"));
         return report;
     }
-    if Path::new(output) == in_path {
+    if out_path == in_path {
         report.error = Some("output path must differ from input path".to_string());
         return report;
     }
 
-    let pages = match extract_pages(in_path) {
-        Ok(p) => p,
+    // Preflight 1: Pdfium + readable source geometry.
+    let sizes = match render::page_sizes(in_path) {
+        Ok(s) => s,
         Err(e) => {
             report.error = Some(e);
             return report;
         }
     };
-    report.input_pages = pages.len();
+    report.input_pages = sizes.len();
 
+    // Preflight 2: Ollama + vision model. No model, no conversion —
+    // a text-only reflow would silently lose the layout, diagrams,
+    // and every scanned page, so it is not offered as a fallback.
     let check = ollama_check(url, model);
     report.ollama_reachable = check.reachable;
     report.ollama_model_present = check.model_present;
-    let use_ollama = check.reachable && check.model_present;
-    if !use_ollama {
-        report.warnings.push(format!(
-            "Ollama cleanup skipped ({}); raw embedded text used",
-            check.error.as_deref().unwrap_or("not available")
+    if !check.reachable || !check.model_present {
+        report.error = Some(format!(
+            "{} Conversion stopped: PaperTrail needs the local vision model \
+             '{model}' to read page layout, and will not fall back to a \
+             text-only reflow. Start Ollama and run: ollama pull {model}",
+            check.error.as_deref().unwrap_or("Ollama unavailable.")
         ));
+        return report;
     }
 
-    let mut texts: Vec<String> = Vec::with_capacity(pages.len());
-    for page in &pages {
-        let input_chars = page.text.chars().count();
-        let non_ws = page.text.chars().filter(|c| !c.is_whitespace()).count();
-        let empty = non_ws == 0;
-        let sparse = non_ws < SPARSE_MIN_CHARS;
-        report.input_text_chars += input_chars;
-        if empty {
-            report.empty_pages.push(page.number);
+    // Render -> vision -> cleanup, in parallel (see pipeline).
+    let pipeline_out = match pipeline::run_pipeline(in_path, &sizes, url, model) {
+        Ok(o) => o,
+        Err(e) => {
+            report.error = Some(e);
+            return report;
         }
-        if sparse {
-            report.sparse_pages.push(page.number);
-        }
+    };
+    let mut pages = pipeline_out.pages;
+    let mut stats = pipeline_out.stats;
+    report.vision_pages = pages.len();
+    report.ollama_pages_cleaned = pages.len();
 
-        let mut page_warnings = Vec::new();
-        let (text, source) = if empty {
-            page_warnings.push(
-                "no embedded text (image-only page?); placeholder written, OCR/vision not run"
-                    .to_string(),
-            );
-            (String::new(), "none".to_string())
-        } else if sparse {
-            page_warnings.push(format!(
-                "sparse embedded text ({non_ws} non-whitespace chars); kept as-is, \
-                 no renderer for vision OCR yet"
-            ));
-            (page.text.clone(), "embedded-text".to_string())
-        } else if use_ollama && input_chars <= MAX_OLLAMA_CHARS {
-            match ollama_clean_page(url, model, page.number, &page.text) {
-                Some(cleaned) => {
-                    report.ollama_pages_cleaned += 1;
-                    (cleaned, "ollama-cleaned".to_string())
-                }
-                None => {
-                    page_warnings.push(
-                        "Ollama cleanup failed or dropped too much text; raw text kept"
-                            .to_string(),
-                    );
-                    (page.text.clone(), "embedded-text".to_string())
-                }
-            }
-        } else {
-            if use_ollama {
-                page_warnings.push(format!(
-                    "page text over {MAX_OLLAMA_CHARS} chars; Ollama cleanup skipped"
-                ));
-            }
-            (page.text.clone(), "embedded-text".to_string())
-        };
-
-        report.page_reports.push(PageReport {
-            page: page.number,
-            input_chars,
-            sparse,
-            empty,
-            source,
-            warnings: page_warnings,
-        });
-        texts.push(text);
-    }
-
+    // Rebuild to a temp file beside the output; only a verified
+    // document is moved into place, so a failure never leaves a
+    // partial or placeholder PDF at the output path.
+    let tmp_path: PathBuf = {
+        let mut s = out_path.as_os_str().to_os_string();
+        s.push(".papertrail-tmp.pdf");
+        PathBuf::from(s)
+    };
     let title = in_path
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "PaperTrail".to_string());
-    match rebuild_pdf(&pages, &texts, Path::new(output), &title) {
+    let t = Instant::now();
+    let rebuild_result = rebuild::rebuild_pdf(&pages, &tmp_path, &title);
+    stats.rebuild_ms = t.elapsed().as_millis() as u64;
+    match rebuild_result {
         Ok(n) => report.output_pages = n,
         Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            report.pipeline = Some(stats);
             report.error = Some(e);
             return report;
         }
     }
     if report.output_pages != report.input_pages {
-        report.warnings.push(format!(
-            "output has {} pages for {} source pages (long pages spill onto \
-             continuation pages)",
+        let _ = std::fs::remove_file(&tmp_path);
+        report.pipeline = Some(stats);
+        report.error = Some(format!(
+            "internal fault: rebuilt {} pages for {} source pages; output not written",
             report.output_pages, report.input_pages
         ));
+        return report;
     }
 
-    // Verification: re-open the output and measure its text layer.
-    match extract_pages(Path::new(output)) {
-        Ok(out_pages) => {
-            report.output_text_chars =
-                out_pages.iter().map(|p| p.text.chars().count()).sum();
-            let empty_out: Vec<u32> = out_pages
-                .iter()
-                .filter(|p| p.text.trim().is_empty())
-                .map(|p| p.number)
-                .collect();
-            if !empty_out.is_empty() {
-                report
-                    .warnings
-                    .push(format!("output pages with no selectable text: {empty_out:?}"));
-            }
-            if report.output_text_chars == 0 {
-                report
-                    .warnings
-                    .push("verification: output has no selectable text at all".to_string());
+    // Verification: output ink masks (CPU pool) + selectable text.
+    let verify_start = Instant::now();
+    let masks = match pipeline::render_output_masks(&tmp_path, &pages) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            report.pipeline = Some(stats);
+            report.error = Some(e);
+            return report;
+        }
+    };
+    let output_texts: Vec<String> = match lopdf::Document::load(&tmp_path) {
+        Ok(doc) => (1..=pages.len() as u32)
+            .map(|n| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    doc.extract_text(&[n]).unwrap_or_default()
+                }))
+                .unwrap_or_default()
+            })
+            .collect(),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            report.pipeline = Some(stats);
+            report.error = Some(format!("verification could not re-open the rebuilt PDF: {e}"));
+            return report;
+        }
+    };
+
+    for (i, page) in pages.iter_mut().enumerate() {
+        let (mask, verify_ms) = &masks[i];
+        page.timings.verify_ms = *verify_ms;
+        let verification = verify::verify_page(page, mask, &output_texts[i]);
+        let layout_text = page.layout.expected_text();
+        let layout_chars = layout_text.chars().count();
+        let output_chars = output_texts[i].chars().count();
+        report.layout_text_chars += layout_chars;
+        report.output_text_chars += output_chars;
+        report.obscured_blocks += page.layout.obscured_count();
+        let empty = page.layout.blocks.is_empty();
+        let sparse = layout_chars < 20;
+        if empty {
+            report.empty_pages.push((i + 1) as u32);
+        }
+        if sparse {
+            report.sparse_pages.push((i + 1) as u32);
+        }
+        let mut blocks: BTreeMap<String, usize> = BTreeMap::new();
+        for kind in [
+            layout::BlockKind::Text,
+            layout::BlockKind::Diagram,
+            layout::BlockKind::Image,
+            layout::BlockKind::Rule,
+            layout::BlockKind::Box,
+            layout::BlockKind::Table,
+            layout::BlockKind::Badge,
+            layout::BlockKind::Qr,
+            layout::BlockKind::SectionBar,
+        ] {
+            let n = page.layout.count(kind);
+            if n > 0 {
+                blocks.insert(kind.as_str().to_string(), n);
             }
         }
-        Err(e) => report.warnings.push(format!("verification re-open failed: {e}")),
+        let crop_modes: BTreeMap<String, String> = page
+            .crops
+            .iter()
+            .enumerate()
+            .filter_map(|(bi, c)| c.as_ref().map(|c| (bi.to_string(), c.mode.to_string())))
+            .collect();
+        let mut warnings = page.layout.warnings.clone();
+        warnings.extend(verification.warnings.iter().cloned());
+        if empty {
+            warnings.push(
+                "vision model reported no blocks on this page; page rebuilt blank".to_string(),
+            );
+        }
+        report.page_reports.push(PageReport {
+            page: (i + 1) as u32,
+            width_pt: page.width_pt,
+            height_pt: page.height_pt,
+            blocks,
+            crop_modes,
+            obscured_blocks: page.layout.obscured_count(),
+            min_block_confidence: page
+                .layout
+                .blocks
+                .iter()
+                .filter_map(|b| b.confidence)
+                .fold(None, |a: Option<f32>, c| Some(a.map_or(c, |x| x.min(c)))),
+            layout_text_chars: layout_chars,
+            output_text_chars: output_chars,
+            sparse,
+            empty,
+            source: "vision-layout".to_string(),
+            timings: PageTimingsJson {
+                render_ms: page.timings.render_ms,
+                png_encode_ms: page.timings.png_encode_ms,
+                vision_queue_wait_ms: page.timings.vision_queue_wait_ms,
+                vision_ms: page.timings.vision_ms,
+                cleanup_ms: page.timings.cleanup_ms,
+                verify_ms: page.timings.verify_ms,
+            },
+            verification: Some(verification),
+            warnings,
+        });
+    }
+    stats.verify_total_ms = verify_start.elapsed().as_millis() as u64;
+    report.pipeline = Some(stats);
+
+    // Structural verification gate: layout text existed but none of
+    // it landed as selectable text = broken rebuild, do not ship it.
+    if report.layout_text_chars > 0 && report.output_text_chars == 0 {
+        let _ = std::fs::remove_file(&tmp_path);
+        report.error = Some(
+            "verification failed: rebuilt PDF has no selectable text although the \
+             layout contained text; output not written"
+                .to_string(),
+        );
+        return report;
     }
 
+    if let Err(e) = std::fs::rename(&tmp_path, out_path) {
+        // Cross-device or locked destination: copy then remove.
+        if let Err(e2) = std::fs::copy(&tmp_path, out_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            report.error = Some(format!(
+                "could not move rebuilt PDF into place ({e}; copy: {e2})"
+            ));
+            return report;
+        }
+        let _ = std::fs::remove_file(&tmp_path);
+    }
     report.ok = true;
     report
 }
@@ -678,7 +579,8 @@ pub extern "C" fn pt_ollama_check(url: *const c_char, model: *const c_char) -> *
 }
 
 /// JSON conversion report (see ConvertReport). `url`/`model` may be
-/// NULL/empty for the defaults; conversion still runs without Ollama.
+/// NULL/empty for the defaults. Without Pdfium or the vision model
+/// this returns ok:false with a named error and writes nothing.
 #[no_mangle]
 pub extern "C" fn pt_convert(
     input: *const c_char,
@@ -706,57 +608,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wrap_and_sanitize() {
-        assert_eq!(wrap_line("one two three", 7), vec!["one two", "three"]);
-        assert_eq!(wrap_line("", 10), vec![""]);
-        assert_eq!(sanitize("a\u{2019}b\u{2022}c\u{4E2D}"), "a'b-c");
-        assert!(is_heading("WARNING"));
-        assert!(!is_heading("Warning: read this first please"));
+    fn missing_input_is_json_error_not_panic() {
+        let r = convert("/nonexistent/nope.pdf", "/tmp/out.pdf", DEFAULT_OLLAMA_URL, DEFAULT_MODEL);
+        assert!(!r.ok);
+        assert!(r.error.unwrap().contains("not found"));
     }
 
     #[test]
-    fn convert_roundtrip_without_ollama() {
-        // Build a 2-page source (one text page, one empty), convert
-        // it with Ollama pointed at a dead port, and check the
-        // report: selectable text out, empty page flagged.
-        let dir = std::env::temp_dir().join("papertrail-test");
+    fn no_ollama_is_clear_error_and_writes_nothing() {
+        // A real (tiny) source PDF, Ollama pointed at a dead port:
+        // conversion must fail loudly, not reflow the embedded text.
+        let dir = std::env::temp_dir().join("papertrail-no-ollama-test");
         std::fs::create_dir_all(&dir).unwrap();
         let src = dir.join("src.pdf");
         let dst = dir.join("dst.pdf");
-        let pages = vec![
-            SourcePage {
-                number: 1,
-                text: "WARNING\nStep 1: Attach the side panel with four bolts.".into(),
-                width_pt: 612.0,
-                height_pt: 792.0,
-            },
-            // Sparse (not empty): rebuild_pdf would write a
-            // placeholder for a truly empty page, masking it.
-            SourcePage { number: 2, text: "Fig. 2".into(), width_pt: 612.0, height_pt: 792.0 },
-        ];
-        let texts: Vec<String> = pages.iter().map(|p| p.text.clone()).collect();
-        rebuild_pdf(&pages, &texts, &src, "test").unwrap();
-
+        let _ = std::fs::remove_file(&dst);
+        // Minimal one-page PDF with embedded text.
+        let pdf = b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n\
+            2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n\
+            3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]\
+            /Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>endobj\n\
+            4 0 obj<</Length 44>>stream\nBT /F1 12 Tf 72 720 Td (Hello) Tj ET\nendstream endobj\n\
+            5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\n\
+            trailer<</Root 1 0 R>>\n%%EOF\n";
+        std::fs::write(&src, pdf).unwrap();
+        // Without Pdfium in the test environment this fails at the
+        // renderer preflight instead; either way: named error, no
+        // output file, no silent fallback.
         let r = convert(
             src.to_str().unwrap(),
             dst.to_str().unwrap(),
             "http://127.0.0.1:9",
             DEFAULT_MODEL,
         );
-        assert!(r.ok, "convert failed: {:?}", r.error);
-        assert_eq!(r.input_pages, 2);
-        assert_eq!(r.output_pages, 2);
-        assert!(r.output_text_chars > 40, "output chars: {}", r.output_text_chars);
-        assert!(r.empty_pages.is_empty());
-        assert_eq!(r.sparse_pages, vec![2]);
-        assert!(!r.ollama_reachable);
-        assert_eq!(r.ollama_pages_cleaned, 0);
-    }
-
-    #[test]
-    fn missing_input_is_json_error_not_panic() {
-        let r = convert("/nonexistent/nope.pdf", "/tmp/out.pdf", DEFAULT_OLLAMA_URL, DEFAULT_MODEL);
-        assert!(!r.ok);
-        assert!(r.error.unwrap().contains("not found"));
+        assert!(!r.ok, "must not succeed without vision: {:?}", r.error);
+        let err = r.error.unwrap();
+        assert!(
+            err.contains("vision") || err.contains("Pdfium") || err.contains("Ollama"),
+            "error should name the missing piece: {err}"
+        );
+        assert!(!dst.exists(), "no output may be written on failure");
     }
 }

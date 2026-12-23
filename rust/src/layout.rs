@@ -1,0 +1,647 @@
+//! Vision layout schema: the contract between the Ollama vision
+//! model (qwen2.5vl by default) and the facsimile rebuilder.
+//!
+//! The model returns one JSON object per page:
+//!
+//! ```json
+//! {"blocks":[
+//!   {"kind":"text","bbox":[x0,y0,x1,y1],"text":"...","font_size_pt":10,
+//!    "bold":false,"italic":false,"align":"left","color":"#000000"},
+//!   {"kind":"diagram","bbox":[...]},
+//!   {"kind":"qr","bbox":[...]},
+//!   {"kind":"rule","bbox":[...]},
+//!   {"kind":"box","bbox":[...],"fill":"#ffffff","stroke":"#000000"},
+//!   {"kind":"section_bar","bbox":[...],"text":"...","fill":"#000000",
+//!    "color":"#ffffff"},
+//!   {"kind":"badge","bbox":[...],"text":"A","fill":"#000000",
+//!    "color":"#ffffff"},
+//!   {"kind":"table","bbox":[...],"rows":[["A","B"],["1","2"]],
+//!    "col_x":[0,500,1000],"row_y":[0,500,1000]}
+//! ]}
+//! ```
+//!
+//! `bbox` is `[x0, y0, x1, y1]`, origin top-left, integers in
+//! 0..=1000 relative to the page (the grounding convention
+//! qwen2.5-vl is trained on). The parser also accepts 0..=1 floats
+//! and `{x0,y0,x1,y1}` objects, because local models drift; anything
+//! else is a hard error, never a guessed layout.
+//!
+//! Obscured content: a block the model cannot actually read carries
+//! `"obscured": true` and empty text. Validation *strips* any text
+//! attached to an obscured block, so a hallucinated guess can never
+//! reach the output — it is flagged in the report instead.
+
+use serde::Deserialize;
+
+/// Normalized bounding box, origin top-left, all fields in 0..=1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BBox {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+}
+
+impl BBox {
+    pub fn width(&self) -> f32 {
+        (self.x1 - self.x0).max(0.0)
+    }
+    pub fn height(&self) -> f32 {
+        (self.y1 - self.y0).max(0.0)
+    }
+    pub fn area(&self) -> f32 {
+        self.width() * self.height()
+    }
+    /// Intersection area with another box (0 when disjoint).
+    pub fn intersection_area(&self, other: &BBox) -> f32 {
+        let w = (self.x1.min(other.x1) - self.x0.max(other.x0)).max(0.0);
+        let h = (self.y1.min(other.y1) - self.y0.max(other.y0)).max(0.0);
+        w * h
+    }
+    /// Pixel rect `[x, y, w, h]` inside an image of `iw` x `ih`,
+    /// clamped to the image, at least 1x1.
+    pub fn to_pixels(&self, iw: u32, ih: u32) -> (u32, u32, u32, u32) {
+        let x = (self.x0 * iw as f32).floor().clamp(0.0, iw.saturating_sub(1) as f32) as u32;
+        let y = (self.y0 * ih as f32).floor().clamp(0.0, ih.saturating_sub(1) as f32) as u32;
+        let x1 = (self.x1 * iw as f32).ceil().clamp(x as f32 + 1.0, iw as f32) as u32;
+        let y1 = (self.y1 * ih as f32).ceil().clamp(y as f32 + 1.0, ih as f32) as u32;
+        (x, y, x1 - x, y1 - y)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockKind {
+    Text,
+    Diagram,
+    Image,
+    Rule,
+    Box,
+    Table,
+    Badge,
+    Qr,
+    SectionBar,
+}
+
+impl BlockKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BlockKind::Text => "text",
+            BlockKind::Diagram => "diagram",
+            BlockKind::Image => "image",
+            BlockKind::Rule => "rule",
+            BlockKind::Box => "box",
+            BlockKind::Table => "table",
+            BlockKind::Badge => "badge",
+            BlockKind::Qr => "qr",
+            BlockKind::SectionBar => "section_bar",
+        }
+    }
+    /// Raster crop carried over from the source render.
+    pub fn is_crop(&self) -> bool {
+        matches!(self, BlockKind::Diagram | BlockKind::Image | BlockKind::Qr)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Align {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone)]
+pub struct Block {
+    pub kind: BlockKind,
+    pub bbox: BBox,
+    /// Exact visible text (text/badge/section_bar/box). Always empty
+    /// when `obscured` — enforced by validation.
+    pub text: String,
+    pub font_size_pt: Option<f32>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub align: Align,
+    /// Text color, RGB 0..=1.
+    pub color: Option<(f32, f32, f32)>,
+    /// Fill color for box/badge/section_bar/table header, RGB 0..=1.
+    pub fill: Option<(f32, f32, f32)>,
+    /// Stroke color for box/rule/table grid, RGB 0..=1.
+    pub stroke: Option<(f32, f32, f32)>,
+    /// Stroke thickness in points (rule/box/table), if reported.
+    pub line_width_pt: Option<f32>,
+    /// Table cell text, row-major.
+    pub rows: Vec<Vec<String>>,
+    /// Draw table grid lines. False for unruled label/value lists
+    /// and contents pages (benchmark: inventing rules the source
+    /// does not have is a facsimile defect, not a cleanup).
+    pub grid: bool,
+    /// Table column boundaries, normalized 0..=1 *within the table
+    /// bbox* (first 0, last 1). Empty = divide evenly.
+    pub col_x: Vec<f32>,
+    /// Table row boundaries, same convention as `col_x`.
+    pub row_y: Vec<f32>,
+    /// The model could not read this block. Flagged, never guessed.
+    pub obscured: bool,
+    pub confidence: Option<f32>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PageLayout {
+    pub blocks: Vec<Block>,
+    /// Non-fatal repairs/flags found during validation.
+    pub warnings: Vec<String>,
+}
+
+impl PageLayout {
+    pub fn count(&self, kind: BlockKind) -> usize {
+        self.blocks.iter().filter(|b| b.kind == kind).count()
+    }
+    pub fn obscured_count(&self) -> usize {
+        self.blocks.iter().filter(|b| b.obscured).count()
+    }
+    /// All native text this layout should put in the output
+    /// (obscured blocks contribute nothing).
+    pub fn expected_text(&self) -> String {
+        let mut s = String::new();
+        for b in &self.blocks {
+            if b.obscured {
+                continue;
+            }
+            if !b.text.is_empty() {
+                s.push_str(&b.text);
+                s.push('\n');
+            }
+            for row in &b.rows {
+                for cell in row {
+                    s.push_str(cell);
+                    s.push('\n');
+                }
+            }
+        }
+        s
+    }
+}
+
+// ------------------------------------------------------------ raw JSON
+
+#[derive(Debug, Deserialize)]
+struct RawLayout {
+    blocks: Vec<RawBlock>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawBlock {
+    kind: String,
+    bbox: serde_json::Value,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    font_size_pt: Option<f32>,
+    #[serde(default)]
+    bold: Option<bool>,
+    #[serde(default)]
+    italic: Option<bool>,
+    #[serde(default)]
+    underline: Option<bool>,
+    #[serde(default)]
+    align: Option<String>,
+    #[serde(default)]
+    color: Option<serde_json::Value>,
+    #[serde(default)]
+    fill: Option<serde_json::Value>,
+    #[serde(default)]
+    stroke: Option<serde_json::Value>,
+    #[serde(default)]
+    line_width_pt: Option<f32>,
+    #[serde(default)]
+    rows: Option<Vec<Vec<serde_json::Value>>>,
+    #[serde(default)]
+    grid: Option<bool>,
+    #[serde(default)]
+    col_x: Option<Vec<f32>>,
+    #[serde(default)]
+    row_y: Option<Vec<f32>>,
+    #[serde(default)]
+    obscured: Option<bool>,
+    #[serde(default)]
+    confidence: Option<f32>,
+}
+
+fn parse_kind(s: &str) -> Result<BlockKind, String> {
+    match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "text" | "paragraph" | "heading" | "caption" | "label" => Ok(BlockKind::Text),
+        "diagram" | "drawing" | "figure" | "illustration" | "line_art" => Ok(BlockKind::Diagram),
+        "image" | "photo" | "picture" | "logo" | "icon" => Ok(BlockKind::Image),
+        "rule" | "line" | "divider" | "hr" => Ok(BlockKind::Rule),
+        "box" | "border" | "frame" | "panel" | "rectangle" => Ok(BlockKind::Box),
+        "table" | "grid" => Ok(BlockKind::Table),
+        "badge" | "pill" | "chip" | "tag" => Ok(BlockKind::Badge),
+        "qr" | "qr_code" | "qrcode" | "barcode" => Ok(BlockKind::Qr),
+        "section_bar" | "bar" | "header_bar" | "banner" | "section_header" => {
+            Ok(BlockKind::SectionBar)
+        }
+        other => Err(format!("unknown block kind '{other}'")),
+    }
+}
+
+/// One coordinate list -> normalized 0..=1. Values above 1 are read
+/// as the 0..=1000 grounding scale.
+fn normalize_coords(mut v: [f32; 4]) -> Result<BBox, String> {
+    if v.iter().any(|c| !c.is_finite()) {
+        return Err("bbox contains a non-finite coordinate".to_string());
+    }
+    if v.iter().any(|c| *c > 1.0) {
+        for c in &mut v {
+            *c /= 1000.0;
+        }
+    }
+    let b = BBox {
+        x0: v[0].clamp(0.0, 1.0),
+        y0: v[1].clamp(0.0, 1.0),
+        x1: v[2].clamp(0.0, 1.0),
+        y1: v[3].clamp(0.0, 1.0),
+    };
+    if b.x1 <= b.x0 || b.y1 <= b.y0 {
+        return Err(format!(
+            "bbox has no area: [{}, {}, {}, {}]",
+            v[0], v[1], v[2], v[3]
+        ));
+    }
+    Ok(b)
+}
+
+fn parse_bbox(v: &serde_json::Value) -> Result<BBox, String> {
+    if let Some(arr) = v.as_array() {
+        if arr.len() != 4 {
+            return Err(format!("bbox array must have 4 numbers, got {}", arr.len()));
+        }
+        let mut coords = [0f32; 4];
+        for (i, item) in arr.iter().enumerate() {
+            coords[i] = item
+                .as_f64()
+                .ok_or_else(|| "bbox entries must be numbers".to_string())? as f32;
+        }
+        return normalize_coords(coords);
+    }
+    if let Some(obj) = v.as_object() {
+        let get = |keys: &[&str]| -> Result<f32, String> {
+            for k in keys {
+                if let Some(n) = obj.get(*k).and_then(|x| x.as_f64()) {
+                    return Ok(n as f32);
+                }
+            }
+            Err(format!("bbox object missing {}", keys[0]))
+        };
+        return normalize_coords([
+            get(&["x0", "left", "x_min", "xmin"])?,
+            get(&["y0", "top", "y_min", "ymin"])?,
+            get(&["x1", "right", "x_max", "xmax"])?,
+            get(&["y1", "bottom", "y_max", "ymax"])?,
+        ]);
+    }
+    Err("bbox must be [x0,y0,x1,y1] or an object".to_string())
+}
+
+/// "#rrggbb" / "#rgb" / [r,g,b] (0-255 or 0-1) -> RGB 0..=1.
+fn parse_color(v: &Option<serde_json::Value>) -> Option<(f32, f32, f32)> {
+    let v = v.as_ref()?;
+    if let Some(s) = v.as_str() {
+        let hex = s.trim().trim_start_matches('#');
+        let parse = |h: &str| u8::from_str_radix(h, 16).ok().map(|n| n as f32 / 255.0);
+        return match hex.len() {
+            6 => Some((parse(&hex[0..2])?, parse(&hex[2..4])?, parse(&hex[4..6])?)),
+            3 => Some((
+                parse(&hex[0..1].repeat(2))?,
+                parse(&hex[1..2].repeat(2))?,
+                parse(&hex[2..3].repeat(2))?,
+            )),
+            _ => None,
+        };
+    }
+    if let Some(arr) = v.as_array() {
+        if arr.len() >= 3 {
+            let mut c = [0f32; 3];
+            for i in 0..3 {
+                c[i] = arr[i].as_f64()? as f32;
+            }
+            if c.iter().any(|x| *x > 1.0) {
+                for x in &mut c {
+                    *x /= 255.0;
+                }
+            }
+            return Some((
+                c[0].clamp(0.0, 1.0),
+                c[1].clamp(0.0, 1.0),
+                c[2].clamp(0.0, 1.0),
+            ));
+        }
+    }
+    None
+}
+
+/// Table boundaries: accept 0..=1000 page coords, 0..=1 page coords,
+/// or 0..=1 within-table coords; return within-table 0..=1 sorted,
+/// or empty when unusable (caller divides evenly).
+fn normalize_boundaries(raw: &Option<Vec<f32>>, bbox_lo: f32, bbox_hi: f32) -> Vec<f32> {
+    let Some(vals) = raw else { return Vec::new() };
+    if vals.len() < 2 || vals.iter().any(|v| !v.is_finite()) {
+        return Vec::new();
+    }
+    let span = (bbox_hi - bbox_lo).max(f32::EPSILON);
+    let mut out: Vec<f32> = vals
+        .iter()
+        .map(|v| {
+            let page = if *v > 1.0 { v / 1000.0 } else { *v };
+            // Page coords land inside [bbox_lo, bbox_hi]; within-table
+            // coords land in [0, 1] but usually outside the bbox range
+            // unless the table spans the full page. Prefer page coords
+            // when the whole set fits the bbox, else within-table.
+            page
+        })
+        .collect();
+    let fits_bbox = out.iter().all(|v| *v >= bbox_lo - 0.02 && *v <= bbox_hi + 0.02);
+    if fits_bbox && (bbox_lo > 0.02 || bbox_hi < 0.98) {
+        for v in &mut out {
+            *v = (*v - bbox_lo) / span;
+        }
+    }
+    for v in &mut out {
+        *v = v.clamp(0.0, 1.0);
+    }
+    out.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    out.dedup_by(|a, b| (*a - *b).abs() < 0.001);
+    if out.len() < 2 {
+        return Vec::new();
+    }
+    out[0] = 0.0;
+    let last = out.len() - 1;
+    out[last] = 1.0;
+    out
+}
+
+/// Parse + validate one page of vision layout JSON. `content` is the
+/// raw model reply; markdown fences and leading prose are tolerated,
+/// anything structurally wrong is an error naming the block.
+pub fn parse_layout(content: &str) -> Result<PageLayout, String> {
+    let json = extract_json_object(content)
+        .ok_or_else(|| "vision reply contains no JSON object".to_string())?;
+    let raw: RawLayout = serde_json::from_str(&json)
+        .map_err(|e| format!("vision layout JSON does not match the schema: {e}"))?;
+
+    let mut layout = PageLayout::default();
+    for (i, rb) in raw.blocks.into_iter().enumerate() {
+        let kind = parse_kind(&rb.kind).map_err(|e| format!("block {i}: {e}"))?;
+        let bbox = parse_bbox(&rb.bbox).map_err(|e| format!("block {i} ({}): {e}", kind.as_str()))?;
+        let obscured = rb.obscured.unwrap_or(false);
+        let mut text = rb.text.unwrap_or_default();
+        if obscured && !text.trim().is_empty() {
+            // Never guessed: text the model claims it cannot read is
+            // dropped, and the drop is on the record.
+            layout.warnings.push(format!(
+                "block {i} ({}) marked obscured but carried text; text dropped, not guessed",
+                kind.as_str()
+            ));
+            text = String::new();
+        }
+        let rows: Vec<Vec<String>> = rb
+            .rows
+            .unwrap_or_default()
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|cell| match cell {
+                        serde_json::Value::String(s) => s,
+                        serde_json::Value::Null => String::new(),
+                        other => other.to_string(),
+                    })
+                    .collect()
+            })
+            .collect();
+        if obscured && rows.iter().flatten().any(|c| !c.trim().is_empty()) {
+            layout.warnings.push(format!(
+                "block {i} (table) marked obscured but carried cell text; cells dropped, not guessed"
+            ));
+        }
+        let rows = if obscured {
+            rows.into_iter()
+                .map(|row| row.into_iter().map(|_| String::new()).collect())
+                .collect()
+        } else {
+            rows
+        };
+        if kind == BlockKind::Text && text.trim().is_empty() && !obscured {
+            layout
+                .warnings
+                .push(format!("block {i} (text) has empty text and is not marked obscured"));
+        }
+        if let Some(c) = rb.confidence {
+            if c < 0.5 {
+                layout.warnings.push(format!(
+                    "block {i} ({}) has low vision confidence {c:.2}",
+                    kind.as_str()
+                ));
+            }
+        }
+        if kind == BlockKind::Table && rows.is_empty() && !obscured {
+            layout
+                .warnings
+                .push(format!("block {i} (table) has no rows"));
+        }
+        layout.blocks.push(Block {
+            kind,
+            bbox,
+            text,
+            font_size_pt: rb.font_size_pt.filter(|s| *s > 0.0 && *s < 200.0),
+            bold: rb.bold.unwrap_or(false),
+            italic: rb.italic.unwrap_or(false),
+            underline: rb.underline.unwrap_or(false),
+            align: match rb.align.as_deref().map(|a| a.trim().to_ascii_lowercase()) {
+                Some(a) if a == "center" || a == "centre" => Align::Center,
+                Some(a) if a == "right" => Align::Right,
+                _ => Align::Left,
+            },
+            color: parse_color(&rb.color),
+            fill: parse_color(&rb.fill),
+            stroke: parse_color(&rb.stroke),
+            line_width_pt: rb.line_width_pt.filter(|w| *w > 0.0 && *w < 50.0),
+            col_x: normalize_boundaries(&rb.col_x, bbox.x0, bbox.x1),
+            row_y: normalize_boundaries(&rb.row_y, bbox.y0, bbox.y1),
+            rows,
+            grid: rb.grid.unwrap_or(true),
+            obscured,
+            confidence: rb.confidence.filter(|c| (0.0..=1.0).contains(c)),
+        });
+    }
+    Ok(layout)
+}
+
+/// First balanced `{...}` object in the reply, string-aware.
+fn extract_json_object(content: &str) -> Option<String> {
+    let bytes = content.as_bytes();
+    let start = bytes.iter().position(|b| *b == b'{')?;
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (i, b) in bytes.iter().enumerate().skip(start) {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if *b == b'\\' {
+                escaped = true;
+            } else if *b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(content[start..=i].to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The per-page vision prompt. Kept exhaustive and literal: the
+/// rebuilder can only draw what is listed here, at the bbox given.
+pub fn vision_prompt(page: u32, page_count: usize, width_pt: f32, height_pt: f32) -> String {
+    format!(
+        "You are analysing page {page} of {page_count} of a scanned document \
+         (page size {width_pt:.0} x {height_pt:.0} pt) so it can be rebuilt as a \
+         native PDF that looks like the original. Return ONLY one JSON object, \
+         no markdown fences, no commentary:\n\
+         {{\"blocks\":[ ... ]}}\n\n\
+         Each block is one visible element, in reading order, with fields:\n\
+         - \"kind\": one of \"text\", \"diagram\", \"image\", \"rule\", \"box\", \
+         \"table\", \"badge\", \"qr\", \"section_bar\"\n\
+         - \"bbox\": [x0, y0, x1, y1] integers 0-1000 relative to the page, \
+         origin top-left, tightly bounding the element\n\
+         Kinds:\n\
+         - text: a paragraph, heading, caption, label, or list. One block per \
+         paragraph/column; keep line breaks as \\n inside \"text\". Copy the text \
+         EXACTLY as printed, every word, number, and punctuation mark; do not \
+         correct, translate, or summarise. Add \"font_size_pt\" (estimated print \
+         size in points), \"bold\", \"italic\", \"align\" (left/center/right), and \
+         \"color\" (\"#rrggbb\") when not plain black left-aligned body text.\n\
+         - diagram: line art / drawing / figure. Bbox around the drawing only; \
+         its caption is a separate text block. Text inside the drawing stays in \
+         the drawing, do not transcribe it.\n\
+         - image: photo, logo, or other raster picture.\n\
+         - qr: QR code or barcode. Bbox must include the full quiet zone \
+         (blank margin) around the code.\n\
+         - rule: a horizontal or vertical line. Bbox is the line's extent; \
+         add \"line_width_pt\" if thick.\n\
+         - box: a bordered rectangle/panel. Contents inside it are their own \
+         blocks. Add \"fill\" and \"stroke\" colours if not white/black.\n\
+         - section_bar: a filled header band. \"text\" is the band's title, \
+         \"fill\" the band colour, \"color\" the title colour.\n\
+         - badge: a small filled pill/circle/square label (e.g. a part letter). \
+         \"text\" is its label, \"fill\" its colour, \"color\" the label colour.\n\
+         - table: \"rows\" is an array of rows, each an array of cell strings \
+         copied exactly (empty string for an empty cell). \"col_x\" and \"row_y\" \
+         are the column/row boundary positions as 0-1000 page coordinates, \
+         including the outer edges. Do not also emit the cell text as text blocks. \
+         Add \"font_size_pt\" for table/badge/section_bar text too. \
+         Set \"grid\": false when the source has no ruled lines (label/value \
+         specification lists, contents pages); never invent rules.\n\n\
+         Rules:\n\
+         - Cover EVERYTHING visible: headers, footers, page numbers, warnings, \
+         small print. Nothing may be left out.\n\
+         - Never merge separate columns or distant elements into one block.\n\
+         - If any part is cut off, faded, covered, or illegible, still emit the \
+         block with its bbox and \"obscured\": true and \"text\": \"\". NEVER guess \
+         or invent text you cannot actually read.\n\
+         - Bboxes must not include neighbouring elements.\n\
+         - Preserve the source exactly: do not fix grammar, spacing, \
+         capitalisation, units, or punctuation, and do not add bold/italic \
+         the source does not have. Printed errors stay printed errors.\n\
+         - Screenshots, forms, and labelled product photos are single \
+         \"image\" blocks: do not transcribe or redraw the text inside them. \
+         Small icons (social, mail, warning symbols) are \"image\" blocks too.\n\
+         - Links/URLs: text block with its colour and \"underline\": true. \
+         Contents entries keep their dotted leaders and page numbers.\n\
+         - Ignore binder/punch holes and scan edge artefacts: never emit \
+         blocks for them. Text hidden under a hole or clipped by the page \
+         edge is obscured (above), even if context makes it guessable.\n\
+         - For a gradient section bar, report its dominant flat colour as \
+         \"fill\". Numbered circle/pill markers are \"badge\" blocks."
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_all_kinds_and_scales_bbox() {
+        let l = parse_layout(
+            r##"{"blocks":[
+              {"kind":"text","bbox":[100,50,900,120],"text":"Hello\nworld","font_size_pt":11,"bold":true},
+              {"kind":"diagram","bbox":[100,200,500,600]},
+              {"kind":"qr","bbox":[800,800,950,950]},
+              {"kind":"rule","bbox":[100,150,900,152]},
+              {"kind":"box","bbox":[90,180,910,700],"stroke":"#000000"},
+              {"kind":"section_bar","bbox":[0,0,1000,40],"text":"PARTS","fill":"#000","color":"#fff"},
+              {"kind":"badge","bbox":[100,720,140,760],"text":"A","fill":"#000000","color":"#ffffff"},
+              {"kind":"table","bbox":[100,780,900,980],"rows":[["A","B"],["1","2"]],
+               "col_x":[100,500,900],"row_y":[780,880,980]}
+            ]}"##,
+        )
+        .unwrap();
+        assert_eq!(l.blocks.len(), 8);
+        assert_eq!(l.blocks[0].bbox.x0, 0.1);
+        assert_eq!(l.blocks[0].bbox.y1, 0.12);
+        assert!(l.blocks[0].bold);
+        assert_eq!(l.blocks[5].fill, Some((0.0, 0.0, 0.0)));
+        assert_eq!(l.blocks[5].color, Some((1.0, 1.0, 1.0)));
+        // Table boundaries converted to within-table coords.
+        assert!((l.blocks[7].col_x[1] - 0.5).abs() < 0.001);
+        assert!((l.blocks[7].row_y[1] - 0.5).abs() < 0.001);
+        assert!(l.expected_text().contains("Hello"));
+        assert!(l.expected_text().contains("PARTS"));
+    }
+
+    #[test]
+    fn obscured_text_is_stripped_not_guessed() {
+        let l = parse_layout(
+            r#"{"blocks":[{"kind":"text","bbox":[0,0,500,100],
+               "text":"probably this","obscured":true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(l.blocks[0].text, "");
+        assert_eq!(l.obscured_count(), 1);
+        assert_eq!(l.warnings.len(), 1);
+        assert!(!l.expected_text().contains("probably"));
+    }
+
+    #[test]
+    fn tolerates_fences_and_float_bbox() {
+        let l = parse_layout(
+            "Here is the layout:\n```json\n{\"blocks\":[{\"kind\":\"text\",\
+             \"bbox\":[0.1,0.1,0.9,0.2],\"text\":\"x\"}]}\n```",
+        )
+        .unwrap();
+        assert_eq!(l.blocks[0].bbox.x1, 0.9);
+    }
+
+    #[test]
+    fn rejects_unknown_kind_and_degenerate_bbox() {
+        assert!(parse_layout(r#"{"blocks":[{"kind":"sparkle","bbox":[0,0,1,1]}]}"#).is_err());
+        assert!(parse_layout(r#"{"blocks":[{"kind":"text","bbox":[500,500,500,900],"text":"x"}]}"#)
+            .is_err());
+        assert!(parse_layout("no json here").is_err());
+    }
+
+    #[test]
+    fn bbox_pixels_clamp() {
+        let b = BBox { x0: 0.5, y0: 0.5, x1: 1.0, y1: 1.0 };
+        assert_eq!(b.to_pixels(100, 200), (50, 100, 50, 100));
+    }
+}

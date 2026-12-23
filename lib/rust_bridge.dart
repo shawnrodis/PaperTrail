@@ -1,7 +1,8 @@
 // Rust core bridge (RustDesk-style: Rust logic, Flutter UI).
 //
-// The conversion pipeline (render, cleanup, OCR fallback ladder,
-// rebuild, verify) lives in the Rust core and is exposed as a
+// The facsimile pipeline (Pdfium 300 dpi render, Ollama vision
+// layout, crop cleanup, rebuild, verify) lives in the Rust core
+// and is exposed as a
 // plain C ABI:
 //
 //   const char* pt_version(void);

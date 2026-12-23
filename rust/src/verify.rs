@@ -1,0 +1,288 @@
+//! Verification of the rebuilt PDF against the source page.
+//!
+//! Four checks per page, all reported (warnings, not silent fixes):
+//! - ink: source vs output ink masks on a coarse grid. A good
+//!   facsimile tracks closely; a dropped diagram or missing column
+//!   shows up as source-ink cells with no output ink. Thresholds
+//!   are deliberately loose — punch holes, gradient bars flattened
+//!   to one colour, and cleaned photo backgrounds all move ink
+//!   legitimately (benchmark pair: even a careful rebuild sat at
+//!   ink ratio 0.58–0.91, grid MAE 0.09–0.17).
+//! - text: layout text tokens vs the output's selectable text.
+//! - overlap: text blocks colliding with each other or with a QR
+//!   crop (text inside boxes/tables/badges/bars is by design).
+//! - miscrop: ink touching a crop's edge (bbox likely cut content;
+//!   for QR, a missing quiet zone), and output ink at the page edge
+//!   where the source had none.
+
+use crate::cleanup::PreparedPage;
+use crate::layout::BlockKind;
+use crate::render::InkMask;
+use serde::Serialize;
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct PageVerification {
+    pub source_ink_fraction: f32,
+    pub output_ink_fraction: f32,
+    pub ink_ratio: f32,
+    /// Mean absolute per-cell ink difference on a 16x16 grid.
+    pub ink_grid_mae: f32,
+    /// Grid cells with source ink but (almost) no output ink.
+    pub missing_ink_cells: usize,
+    /// Grid cells with output ink but (almost) no source ink.
+    pub extra_ink_cells: usize,
+    /// Fraction of expected layout tokens found in output text.
+    pub text_token_recall: f32,
+    pub expected_tokens: usize,
+    pub missing_tokens: Vec<String>,
+    pub overlaps: Vec<String>,
+    pub miscrops: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+fn grid(mask: &InkMask, n: u32) -> Vec<f32> {
+    let mut cells = vec![0f32; (n * n) as usize];
+    let mut counts = vec![0u32; (n * n) as usize];
+    for y in 0..mask.height {
+        for x in 0..mask.width {
+            let cx = (x * n / mask.width.max(1)).min(n - 1);
+            let cy = (y * n / mask.height.max(1)).min(n - 1);
+            let i = (cy * n + cx) as usize;
+            counts[i] += 1;
+            if mask.ink_at(x, y) {
+                cells[i] += 1.0;
+            }
+        }
+    }
+    for i in 0..cells.len() {
+        if counts[i] > 0 {
+            cells[i] /= counts[i] as f32;
+        }
+    }
+    cells
+}
+
+fn tokens(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.len() > 1)
+        .map(|t| t.to_string())
+        .collect()
+}
+
+/// Multiset token recall: how much of the expected text actually
+/// landed in the output's selectable text layer.
+pub fn text_recall(expected: &str, actual: &str) -> (f32, usize, Vec<String>) {
+    let exp = tokens(expected);
+    if exp.is_empty() {
+        return (1.0, 0, Vec::new());
+    }
+    let mut have: HashMap<String, usize> = HashMap::new();
+    for t in tokens(actual) {
+        *have.entry(t).or_default() += 1;
+    }
+    let mut found = 0usize;
+    let mut missing: Vec<String> = Vec::new();
+    for t in &exp {
+        match have.get_mut(t) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                found += 1;
+            }
+            _ => {
+                if missing.len() < 20 && !missing.contains(t) {
+                    missing.push(t.clone());
+                }
+            }
+        }
+    }
+    (found as f32 / exp.len() as f32, exp.len(), missing)
+}
+
+pub fn verify_page(
+    page: &PreparedPage,
+    output_mask: &InkMask,
+    output_text: &str,
+) -> PageVerification {
+    let mut v = PageVerification {
+        source_ink_fraction: page.source_mask.ink_fraction,
+        output_ink_fraction: output_mask.ink_fraction,
+        ..Default::default()
+    };
+    v.ink_ratio = if v.source_ink_fraction > 0.0005 {
+        v.output_ink_fraction / v.source_ink_fraction
+    } else {
+        1.0
+    };
+    let (gs, go) = (grid(&page.source_mask, 16), grid(output_mask, 16));
+    v.ink_grid_mae = gs.iter().zip(&go).map(|(a, b)| (a - b).abs()).sum::<f32>() / gs.len() as f32;
+    v.missing_ink_cells = gs.iter().zip(&go).filter(|(a, b)| **a > 0.03 && **b < 0.002).count();
+    v.extra_ink_cells = gs.iter().zip(&go).filter(|(a, b)| **b > 0.03 && **a < 0.002).count();
+    if v.source_ink_fraction > 0.005 && !(0.45..=1.7).contains(&v.ink_ratio) {
+        v.warnings.push(format!(
+            "ink ratio {:.2} (source {:.3}, output {:.3}) — content may be missing or duplicated",
+            v.ink_ratio, v.source_ink_fraction, v.output_ink_fraction
+        ));
+    }
+    if v.ink_grid_mae > 0.18 {
+        v.warnings.push(format!(
+            "ink grid difference {:.3} is high — layout may not match the source",
+            v.ink_grid_mae
+        ));
+    }
+    if v.missing_ink_cells > 24 {
+        v.warnings.push(format!(
+            "{} grid cells have source ink but no output ink — possible dropped content",
+            v.missing_ink_cells
+        ));
+    }
+
+    let (recall, expected, missing) = text_recall(&page.layout.expected_text(), output_text);
+    v.text_token_recall = recall;
+    v.expected_tokens = expected;
+    v.missing_tokens = missing;
+    if expected > 0 && recall < 0.92 {
+        v.warnings.push(format!(
+            "only {:.0}% of layout text found in output text layer; missing e.g. {:?}",
+            recall * 100.0,
+            v.missing_tokens.iter().take(8).collect::<Vec<_>>()
+        ));
+    }
+
+    // Overlap: text vs text, text vs QR. Containers and crops with
+    // captions/labels over them are legitimate.
+    let blocks = &page.layout.blocks;
+    for i in 0..blocks.len() {
+        for j in (i + 1)..blocks.len() {
+            let (a, b) = (&blocks[i], &blocks[j]);
+            let inter = a.bbox.intersection_area(&b.bbox);
+            if inter <= 0.0 {
+                continue;
+            }
+            let smaller = a.bbox.area().min(b.bbox.area()).max(f32::EPSILON);
+            let frac = inter / smaller;
+            let pair = (a.kind, b.kind);
+            if pair == (BlockKind::Text, BlockKind::Text) && frac > 0.25 {
+                v.overlaps.push(format!(
+                    "text blocks {i} and {j} overlap {:.0}% of the smaller",
+                    frac * 100.0
+                ));
+            } else if (pair == (BlockKind::Text, BlockKind::Qr)
+                || pair == (BlockKind::Qr, BlockKind::Text))
+                && frac > 0.05
+            {
+                v.overlaps.push(format!(
+                    "text block overlaps QR block ({i}/{j}) {:.0}% — QR may not scan",
+                    frac * 100.0
+                ));
+            }
+        }
+    }
+    if !v.overlaps.is_empty() {
+        v.warnings
+            .push(format!("{} overlap(s) detected", v.overlaps.len()));
+    }
+
+    // Miscrop: ink on a crop border.
+    for (i, block) in blocks.iter().enumerate() {
+        if let Some(crop) = &page.crops[i] {
+            let limit = if block.kind == BlockKind::Qr { 0.01 } else { 0.12 };
+            if crop.edge_ink_fraction > limit {
+                v.miscrops.push(format!(
+                    "block {i} ({}) has ink on {:.0}% of its crop edge{}",
+                    block.kind.as_str(),
+                    crop.edge_ink_fraction * 100.0,
+                    if block.kind == BlockKind::Qr {
+                        " — quiet zone missing or code clipped; may not scan"
+                    } else {
+                        " — bbox may cut through the artwork"
+                    }
+                ));
+            }
+        }
+        if block.obscured {
+            v.warnings.push(format!(
+                "block {i} ({}) is obscured in the source; left blank, not guessed",
+                block.kind.as_str()
+            ));
+        }
+    }
+    if output_mask.edge_ink_fraction > 0.02
+        && output_mask.edge_ink_fraction > page.source_mask.edge_ink_fraction * 2.0 + 0.01
+    {
+        v.miscrops.push(format!(
+            "output has ink on {:.1}% of the page edge vs {:.1}% in the source — possible clipping",
+            output_mask.edge_ink_fraction * 100.0,
+            page.source_mask.edge_ink_fraction * 100.0
+        ));
+    }
+    if !v.miscrops.is_empty() {
+        v.warnings
+            .push(format!("{} possible miscrop(s)", v.miscrops.len()));
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cleanup::{CropImage, PageTimings};
+    use crate::layout::parse_layout;
+
+    fn mask(ink: bool) -> InkMask {
+        InkMask {
+            width: 16,
+            height: 16,
+            bits: vec![if ink { 0xFF } else { 0 }; 32],
+            ink_fraction: if ink { 1.0 } else { 0.0 },
+            edge_ink_fraction: 0.0,
+        }
+    }
+
+    #[test]
+    fn text_recall_counts_multiset() {
+        let (recall, n, missing) = text_recall("bolt bolt nut", "bolt nut");
+        assert_eq!(n, 3);
+        assert!((recall - 2.0 / 3.0).abs() < 0.01);
+        assert_eq!(missing, vec!["bolt".to_string()]);
+    }
+
+    #[test]
+    fn verify_flags_overlap_miscrop_and_missing_ink() {
+        let layout = parse_layout(
+            r#"{"blocks":[
+              {"kind":"text","bbox":[0,0,600,200],"text":"Hello world"},
+              {"kind":"text","bbox":[100,50,700,250],"text":"Overlapping text"},
+              {"kind":"qr","bbox":[700,700,950,950]}
+            ]}"#,
+        )
+        .unwrap();
+        let crops = vec![
+            None,
+            None,
+            Some(CropImage {
+                width: 10,
+                height: 10,
+                rgb: vec![0; 300],
+                mode: "qr-untouched",
+                edge_ink_fraction: 0.4,
+            }),
+        ];
+        let page = PreparedPage {
+            index: 0,
+            width_pt: 612.0,
+            height_pt: 792.0,
+            layout,
+            crops,
+            source_mask: mask(true),
+            timings: PageTimings::default(),
+        };
+        let v = verify_page(&page, &mask(false), "Hello world");
+        assert!(!v.overlaps.is_empty(), "text/text overlap flagged");
+        assert!(!v.miscrops.is_empty(), "QR edge ink flagged");
+        assert!(v.missing_ink_cells > 24);
+        assert!(v.text_token_recall < 0.92);
+        assert!(!v.warnings.is_empty());
+    }
+}

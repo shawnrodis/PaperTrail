@@ -50,6 +50,21 @@ jobs:
           lipo -create rust/target/aarch64-apple-darwin/release/libpapertrail_core.dylib rust/target/x86_64-apple-darwin/release/libpapertrail_core.dylib -output dist/libpapertrail_core.dylib
           lipo -info dist/libpapertrail_core.dylib
           if [ ! -f dist/libpapertrail_core.dylib ]; then echo "libpapertrail_core.dylib missing — do not ship a pure-Dart build" && exit 1; fi
+      # Pdfium is loaded at runtime by pdfium-render from
+      # Contents/Frameworks (beside libpapertrail_core.dylib).
+      # Pinned to chromium/8179, matching pdfium-render 0.9.8 in
+      # rust/Cargo.toml — bump both together. SHA-256 verified.
+      # Universal build so the x86_64 app and any future arm64
+      # build both load it.
+      - name: Download bundled Pdfium (chromium/8179, mac-univ)
+        run: |
+          curl -fsSL -o pdfium-mac-univ.tgz \
+            'https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F8179/pdfium-mac-univ.tgz'
+          echo '7512d05e5efdb977f00148b9325ebd788ec936a84751cb945c7135c6a2525383  pdfium-mac-univ.tgz' | shasum -a 256 -c -
+          mkdir -p pdfium
+          tar -xzf pdfium-mac-univ.tgz -C pdfium
+          test -f pdfium/lib/libpdfium.dylib
+          lipo -info pdfium/lib/libpdfium.dylib
       - name: Build Flutter macOS app
         run: |
           flutter create --platforms=macos --project-name papertrail_flutter app
@@ -130,8 +145,11 @@ jobs:
           flutter pub get
           flutter build macos --release
           cp ../dist/libpapertrail_core.dylib build/macos/Build/Products/Release/papertrail_flutter.app/Contents/Frameworks/
+          cp ../pdfium/lib/libpdfium.dylib build/macos/Build/Products/Release/papertrail_flutter.app/Contents/Frameworks/
+          cp ../pdfium/LICENSE build/macos/Build/Products/Release/papertrail_flutter.app/Contents/Frameworks/PDFium-LICENSE.txt
           ls build/macos/Build/Products/Release/papertrail_flutter.app/Contents/Frameworks/
           test -f build/macos/Build/Products/Release/papertrail_flutter.app/Contents/Frameworks/libpapertrail_core.dylib
+          test -f build/macos/Build/Products/Release/papertrail_flutter.app/Contents/Frameworks/libpdfium.dylib
       - name: Adaptive Tahoe icon (Assets.car, if provided)
         run: |
           # Compile assets/AppIcon.icon (light/dark/tinted) to

@@ -3,14 +3,22 @@ name = "papertrail_core"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-only"
-description = "PaperTrail core: rebuild PDFs as native, selectable-text PDFs (local Ollama cleanup)"
+description = "PaperTrail core: facsimile rebuild of scanned PDFs (pdfium render, local Ollama vision layout, native text)"
 
 [lib]
 name = "papertrail_core"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+base64 = "0.22"
+# image 0.25 is the version pdfium-render 0.9.8's image_api returns,
+# so rendered pages flow through without a second image crate copy.
+image = { version = "0.25", default-features = false, features = ["png"] }
 lopdf = "0.34"
+# Pinned: 0.9.8 binds the Pdfium 8179 API (its pdfium_latest feature).
+# The CI workflows bundle the matching bblanchon/pdfium-binaries
+# chromium/8179 build (SHA-256 pinned there); bump both together.
+pdfium-render = "=0.9.8"
 printpdf = "0.7"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }
