@@ -38,9 +38,8 @@
 //
 // Conversion and the Ollama check can block for minutes (local
 // vision model), so both run in a background isolate and the UI
-// thread is never blocked. There is no progress callback in this
-// version: the UI shows an indeterminate progress state and then
-// the log lines the core returns.
+// thread is never blocked. Progress is polled via pt_progress
+// (stage/page/fraction/elapsed/ETA) while conversion runs.
 //
 // Ollama *setup* (detect/install/start/pull with progress) is
 // deliberately NOT here: the UI does it in Dart over http to the
@@ -145,6 +144,20 @@ class RustBridge {
   static String? tryVersion() {
     try {
       return version();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Live progress snapshot (pt_progress), cheap synchronous FFI
+  /// call polled by the UI while convert runs in its isolate —
+  /// same process, same loaded library, shared Rust state.
+  static Map<String, dynamic>? progress() {
+    try {
+      final lib = _open();
+      final fn =
+          lib.lookupFunction<_PtVersionNative, _PtVersionDart>('pt_progress');
+      return _decode(_readAndFree(lib, fn()));
     } catch (_) {
       return null;
     }

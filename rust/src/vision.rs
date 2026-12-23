@@ -8,7 +8,7 @@
 //! the validation error fed back; a second failure is a hard error
 //! naming the page. No layout is ever invented locally.
 
-use crate::layout::{parse_layout, vision_prompt_preset, PageLayout, Preset};
+use crate::layout::{parse_layout_aspect, vision_prompt_preset, PageLayout, Preset};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use std::time::Duration;
 
@@ -117,17 +117,21 @@ impl VisionClient {
         let first = self
             .chat(&prompt, png)
             .map_err(|e| format!("page {page}: {e}"))?;
-        match parse_layout(&first) {
+        let aspect = Some(width_pt / height_pt.max(1.0));
+        match parse_layout_aspect(&first, aspect) {
             Ok(layout) => Ok(layout),
             Err(first_err) => {
                 let repair = format!(
                     "{prompt}\n\nYour previous reply was rejected: {first_err}\n\
-                     Reply again with ONLY the corrected JSON object."
+                     Fix exactly that. Every bbox must be [x0,y0,x1,y1] integers \
+                     0-1000 with x0<x1, y0<y1, and NOTHING past 1000 — a block \
+                     at the very bottom still ends at y1<=1000. Reply again \
+                     with ONLY the corrected JSON object."
                 );
                 let second = self
                     .chat(&repair, png)
                     .map_err(|e| format!("page {page}: {e}"))?;
-                parse_layout(&second).map_err(|e| {
+                parse_layout_aspect(&second, aspect).map_err(|e| {
                     format!(
                         "page {page}: vision model ({}) returned an invalid layout \
                          twice (first: {first_err}; second: {e}). Conversion stopped; \

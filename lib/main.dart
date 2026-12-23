@@ -37,6 +37,7 @@
 //  - About carries the version and the Donations section
 //    (Venmo @Shawn-Rodis / Cash App $ShawnRodis).
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -413,6 +414,70 @@ class _HomePageState extends State<HomePage>
   String? inputPath;
   final TextEditingController _outputController = TextEditingController();
   bool converting = false;
+  Map<String, dynamic>? convertProgress;
+  Timer? _progressTimer;
+
+  void _startProgressPolling() {
+    _progressTimer?.cancel();
+    _progressTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
+      final prog = RustBridge.progress();
+      if (mounted && prog != null) setState(() => convertProgress = prog);
+    });
+  }
+
+  void _stopProgressPolling() {
+    _progressTimer?.cancel();
+    _progressTimer = null;
+    final prog = RustBridge.progress();
+    if (mounted && prog != null) setState(() => convertProgress = prog);
+  }
+
+  static String _fmtDuration(num? ms) {
+    if (ms == null) return 'estimating…';
+    final sec = (ms / 1000).round();
+    if (sec < 60) return '${sec}s';
+    if (sec < 3600) return '${sec ~/ 60}m ${sec % 60}s';
+    return '${sec ~/ 3600}h ${(sec % 3600) ~/ 60}m';
+  }
+
+  Widget _progressPanel() {
+    final prog = convertProgress;
+    final fraction = (prog?['fraction'] as num?)?.toDouble();
+    final stage = (prog?['stage'] as String?) ?? 'starting';
+    final page = prog?['page'];
+    final total = prog?['total'];
+    final done = prog?['pages_done'];
+    final rate = (prog?['pages_per_min'] as num?)?.toDouble() ?? 0;
+    final label = StringBuffer()
+      ..write(switch (stage) {
+        'vision' => 'Reading layout (vision)',
+        'rendering' => 'Rendering pages',
+        'cleanup' => 'Cleaning diagrams',
+        'rebuild' => 'Rebuilding PDF',
+        'verify' => 'Verifying output',
+        'done' => 'Done',
+        'failed' => 'Failed',
+        _ => stage,
+      });
+    if (total is num && total > 0) {
+      label.write(' · page ${page is num && page > 0 ? page : done}/$total'
+          ' · $done done');
+    }
+    if (fraction != null) {
+      label.write(' · ${(fraction * 100).toStringAsFixed(0)}%');
+    }
+    label.write(' · elapsed ${_fmtDuration(prog?['elapsed_ms'] as num?)}');
+    if (converting || batchRunning) {
+      label.write(' · ETA ${_fmtDuration(prog?['eta_ms'] as num?)}');
+      if (rate > 0) label.write(' · ${rate.toStringAsFixed(1)} pages/min');
+    }
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      LinearProgressIndicator(value: fraction?.clamp(0.0, 1.0)),
+      const SizedBox(height: 6),
+      Text(label.toString(),
+          style: const TextStyle(color: navyMuted, fontSize: 12.5)),
+    ]);
+  }
   final List<String> statusLog = [];
   // Last conversion's pipeline stats (CPU/GPU utilization etc.)
   // from the core JSON report; null until a conversion finishes.
@@ -605,6 +670,7 @@ class _HomePageState extends State<HomePage>
       return;
     }
     setState(() => converting = true);
+    _startProgressPolling();
     if (ollamaRunning != true || !_modelReady) {
       // Hard requirement: without the vision model the core
       // stops with a named error. There is no text-only fallback
@@ -659,6 +725,7 @@ class _HomePageState extends State<HomePage>
       diag.log('convert failed: ${p.basename(input)} ($e)');
     }
     diag.flush();
+    _stopProgressPolling();
     if (mounted) setState(() => converting = false);
   }
 
@@ -2156,6 +2223,7 @@ class _HomePageState extends State<HomePage>
     final output = _outputController.text.trim();
     if (input == null || output.isEmpty || converting) return;
     setState(() => converting = true);
+    _startProgressPolling();
     try {
       final result = await RustBridge.retryPage(
         input: input,
@@ -2182,6 +2250,7 @@ class _HomePageState extends State<HomePage>
     } catch (e) {
       _appendLog('Retry failed: $e');
     }
+    _stopProgressPolling();
     if (mounted) setState(() => converting = false);
   }
 
@@ -2333,6 +2402,7 @@ class _HomePageState extends State<HomePage>
   Future<void> _runBatch() async {
     if (batchRunning) return;
     setState(() => batchRunning = true);
+    _startProgressPolling();
     var done = 0;
     var failed = 0;
     for (final item in batchQueue) {
@@ -2380,6 +2450,7 @@ class _HomePageState extends State<HomePage>
         '${batchQueue.length} total done.');
     diag.log('batch finished: $done done, $failed failed');
     diag.flush();
+    _stopProgressPolling();
     if (mounted) setState(() => batchRunning = false);
   }
 
@@ -2804,9 +2875,9 @@ class _HomePageState extends State<HomePage>
           ),
         ),
       ]),
-      if (converting) ...[
+      if (converting || batchRunning || convertProgress != null) ...[
         const SizedBox(height: 10),
-        const LinearProgressIndicator(),
+        _progressPanel(),
       ],
       if (lastPipeline != null) ...[
         const SizedBox(height: 10),

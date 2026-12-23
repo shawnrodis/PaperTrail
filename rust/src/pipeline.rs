@@ -541,6 +541,7 @@ pub fn run_pipeline_preset(
     let (cleanup_tx, cleanup_rx) = sync_channel::<VisionPage>(CLEANUP_QUEUE_CAPACITY);
     let (done_tx, done_rx) = sync_channel::<PreparedPage>(CLEANUP_QUEUE_CAPACITY + workers);
 
+    crate::progress::start(page_count);
     let gpu = GpuSampler::start();
 
     let pages_result = std::thread::scope(|scope| {
@@ -596,6 +597,7 @@ pub fn run_pipeline_preset(
                     }));
                     match job {
                         Ok(Ok(page)) => {
+                            crate::progress::rendered();
                             let depth = vision_depth.fetch_add(1, Ordering::SeqCst) + 1;
                             vision_max.fetch_max(depth, Ordering::SeqCst);
                             if vision_tx.send(page).is_err() {
@@ -647,6 +649,7 @@ pub fn run_pipeline_preset(
                     if abort.load(Ordering::SeqCst) {
                         continue; // drain
                     }
+                    crate::progress::vision_start(page.index + 1);
                     page.timings.vision_queue_wait_ms =
                         page.enqueued_at.elapsed().as_millis() as u64;
                     let t = Instant::now();
@@ -666,6 +669,7 @@ pub fn run_pipeline_preset(
                     page.png = Vec::new();
                     match layout {
                         Ok(Ok(layout)) => {
+                            crate::progress::vision_done();
                             let depth = cleanup_depth.fetch_add(1, Ordering::SeqCst) + 1;
                             cleanup_max.fetch_max(depth, Ordering::SeqCst);
                             if cleanup_tx
@@ -732,6 +736,7 @@ pub fn run_pipeline_preset(
                             geometry_notes: page.geometry.notes.clone(),
                             repair_notes: repairs,
                         };
+                        crate::progress::cleanup_done();
                         if done_tx.send(prepared).is_err() {
                             return;
                         }

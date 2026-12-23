@@ -49,6 +49,7 @@ mod cleanup;
 mod geometry;
 mod layout;
 mod pipeline;
+mod progress;
 mod rebuild;
 mod repair;
 mod training;
@@ -310,6 +311,7 @@ fn convert_preset(
     preset: layout::Preset,
 ) -> ConvertReport {
     let mut report = convert_inner(input, output, url, model, preset);
+    progress::finish(report.error.clone());
     report.preset = preset.as_str().to_string();
     report.pages = report.output_pages;
     let mut log = Vec::new();
@@ -468,6 +470,7 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "PaperTrail".to_string());
+    progress::doc_stage("rebuild", 0.3);
     let t = Instant::now();
     let rebuild_result = rebuild::rebuild_pdf(&pages, &tmp_path, &title);
     stats.rebuild_ms = t.elapsed().as_millis() as u64;
@@ -501,6 +504,7 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
             .push(format!("metadata/bookmark/form carry-over failed: {e}")),
     }
 
+    progress::doc_stage("verify", 0.7);
     // Verification: output ink masks (CPU pool) + selectable text.
     let verify_start = Instant::now();
     let masks = match pipeline::render_output_masks(&tmp_path, &pages) {
@@ -707,6 +711,15 @@ pub extern "C" fn pt_ollama_check(url: *const c_char, model: *const c_char) -> *
     to_c_string(result.unwrap_or_else(|_| {
         "{\"ok\":false,\"error\":\"internal panic in pt_ollama_check\"}".to_string()
     }))
+}
+
+/// Live conversion progress JSON (stage/page/fraction/elapsed/
+/// eta/pages_per_min), polled by the UI while pt_convert runs
+/// on its background isolate.
+#[no_mangle]
+pub extern "C" fn pt_progress() -> *mut c_char {
+    to_c_string(std::panic::catch_unwind(progress::snapshot_json)
+        .unwrap_or_else(|_| "{\"active\":false}".to_string()))
 }
 
 /// JSON conversion report (see ConvertReport). `url`/`model` may be

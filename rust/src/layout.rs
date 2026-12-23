@@ -335,33 +335,69 @@ fn parse_kind(s: &str) -> Result<BlockKind, String> {
     }
 }
 
-/// One coordinate list -> normalized 0..=1. Values above 1 are read
-/// as the 0..=1000 grounding scale.
-fn normalize_coords(mut v: [f32; 4]) -> Result<BBox, String> {
+/// One coordinate list -> normalized 0..=1, repairing model drift:
+/// scale detection (0..=1 floats even when a value overshoots past
+/// 1, e.g. y=1.267; 0..=1000 grounding ints), inverted corners
+/// swapped, coordinates clamped to the page, degenerate axes
+/// expanded to a sliver. Err only when the box lies entirely
+/// off-page or is non-finite — caller drops that one block and
+/// salvages the page, never the whole document.
+fn normalize_coords(v: [f32; 4]) -> Result<BBox, String> { normalize_coords_aspect(v, None) }
+fn normalize_coords_aspect(v: [f32; 4], aspect: Option<f32>) -> Result<BBox, String> {
     if v.iter().any(|c| !c.is_finite()) {
         return Err("bbox contains a non-finite coordinate".to_string());
     }
-    if v.iter().any(|c| *c > 1.0) {
+    let max = v.iter().fold(f32::MIN, |a, c| a.max(*c));
+    // Float scale: everything near 0..=1 (overshoot to ~2 allowed).
+    // Grounding scale: any clearly-large value means 0..=1000; a
+    // stray float-scale value mixed in is left as-is.
+    let mut v = v;
+    if max > 2.0 {
         for c in &mut v {
-            *c /= 1000.0;
+            if *c > 2.0 || *c < -2.0 {
+                *c /= 1000.0;
+            }
         }
     }
-    let b = BBox {
-        x0: v[0].clamp(0.0, 1.0),
-        y0: v[1].clamp(0.0, 1.0),
-        x1: v[2].clamp(0.0, 1.0),
-        y1: v[3].clamp(0.0, 1.0),
-    };
-    if b.x1 <= b.x0 || b.y1 <= b.y0 {
+    // Aspect drift: model normalized y by page width (portrait
+    // page: y runs to ~height/width, e.g. 1.337 on Letter).
+    // Rescale the overshooting axis by the page aspect.
+    if let Some(a) = aspect.filter(|a| *a > 1.05) {
+        if v[1] > 1.02 || v[3] > 1.02 {
+            v[1] /= a; v[3] /= a;
+        }
+    }
+    if let Some(a) = aspect.filter(|a| *a < 0.95) {
+        if v[0] > 1.02 || v[2] > 1.02 {
+            v[0] *= a; v[2] *= a;
+        }
+    }
+    let (mut x0, mut x1) = (v[0].min(v[2]), v[0].max(v[2]));
+    let (mut y0, mut y1) = (v[1].min(v[3]), v[1].max(v[3]));
+    if x1 <= 0.0 || y1 <= 0.0 || x0 >= 1.0 || y0 >= 1.0 {
         return Err(format!(
-            "bbox has no area: [{}, {}, {}, {}]",
+            "bbox entirely off-page: [{}, {}, {}, {}]",
             v[0], v[1], v[2], v[3]
         ));
     }
-    Ok(b)
+    x0 = x0.clamp(0.0, 1.0); x1 = x1.clamp(0.0, 1.0);
+    y0 = y0.clamp(0.0, 1.0); y1 = y1.clamp(0.0, 1.0);
+    // Degenerate axis (rule lines, rounding): expand to a sliver
+    // inside the page instead of rejecting the block.
+    const MIN: f32 = 0.002;
+    if x1 - x0 < MIN {
+        let mid = ((x0 + x1) / 2.0).clamp(MIN / 2.0, 1.0 - MIN / 2.0);
+        x0 = mid - MIN / 2.0; x1 = mid + MIN / 2.0;
+    }
+    if y1 - y0 < MIN {
+        let mid = ((y0 + y1) / 2.0).clamp(MIN / 2.0, 1.0 - MIN / 2.0);
+        y0 = mid - MIN / 2.0; y1 = mid + MIN / 2.0;
+    }
+    Ok(BBox { x0, y0, x1, y1 })
 }
 
-fn parse_bbox(v: &serde_json::Value) -> Result<BBox, String> {
+fn parse_bbox(v: &serde_json::Value) -> Result<BBox, String> { parse_bbox_aspect(v, None) }
+fn parse_bbox_aspect(v: &serde_json::Value, aspect: Option<f32>) -> Result<BBox, String> {
     if let Some(arr) = v.as_array() {
         if arr.len() != 4 {
             return Err(format!("bbox array must have 4 numbers, got {}", arr.len()));
@@ -372,7 +408,7 @@ fn parse_bbox(v: &serde_json::Value) -> Result<BBox, String> {
                 .as_f64()
                 .ok_or_else(|| "bbox entries must be numbers".to_string())? as f32;
         }
-        return normalize_coords(coords);
+        return normalize_coords_aspect(coords, aspect);
     }
     if let Some(obj) = v.as_object() {
         let get = |keys: &[&str]| -> Result<f32, String> {
@@ -383,12 +419,12 @@ fn parse_bbox(v: &serde_json::Value) -> Result<BBox, String> {
             }
             Err(format!("bbox object missing {}", keys[0]))
         };
-        return normalize_coords([
+        return normalize_coords_aspect([
             get(&["x0", "left", "x_min", "xmin"])?,
             get(&["y0", "top", "y_min", "ymin"])?,
             get(&["x1", "right", "x_max", "xmax"])?,
             get(&["y1", "bottom", "y_max", "ymax"])?,
-        ]);
+        ], aspect);
     }
     Err("bbox must be [x0,y0,x1,y1] or an object".to_string())
 }
@@ -517,7 +553,8 @@ fn parse_gradient_stops(raw: &Option<Vec<serde_json::Value>>) -> Vec<GradientSto
 /// Parse + validate one page of vision layout JSON. `content` is the
 /// raw model reply; markdown fences and leading prose are tolerated,
 /// anything structurally wrong is an error naming the block.
-pub fn parse_layout(content: &str) -> Result<PageLayout, String> {
+pub fn parse_layout(content: &str) -> Result<PageLayout, String> { parse_layout_aspect(content, None) }
+pub fn parse_layout_aspect(content: &str, aspect: Option<f32>) -> Result<PageLayout, String> {
     let json = extract_json_object(content)
         .ok_or_else(|| "vision reply contains no JSON object".to_string())?;
     let raw: RawLayout = serde_json::from_str(&json)
@@ -525,8 +562,21 @@ pub fn parse_layout(content: &str) -> Result<PageLayout, String> {
 
     let mut layout = PageLayout::default();
     for (i, rb) in raw.blocks.into_iter().enumerate() {
-        let kind = parse_kind(&rb.kind).map_err(|e| format!("block {i}: {e}"))?;
-        let bbox = parse_bbox(&rb.bbox).map_err(|e| format!("block {i} ({}): {e}", kind.as_str()))?;
+        let kind = match parse_kind(&rb.kind) {
+            Ok(k) => k,
+            Err(e) => {
+                layout.warnings.push(format!("block {i} dropped: {e}"));
+                continue;
+            }
+        };
+        let bbox = match parse_bbox_aspect(&rb.bbox, aspect) {
+            Ok(b) => b,
+            Err(e) => {
+                layout.warnings.push(format!(
+                    "block {i} ({}) dropped, page salvaged: {e}", kind.as_str()));
+                continue;
+            }
+        };
         let obscured = rb.obscured.unwrap_or(false);
         let mut text = rb.text.unwrap_or_default();
         if obscured && !text.trim().is_empty() {
@@ -643,6 +693,13 @@ pub fn parse_layout(content: &str) -> Result<PageLayout, String> {
             strikethrough: rb.strikethrough.unwrap_or(false),
             align_explicit: rb.align.is_some(),
         });
+    }
+    if layout.blocks.is_empty() {
+        return Err(format!(
+            "no usable blocks ({} dropped: {})",
+            layout.warnings.len(),
+            layout.warnings.join("; ")
+        ));
     }
     Ok(layout)
 }
@@ -878,10 +935,36 @@ mod tests {
 
     #[test]
     fn rejects_unknown_kind_and_degenerate_bbox() {
+        // Single unusable block -> no usable blocks -> error.
         assert!(parse_layout(r#"{"blocks":[{"kind":"sparkle","bbox":[0,0,1,1]}]}"#).is_err());
-        assert!(parse_layout(r#"{"blocks":[{"kind":"text","bbox":[500,500,500,900],"text":"x"}]}"#)
-            .is_err());
         assert!(parse_layout("no json here").is_err());
+    }
+
+    #[test]
+    fn repairs_overshoot_inverted_and_degenerate_bboxes() {
+        // Real failure: float-scale bbox with y past 1.
+        let l = parse_layout(
+            r#"{"blocks":[
+              {"kind":"box","bbox":[0.037,1.267,0.977,1.337]},
+              {"kind":"text","bbox":[0.01,0.9,0.15,0.85],"text":"inv"},
+              {"kind":"rule","bbox":[100,500,900,500]},
+              {"kind":"text","bbox":[37,900,977,990],"text":"grounding"},
+              {"kind":"text","bbox":[0.1,1.5,0.9,1.6],"text":"offpage"},
+              {"kind":"sparkle","bbox":[0,0,100,100]}
+            ]}"#,
+        ).unwrap();
+        // Box clamped into page bottom, inverted swapped, rule
+        // expanded, grounding scaled; off-page + unknown dropped.
+        assert_eq!(l.blocks.len(), 3);
+        assert!(l.blocks[0].bbox.y0 < l.blocks[0].bbox.y1); // inverted text
+        assert!(l.blocks[1].bbox.height() > 0.0); // rule sliver
+        assert!((l.blocks[2].bbox.x0 - 0.037).abs() < 0.001);
+        assert_eq!(l.warnings.len(), 3);
+        // With page aspect, the overshoot box is rescaled in-page.
+        let l2 = parse_layout_aspect(
+            r#"{"blocks":[{"kind":"box","bbox":[0.037,1.267,0.977,1.337]}]}"#,
+            Some(11.0 / 8.5)).unwrap();
+        assert!(l2.blocks[0].bbox.y1 <= 1.0 && l2.blocks[0].bbox.y0 > 0.9);
     }
 
     #[test]
