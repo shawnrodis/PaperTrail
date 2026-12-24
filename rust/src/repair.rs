@@ -28,6 +28,9 @@ fn token_matches(a: &str, b: &str) -> bool {
     if a == b { return true; }
     let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
     (short.len() >= 3 && long.starts_with(short))
+        // Left-edge truncation keeps the suffix: "UP GUIDE"
+        // from "SETUP GUIDE" (seed 58138).
+        || (short.len() >= 2 && long.ends_with(short))
         || (short.len() >= 4 && long.contains(short))
 }
 
@@ -419,8 +422,20 @@ fn dedupe_blocks(layout: &mut PageLayout, notes: &mut Vec<String>) {
                 // keep the table (grid + placement), drop copy.
                 let table_copy = b.kind == BlockKind::Table
                     && a.kind != BlockKind::Table;
-                if inter > 0.10 * smaller_area || y_band || table_copy
-                    || (exact && (area_ratio > 2.5 || font_ratio > 1.8)) {
+                // Fragment title copies sit a line or two off
+                // the real title ("UP GUIDE" slab above
+                // "WIDGET X200 - SETUP GUIDE", seed 58138):
+                // same x span, y centres within a few lines.
+                let x_overlap = (a.bbox.x1.min(b.bbox.x1)
+                    - a.bbox.x0.max(b.bbox.x0)).max(0.0);
+                let near_band = ((a.bbox.y0 + a.bbox.y1) / 2.0
+                    - (b.bbox.y0 + b.bbox.y1) / 2.0).abs() < 0.06
+                    && x_overlap > 0.30
+                        * a.bbox.width().min(b.bbox.width());
+                if inter > 0.10 * smaller_area || y_band || near_band
+                    || table_copy
+                    || (exact && texts[i].trim().chars().count() >= 12
+                        && (area_ratio > 1.8 || font_ratio > 1.6)) {
                     drop[i] = true;
                     notes.push(format!(
                         "auto-repair: dropped near-duplicate {} block {i} \
@@ -493,6 +508,68 @@ fn dedupe_blocks(layout: &mut PageLayout, notes: &mut Vec<String>) {
                 notes.push(format!(
                     "auto-repair: dropped contained miniature duplicate text block {i} ({:.0}% of its text already in other blocks)",
                     contained * 100.0));
+            }
+        }
+    }
+    // Crop mostly covered by native blocks: the crop is
+    // the scanned copy of content already redrawn (title
+    // bar crop + native bar, table crop + native table,
+    // slogan crop + native slogan, seed 58138). Masking in
+    // cleanup handles partial overlap; a crop that is
+    // mostly native area has nothing of its own to carry.
+    // QR codes are never dropped this way.
+    {
+        // Text/bar/badge only: artwork legitimately sits
+        // inside panel boxes and table containers, so those
+        // never count as covering a crop. Dropped duplicate
+        // bars/text still count — the survivor redraws the
+        // same content, and the crop would double it.
+        let native: Vec<BBox> = layout.blocks.iter()
+            .filter(|b| matches!(b.kind,
+                BlockKind::Text | BlockKind::SectionBar
+                | BlockKind::Badge) && !b.obscured)
+            .map(|b| b.bbox).collect();
+        for i in 0..layout.blocks.len() {
+            if drop[i] { continue; }
+            let b = &layout.blocks[i];
+            if !b.kind.is_crop() || b.kind == BlockKind::Qr
+                || b.obscured { continue; }
+            let covered: f32 = native.iter()
+                .map(|n| b.bbox.intersection_area(n)).sum::<f32>()
+                / b.bbox.area().max(f32::EPSILON);
+            if covered > 0.55 {
+                drop[i] = true;
+                notes.push(format!(
+                    "auto-repair: dropped {} crop {i} ({:.0}% covered by native blocks; scanned copy of redrawn content)",
+                    b.kind.as_str(), covered * 100.0));
+            }
+        }
+    }
+    // Oversized section-bar slab carrying the same title
+    // as a text block (form title black slab, seed 58138):
+    // the bar's fill is far larger than the title it
+    // carries, so the text block is the real title.
+    for i in 0..layout.blocks.len() {
+        if drop[i] || layout.blocks[i].kind != BlockKind::SectionBar
+            || layout.blocks[i].obscured { continue; }
+        let bar = &layout.blocks[i];
+        if bar.text.trim().chars().count() < 4 { continue; }
+        let bar_toks = word_tokens(&bar.text);
+        for j in 0..layout.blocks.len() {
+            if i == j || drop[j]
+                || layout.blocks[j].kind != BlockKind::Text { continue; }
+            let t = &layout.blocks[j];
+            if bar.bbox.area() < 2.2 * t.bbox.area().max(f32::EPSILON) {
+                continue;
+            }
+            let y_close = ((bar.bbox.y0 + bar.bbox.y1) / 2.0
+                - (t.bbox.y0 + t.bbox.y1) / 2.0).abs() < 0.08;
+            if y_close
+                && token_containment(&bar_toks, &word_tokens(&t.text)) >= 0.85 {
+                drop[i] = true;
+                notes.push(format!(
+                    "auto-repair: dropped oversized section-bar slab {i} duplicating text block {j}"));
+                break;
             }
         }
     }
@@ -711,6 +788,35 @@ mod tests {
         let notes = repair_layout(&mut l);
         assert_eq!(l.blocks.len(), 3, "notes: {notes:?}");
         assert_eq!(notes.len(), 2);
+    }
+
+    #[test]
+    fn drops_crop_covered_by_native_and_bar_slab_and_fragment() {
+        // Seed 58138: diagram crop of the title bar over the
+        // native bar, oversized black bar slab duplicating
+        // the form title, fragment title above the real one.
+        let mut l = parse_layout(
+            r##"{"blocks":[
+              {"kind":"section_bar","bbox":[100,50,900,120],"text":"APPLICATION FORM","fill":"#000000"},
+              {"kind":"text","bbox":[300,60,700,110],"text":"APPLICATION FORM"},
+              {"kind":"diagram","bbox":[110,55,890,115]},
+              {"kind":"text","bbox":[100,200,500,240],"text":"UP GUIDE"},
+              {"kind":"text","bbox":[100,250,900,300],"text":"WIDGET X200 - SETUP GUIDE"},
+              {"kind":"diagram","bbox":[100,400,400,700]},
+              {"kind":"text","bbox":[100,750,900,800],"text":"Body text stays"}
+            ]}"##,
+        )
+        .unwrap();
+        let notes = repair_layout(&mut l);
+        let texts: Vec<&str> = l.blocks.iter()
+            .map(|b| b.text.as_str()).collect();
+        assert_eq!(texts.iter()
+            .filter(|t| **t == "APPLICATION FORM").count(), 1,
+            "{texts:?} {notes:?}");
+        assert!(!texts.contains(&"UP GUIDE"), "{texts:?}");
+        assert!(texts.contains(&"WIDGET X200 - SETUP GUIDE"));
+        // Title crop dropped, real artwork crop kept.
+        assert_eq!(l.count(BlockKind::Diagram), 1, "{notes:?}");
     }
 
     #[test]
@@ -2017,10 +2123,19 @@ fn coverage_completion(layout: &mut PageLayout, img: &RgbImage,
         // would duplicate content already drawn (miniature
         // duplicate text columns); the unclaimed ink inside
         // it is the gaps between those blocks, not a drop.
+        // Padded: native bboxes sit off the scanned glyphs,
+        // and a group bbox spanning native lines between
+        // unclaimed bits duplicates those lines as image
+        // (seed 58138). 0.6 let most of those through.
         let covered_frac: f32 = existing_boxes.iter()
-            .map(|b| bbox.intersection_area(b)).sum::<f32>()
+            .map(|b| bbox.intersection_area(&BBox {
+                x0: (b.x0 - 0.008).max(0.0),
+                y0: (b.y0 - 0.006).max(0.0),
+                x1: (b.x1 + 0.008).min(1.0),
+                y1: (b.y1 + 0.006).min(1.0),
+            })).sum::<f32>()
             / bbox.area().max(f32::EPSILON);
-        if covered_frac > 0.6 {
+        if covered_frac > 0.35 {
             notes.push(format!(
                 "ink-snap: coverage crop [{:.3},{:.3},{:.3},{:.3}] skipped ({:.0}% already covered by existing blocks)",
                 bbox.x0, bbox.y0, bbox.x1, bbox.y1, covered_frac * 100.0));

@@ -143,20 +143,20 @@ warranty card, form, sideways page (Quick learn, 6 documents);
 Deep learn adds invoice, letter, shipping label, book page,
 newsletter, certificate, upside-down page, out-of-order
 pages, noisy low-contrast scan, stamp/handwriting page, and
-blank + mixed-orientation pages (17 documents, 19 pages).
-Each is degraded like a real scan (skew, noise, fading,
-rotation), converted through the normal pipeline, and scored
-by selectable-word coverage and duplicated-word excess
-against ground truth (a page with every line twice fails,
-even at full coverage). The
-scorecard is saved after every category, so stopping either
-run at any point keeps partial results (marked partial, with
-not-run categories listed), and the last run's scorecard is
-still there after restarting the app. A failure export
-(scorecard plus failing source/output PDFs, hard-capped at
-8 MB with omissions named) is written to
-`Downloads/papertrail-selftest/` for sending as a training
-bundle.
+blank + mixed-orientation pages, ribbon-and-seals card, long
+narrow receipt, and a blank page (20 documents). Each is
+degraded like a real scan (skew, noise, fading, rotation)
+and converted through the normal pipeline. The app reports
+raw measurements only — selectable-word coverage,
+duplicated-word excess, ink ratio, layout error, timing —
+with no pass/fail verdict. Stopping either run at any point
+keeps partial results (marked partial, with not-run
+categories listed). One single zip (measurements, log,
+side-by-side diff images, ground-truth text, and
+source/output PDFs, hard-capped at 8 MB with omissions
+named) is written directly to
+`Downloads/papertrail-selftest.zip`, overwritten each run,
+for sending as a training bundle.
 
 ## Known limitations
 

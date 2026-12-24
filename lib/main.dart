@@ -3380,7 +3380,7 @@ class _HomePageState extends State<HomePage>
           'rotated pages and more) and converts them. Nothing to '
           'feed in; one single zip (measurements, log, and '
           'documents, capped at 8 MB) lands in '
-          'Downloads/papertrail-selftest, ready to send for review.'),
+          'Downloads/papertrail-selftest.zip, ready to send for review.'),
       Row(children: [
         Expanded(
           child: ElevatedButton(

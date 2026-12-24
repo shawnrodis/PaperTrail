@@ -19,7 +19,7 @@ pub const EXPORT_CAP_BYTES: usize = 8 * 1024 * 1024;
 pub struct CategoryResult {
     pub name: String,
     pub pages: usize,
-    pub status: String, // pass | fail | error | not-run
+    pub status: String, // done | error | not-run | running (no verdict)
     pub word_coverage: f32,
     /// Excess output words beyond ground truth, as a
     /// fraction of ground-truth words. Coverage alone
@@ -530,6 +530,10 @@ pub fn run<F>(mode: &str, seed: u64, out_dir: &Path, convert: F)
 where F: Fn(&str, &str) -> (bool, Option<String>, Vec<String>) {
     let dir = out_dir.join("papertrail-selftest");
     let _ = std::fs::create_dir_all(&dir);
+    // Previous run's zip is overwritten by this run; remove
+    // it up front so a killed run never leaves a stale zip
+    // looking like this run's output.
+    let _ = std::fs::remove_file(out_dir.join("papertrail-selftest.zip"));
     // No mixed-seed leftovers: a new run overwrites the
     // previous run's outputs in this folder.
     if let Ok(rd) = std::fs::read_dir(&dir) {
@@ -584,7 +588,8 @@ where F: Fn(&str, &str) -> (bool, Option<String>, Vec<String>) {
     // Tier-aware recovery budget: Quick strict (~5 min
     // suite), Deep thorough (long runs live there).
     crate::progress::set_recovery_budget_secs(
-        if mode == "deep" { 0 } else { 45 }); // Deep: no time pressure
+        if mode == "deep" { 0 }
+        else { crate::progress::RECOVERY_BUDGET_QUICK_SECS });
     slog!("self-test suite start: mode={mode} seed={seed} \
            categories={} core={} cancelled={}",
         cats.len(), core_build(), crate::progress::cancelled());
@@ -648,32 +653,20 @@ where F: Fn(&str, &str) -> (bool, Option<String>, Vec<String>) {
             }
             let (cov, nwords, dup) =
                 coverage_and_duplicates(&truth, &text);
-            let blank_ok = nwords == 0 && text.trim().len() < 20;
-            // Visual honesty gate: scrambled/duplicated
-            // pages fail even at 100% word coverage.
+            // Raw measurements only — no verdict, no
+            // threshold language in the app. FRIDAY judges
+            // the diff images (Shawn, 2026-12-24).
             let (ink_ratio, grid_mae) = ink_metrics(
                 &src, &out, c.width_pt, c.height_pt, c.pages.len())
                 .unwrap_or((0.0, 0.0));
-            let visual_ok = blank_ok || ink_ratio == 0.0
-                || (grid_mae <= 0.04
-                    && (0.45..=1.7).contains(&ink_ratio));
-            let pass = ((cov >= 0.85 && dup <= 0.35) || blank_ok)
-                && visual_ok;
             Ok(CategoryResult {
                 name: c.name.into(), pages: c.pages.len(),
-                status: "done".into(), // no verdict: FRIDAY judges visually
+                status: "done".into(),
                 word_coverage: cov, duplicate_word_frac: dup,
                 ink_ratio, grid_mae,
                 ground_truth_words: nwords,
                 output_chars: text.chars().count(),
-                note: if cov < 0.85 {
-                    "word coverage below 85%".into()
-                } else if !visual_ok {
-                    format!("visually scrambled/duplicated                              (ink ratio {ink_ratio:.2}, grid MAE                              {grid_mae:.3})")
-                } else if dup > 0.35 {
-                    format!("duplicated/garbled text ({:.0}% excess \
-                             words) — see failure export", dup * 100.0)
-                } else { String::new() },
+                note: String::new(),
                 ..Default::default()
             })
         })).unwrap_or_else(|_| Err(
@@ -798,7 +791,9 @@ where F: Fn(&str, &str) -> (bool, Option<String>, Vec<String>) {
             }
         }
     }
-    let zip = dir.join("papertrail-selftest.zip");
+    // Directly in Downloads, no subfolder (Shawn:
+    // "Should really go directly to the downloads folder").
+    let zip = out_dir.join("papertrail-selftest.zip");
     match crate::training::write_zip(&zip, &entries) {
         Ok(()) => {
             card.export_bytes = std::fs::metadata(&zip)
@@ -808,25 +803,13 @@ where F: Fn(&str, &str) -> (bool, Option<String>, Vec<String>) {
         Err(e) => card.error = Some(format!("failure export: {e}")),
     }
     save(&card);
-    // ONE single zip: after a run the folder holds only
-    // papertrail-selftest.zip — no loose PDFs, .versions
-    // folders, scorecard or log files (Shawn: "I asked
-    // for one single zip"). Only clean when the zip
-    // actually landed; a failed zip keeps loose files.
+    // ONE single zip directly in Downloads: the work
+    // folder is scratch and goes away once the zip lands
+    // (Shawn: "I asked for one single zip", "directly to
+    // the downloads folder"). A failed zip keeps the
+    // scratch files for diagnosis.
     if zip.exists() {
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            for e in rd.flatten() {
-                if e.file_name() == "papertrail-selftest.zip" {
-                    continue;
-                }
-                let path = e.path();
-                if path.is_dir() {
-                    let _ = std::fs::remove_dir_all(&path);
-                } else {
-                    let _ = std::fs::remove_file(&path);
-                }
-            }
-        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
     card
 }
@@ -936,18 +919,17 @@ mod tests {
             card.categories.iter().map(|c| &c.status)
                 .collect::<Vec<_>>());
         assert!(!card.partial, "error: {:?}", card.error);
-        // ONE single zip: folder holds only the zip after
-        // a run; scorecard+log live inside it.
-        let out = dir.join("papertrail-selftest");
-        assert!(out.join("papertrail-selftest.zip").exists());
-        let names: Vec<String> = std::fs::read_dir(&out).unwrap()
+        // ONE single zip directly in the output folder
+        // (Downloads); no subfolder left behind.
+        assert!(dir.join("papertrail-selftest.zip").exists());
+        let names: Vec<String> = std::fs::read_dir(&dir).unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["papertrail-selftest.zip".to_string()],
-            "folder must contain only the zip: {names:?}");
+            "output folder must contain only the zip: {names:?}");
         let log = String::from_utf8(crate::training::read_zip_entry(
-            &out.join("papertrail-selftest.zip"), "selftest.log")
+            &dir.join("papertrail-selftest.zip"), "selftest.log")
             .expect("log inside zip")).unwrap();
         // Pipeline lines land in the exported log when
         // conversion actually ran (generate needs Pdfium,

@@ -569,7 +569,8 @@ impl VisionClient {
                 .chain(before.unclaimed_regions.iter())
                 .copied()
                 .filter(|r| r.width() > 0.55 && r.height() <= 0.09)
-                .take(2).collect();
+                .take(if crate::progress::quick_tier() { 1 } else { 2 })
+                .collect();
             if wide.is_empty() { merged } else {
                 let mut per_region = Vec::new();
                 for r in &wide {
@@ -612,7 +613,8 @@ impl VisionClient {
                 thin(b).cmp(&thin(a))
                     .then(b.area().total_cmp(&a.area()))
             });
-            regions.truncate(4);
+            regions.truncate(
+                if crate::progress::quick_tier() { 2 } else { 4 });
             if regions.is_empty() { return layout; }
             let mut per_region = Vec::new();
             for r in &regions {
@@ -642,6 +644,9 @@ impl VisionClient {
             after.native_chars, after.coverage_area * 100.0,
             after.duplicate_char_frac * 100.0, after.overlap_pairs));
         if after.score() > before.score() + 4.0
+            || after.overlap_pairs > before.overlap_pairs + 2
+            || after.duplicate_char_frac
+                > before.duplicate_char_frac + 0.02
             || after.native_chars * 2 < before.native_chars {
             let mut layout = layout;
             layout.warnings.push(format!(
@@ -668,6 +673,18 @@ impl VisionClient {
 /// — caption/footer/slogan gains included — so isolated
 /// lines stayed image-only across seeds (manual 83.5% at
 /// seeds 99081 and 57116). Each decision is logged.
+/// A recovery merge is kept only if it does not make the
+/// page more duplicated/colliding, however good its score:
+/// seed 58138 utility recovery took overlaps 17 -> 41 and
+/// was kept on score, doubling the table by eye.
+fn recovery_merge_keep(cur: &crate::repair::PageDefects,
+                       after: &crate::repair::PageDefects) -> bool {
+    after.score() <= cur.score() + 2.0
+        && after.native_chars + 10 >= cur.native_chars
+        && after.overlap_pairs <= cur.overlap_pairs + 2
+        && after.duplicate_char_frac <= cur.duplicate_char_frac + 0.02
+}
+
 fn accept_region_merges(page: u32, base: PageLayout,
                         per_region: Vec<(crate::layout::BBox,
                                          Vec<crate::layout::Block>)>,
@@ -688,8 +705,7 @@ fn accept_region_merges(page: u32, base: PageLayout,
         crate::repair::repair_layout_page(&mut candidate, page_h_pt);
         let after = crate::repair::assess_page(
             &candidate, image, page_w_pt, page_h_pt);
-        let keep = after.score() <= cur.score() + 2.0
-            && after.native_chars + 10 >= cur.native_chars;
+        let keep = recovery_merge_keep(&cur, &after);
         crate::progress::log_line(format!(
             "page {page} recovery region {} [{:.2},{:.2},{:.2},{:.2}]:              score {:.1} -> {:.1}, chars {} -> {} -> {}",
             i + 1, region.x0, region.y0, region.x1, region.y1,
@@ -798,6 +814,32 @@ mod tests {
                    Some(Duration::from_secs(240)));
         crate::progress::set_recovery_budget_secs(
             crate::progress::RECOVERY_BUDGET_DEFAULT_SECS);
+    }
+
+    #[test]
+    fn recovery_merge_rejects_overlap_growth() {
+        // Seed 58138 utility: overlaps 17 -> 41 kept on
+        // score alone, table doubled by eye.
+        let cur = crate::repair::PageDefects {
+            overlap_pairs: 17, native_chars: 463,
+            ..Default::default() };
+        let worse = crate::repair::PageDefects {
+            overlap_pairs: 41, native_chars: 659,
+            ..Default::default() };
+        assert!(!recovery_merge_keep(&cur, &worse));
+        let better = crate::repair::PageDefects {
+            overlap_pairs: 18, native_chars: 500,
+            ..Default::default() };
+        assert!(recovery_merge_keep(&cur, &better));
+        // Quick tier is the strict budget only.
+        crate::progress::set_recovery_budget_secs(
+            crate::progress::RECOVERY_BUDGET_QUICK_SECS);
+        assert!(crate::progress::quick_tier());
+        crate::progress::set_recovery_budget_secs(0);
+        assert!(!crate::progress::quick_tier());
+        crate::progress::set_recovery_budget_secs(
+            crate::progress::RECOVERY_BUDGET_DEFAULT_SECS);
+        assert!(!crate::progress::quick_tier());
     }
 
     #[test]

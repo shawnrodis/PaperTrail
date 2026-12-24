@@ -865,6 +865,20 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
             .map(|(why, v)| (i, why, pr.warnings.join("; "), v)))
         .collect();
     for (i, why, flags, old_verification) in bad_pages {
+        // Quick learn is a smoke test: a page recovery
+        // already re-asked does not also pay a second
+        // whole-page vision + recovery via auto-retry
+        // (seed 58138 receipt 140s that way). Deep and
+        // real conversions keep the retry.
+        if progress::quick_tier() && flags.contains("recovery re-ask") {
+            progress::log_line(format!(
+                "retry/splice: page {} auto-retry skipped in quick tier (recovery already ran; {why})",
+                i + 1));
+            report.warnings.push(format!(
+                "page {} verification poor ({why}); auto-retry skipped in quick tier, recovery already ran",
+                i + 1));
+            continue;
+        }
         if progress::cancelled() {
             report.warnings.push("auto-retry skipped: cancelled by user".into());
             break;
@@ -1469,16 +1483,23 @@ pub extern "C" fn pt_self_test(
 pub extern "C" fn pt_self_test_last(out_dir: *const c_char) -> *mut c_char {
     let result = std::panic::catch_unwind(|| {
         let out_dir = cstr_to_string(out_dir).unwrap_or_else(|| ".".into());
-        // Single-zip layout: scorecard lives inside the zip
-        // (loose scorecard.json is a legacy fallback).
-        let dir = Path::new(&out_dir).join("papertrail-selftest");
-        if let Some(bytes) = training::read_zip_entry(
-            &dir.join("papertrail-selftest.zip"), "scorecard.json") {
-            if let Ok(json) = String::from_utf8(bytes) {
-                return json;
+        // Single zip directly in Downloads; measurements
+        // live inside it (legacy subfolder layout fallback).
+        let base = Path::new(&out_dir);
+        for zip in [base.join("papertrail-selftest.zip"),
+                    base.join("papertrail-selftest")
+                        .join("papertrail-selftest.zip")] {
+            for entry in ["measurements.json", "scorecard.json"] {
+                if let Some(bytes) =
+                    training::read_zip_entry(&zip, entry) {
+                    if let Ok(json) = String::from_utf8(bytes) {
+                        return json;
+                    }
+                }
             }
         }
-        match std::fs::read_to_string(dir.join("scorecard.json")) {
+        match std::fs::read_to_string(
+            base.join("papertrail-selftest").join("scorecard.json")) {
             Ok(json) => json,
             Err(_) => "{\"categories\":[]}".to_string(),
         }

@@ -77,6 +77,16 @@ pub fn set_recovery_budget_secs(secs: u64) {
 pub fn recovery_budget_secs() -> u64 {
     RECOVERY_BUDGET_SECS.load(Ordering::SeqCst)
 }
+/// Quick learn recovery budget per page. Seed 58138 took
+/// 461s at 45s: whole-page vision + recovery + auto-retry
+/// (a second vision + recovery) per category. Quick is a
+/// smoke test: 20s recovery, fewer regions, no auto-retry
+/// on pages recovery already worked. Deep stays unlimited.
+pub const RECOVERY_BUDGET_QUICK_SECS: u64 = 20;
+pub fn quick_tier() -> bool {
+    let b = recovery_budget_secs();
+    b > 0 && b <= RECOVERY_BUDGET_QUICK_SECS
+}
 static SELFTEST_MODEL: Mutex<String> = Mutex::new(String::new());
 pub fn set_selftest_model(m: &str) {
     *SELFTEST_MODEL.lock().unwrap_or_else(|e| e.into_inner()) = m.into();

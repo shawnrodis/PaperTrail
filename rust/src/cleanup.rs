@@ -301,17 +301,34 @@ pub fn prepare_crops_with(
     let text_boxes: Vec<crate::layout::BBox> = layout.blocks.iter()
         .filter(|b| b.kind == crate::layout::BlockKind::Text && !b.obscured)
         .map(|b| b.bbox).collect();
-    // Native-drawn areas a coverage crop must not duplicate:
-    // text, section bars, badges and tables are redrawn
-    // natively, so their scanned ink inside a coverage crop
-    // is masked white (bundle 0_hcnk doubled whole columns).
+    // Native-drawn areas a crop must not duplicate: text,
+    // section bars, badges, tables and panel boxes are
+    // redrawn natively, so their scanned ink inside ANY
+    // crop (coverage or model-emitted diagram/image) is
+    // masked white. Masking only coverage crops left
+    // diagram crops doubling title bars, table rows and
+    // slogans that were also drawn natively (Quick learn
+    // seed 58138: every category duplicated by eye while
+    // extracted text was single). Boxes are padded: native
+    // bboxes sit a few pixels off the scanned glyphs, and
+    // an exact-box mask left glyph halves showing.
     let native_boxes: Vec<crate::layout::BBox> = layout.blocks.iter()
         .filter(|b| matches!(b.kind,
             crate::layout::BlockKind::Text
             | crate::layout::BlockKind::SectionBar
             | crate::layout::BlockKind::Badge
+            | crate::layout::BlockKind::Box
             | crate::layout::BlockKind::Table) && !b.obscured)
-        .map(|b| b.bbox).collect();
+        .map(|b| {
+            let pad_x = 0.006 + b.bbox.width() * 0.04;
+            let pad_y = 0.004 + b.bbox.height() * 0.18;
+            crate::layout::BBox {
+                x0: (b.bbox.x0 - pad_x).max(0.0),
+                y0: (b.bbox.y0 - pad_y).max(0.0),
+                x1: (b.bbox.x1 + pad_x).min(1.0),
+                y1: (b.bbox.y1 + pad_y).min(1.0),
+            }
+        }).collect();
     // Other crops a crop must not expand into (a coverage crop
     // of arc text above an icon expanded down through the
     // whole icon, duplicating it).
@@ -498,13 +515,16 @@ pub fn prepare_crops_with(
             }));
         } else {
             let (mut cleaned, mode) = clean_diagram_with(&raw, grey_wash_min_fraction);
-            if block.from_coverage {
+            {
+                // Every crop, not just coverage: see native_boxes.
+                let mut masked_any = false;
                 for nb in &native_boxes {
                     let ix0 = nb.x0.max(block.bbox.x0);
                     let iy0 = nb.y0.max(block.bbox.y0);
                     let ix1 = nb.x1.min(block.bbox.x1);
                     let iy1 = nb.y1.min(block.bbox.y1);
                     if ix1 <= ix0 || iy1 <= iy0 { continue; }
+                    masked_any = true;
                     let cx0 = ((ix0 - block.bbox.x0) / block.bbox.width().max(f32::EPSILON)
                         * w as f32) as u32;
                     let cy0 = ((iy0 - block.bbox.y0) / block.bbox.height().max(f32::EPSILON)
@@ -518,6 +538,11 @@ pub fn prepare_crops_with(
                             cleaned.put_pixel(xx, yy, image::Rgb([255, 255, 255]));
                         }
                     }
+                }
+                if masked_any {
+                    let note = "crop ink masked where native blocks \
+                                redraw the same content".to_string();
+                    if !notes.contains(&note) { notes.push(note); }
                 }
             }
             out.push(Some(CropImage {
@@ -704,5 +729,30 @@ mod tests {
         assert_eq!(px(40, 30), [255, 255, 255], "native area masked");
         // Outside it, scanned ink kept.
         assert_eq!(px(120, 120), [0, 0, 0], "unclaimed ink kept");
+    }
+    #[test]
+    fn diagram_crop_masks_native_text_too() {
+        // Seed 58138: model-emitted diagram crops (not
+        // coverage) carried scanned title/table ink that
+        // was also drawn natively — doubled by eye.
+        let mut page = RgbImage::from_pixel(200, 200, image::Rgb([255, 255, 255]));
+        for y in 40..160 { for x in 40..160 {
+            page.put_pixel(x, y, image::Rgb([0, 0, 0]));
+        } }
+        let mut layout = parse_layout(
+            r#"{"blocks":[
+              {"kind":"diagram","bbox":[100,100,900,900]},
+              {"kind":"section_bar","bbox":[200,200,600,400],"text":"TITLE"}
+            ]}"#,
+        ).unwrap();
+        assert!(!layout.blocks[0].from_coverage);
+        let crops = prepare_crops(&page, &mut layout);
+        let crop = crops[0].as_ref().unwrap();
+        let px = |x: u32, y: u32| {
+            let i = ((y * crop.width + x) * 3) as usize;
+            [crop.rgb[i], crop.rgb[i + 1], crop.rgb[i + 2]]
+        };
+        assert_eq!(px(40, 30), [255, 255, 255], "native bar area masked");
+        assert_eq!(px(120, 120), [0, 0, 0], "artwork ink kept");
     }
 }
