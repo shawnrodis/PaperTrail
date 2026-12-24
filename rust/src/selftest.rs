@@ -427,7 +427,7 @@ pub fn core_build() -> String {
 /// export zip beside it, capped at EXPORT_CAP_BYTES.
 pub fn run<F>(mode: &str, seed: u64, out_dir: &Path, convert: F)
     -> Scorecard
-where F: Fn(&str, &str) -> (bool, Option<String>) {
+where F: Fn(&str, &str) -> (bool, Option<String>, Vec<String>) {
     let dir = out_dir.join("papertrail-selftest");
     let _ = std::fs::create_dir_all(&dir);
     // No mixed-seed leftovers: a new run overwrites the
@@ -510,8 +510,17 @@ where F: Fn(&str, &str) -> (bool, Option<String>) {
             std::panic::AssertUnwindSafe(|| -> Result<CategoryResult, String> {
             let (src, truth) = generate(c, seed, &dir)?;
             let out = dir.join(format!("{}-output.pdf", c.name));
-            let (ok, err) = convert(
+            let (ok, err, conv_log) = convert(
                 &src.to_string_lossy(), &out.to_string_lossy());
+            // Pipeline lines (selectable coverage, recovery
+            // decisions, retry) into the exported log: the
+            // heartbeat drain alone missed them because
+            // convert_preset drains it into its report first
+            // (seed 57116 export log had no pipeline lines).
+            for line in conv_log {
+                crate::progress::log_line(
+                    format!("convert {}: {line}", c.name));
+            }
             if !ok {
                 return Ok(CategoryResult {
                     name: c.name.into(), pages: c.pages.len(),
@@ -621,8 +630,15 @@ where F: Fn(&str, &str) -> (bool, Option<String>) {
     let mut total = card_json.len() + log_bytes.len();
     entries.push(("scorecard.json".into(), card_json));
     entries.push(("selftest.log".into(), log_bytes));
-    for r in &card.categories {
-        if r.status != "fail" && r.status != "error" { continue; }
+    // Everything inside the one zip: failing categories
+    // first (cap priority), then the rest.
+    let mut ordered: Vec<&CategoryResult> = card.categories.iter()
+        .filter(|r| r.status == "fail" || r.status == "error")
+        .chain(card.categories.iter()
+            .filter(|r| r.status != "fail" && r.status != "error"))
+        .collect();
+    ordered.dedup_by(|a, b| a.name == b.name);
+    for r in ordered {
         for suffix in ["source", "output"] {
             let p = dir.join(format!("{}-{suffix}.pdf", r.name));
             if let Ok(bytes) = std::fs::read(&p) {
@@ -646,6 +662,26 @@ where F: Fn(&str, &str) -> (bool, Option<String>) {
         Err(e) => card.error = Some(format!("failure export: {e}")),
     }
     save(&card);
+    // ONE single zip: after a run the folder holds only
+    // papertrail-selftest.zip — no loose PDFs, .versions
+    // folders, scorecard or log files (Shawn: "I asked
+    // for one single zip"). Only clean when the zip
+    // actually landed; a failed zip keeps loose files.
+    if zip.exists() {
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                if e.file_name() == "papertrail-selftest.zip" {
+                    continue;
+                }
+                let path = e.path();
+                if path.is_dir() {
+                    let _ = std::fs::remove_dir_all(&path);
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
     card
 }
 
@@ -715,8 +751,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let card = run("quick", 91823, &dir, |src, out| {
             match std::fs::copy(src, out) {
-                Ok(_) => (true, None),
-                Err(e) => (false, Some(e.to_string())),
+                Ok(_) => (true, None, vec!["fake convert line".into()]),
+                Err(e) => (false, Some(e.to_string()), Vec::new()),
             }
         });
         assert_eq!(card.categories.len(), 6);
@@ -726,11 +762,26 @@ mod tests {
             card.categories.iter().map(|c| &c.status)
                 .collect::<Vec<_>>());
         assert!(!card.partial, "error: {:?}", card.error);
-        // Always zipped with log; stale files overwritten.
+        // ONE single zip: folder holds only the zip after
+        // a run; scorecard+log live inside it.
         let out = dir.join("papertrail-selftest");
         assert!(out.join("papertrail-selftest.zip").exists());
-        let log = std::fs::read_to_string(
-            out.join("selftest.log")).unwrap();
+        let names: Vec<String> = std::fs::read_dir(&out).unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["papertrail-selftest.zip".to_string()],
+            "folder must contain only the zip: {names:?}");
+        let log = String::from_utf8(crate::training::read_zip_entry(
+            &out.join("papertrail-selftest.zip"), "selftest.log")
+            .expect("log inside zip")).unwrap();
+        // Pipeline lines land in the exported log when
+        // conversion actually ran (generate needs Pdfium,
+        // absent in some dev VMs; CI ships it).
+        if card.categories.iter().any(|c| c.status != "error") {
+            assert!(log.contains("fake convert line"),
+                "pipeline lines in exported log: {log}");
+        }
         assert!(log.contains("loop decision after category 1/6"),
             "log: {log}");
         assert!(log.contains("core="), "log: {log}");

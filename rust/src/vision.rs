@@ -337,6 +337,20 @@ impl VisionClient {
         -> Result<Vec<crate::layout::Block>, String> {
         use crate::layout::BlockKind;
         let (iw, ih) = (image.width(), image.height());
+        // Pad the crop: isolated caption/footer/slogan lines
+        // sat flush against the strip edge and the model
+        // skipped or truncated them (manual caption+footer,
+        // warranty slogan, seeds 99081/57116). Mapping below
+        // uses the padded rect, so bboxes stay page-true.
+        let pad_x = (iw as f32 * 0.015) as u32;
+        let pad_y = ((ih as f32 * region.height() * 0.6) as u32)
+            .clamp(24, (ih as f32 * 0.03) as u32);
+        let region = crate::layout::BBox {
+            x0: (region.x0 - pad_x as f32 / iw as f32).max(0.0),
+            y0: (region.y0 - pad_y as f32 / ih as f32).max(0.0),
+            x1: (region.x1 + pad_x as f32 / iw as f32).min(1.0),
+            y1: (region.y1 + pad_y as f32 / ih as f32).min(1.0),
+        };
         let (rx, ry, rw, rh) = region.to_pixels(iw, ih);
         // Chunks no taller than ~1.8x their width so the
         // vision copy stays legible; 6% overlap so a paragraph
@@ -354,6 +368,17 @@ impl VisionClient {
             if h < 40 { break; }
             let crop = image::imageops::crop_imm(
                 image, rx, ry + y, rw, h).to_image();
+            // Upscale thin/small strips: a 9pt footer line in
+            // a short strip is illegible at native size and
+            // the model returns nothing for it.
+            let crop = if crop.width() < 1400 || crop.height() < 320 {
+                let scale = (1400.0 / crop.width() as f32)
+                    .max(320.0 / crop.height() as f32).min(3.0);
+                image::imageops::resize(&crop,
+                    (crop.width() as f32 * scale) as u32,
+                    (crop.height() as f32 * scale) as u32,
+                    image::imageops::FilterType::Triangle)
+            } else { crop };
             let mut png = std::io::Cursor::new(Vec::new());
             image::DynamicImage::ImageRgb8(crop)
                 .write_to(&mut png, image::ImageFormat::Png)
@@ -469,17 +494,17 @@ impl VisionClient {
                 .filter(|r| r.width() > 0.55 && r.height() <= 0.09)
                 .take(2).collect();
             if wide.is_empty() { merged } else {
-                let mut blocks = Vec::new();
+                let mut per_region = Vec::new();
                 for r in &wide {
                     match self.transcribe_region(
                         page, image, *r, page_w_pt, page_h_pt) {
-                        Ok(mut b) => blocks.append(&mut b),
+                        Ok(b) => per_region.push((*r, b)),
                         Err(e) => crate::progress::log_line(format!(
                             "page {page} wide-band strip failed: {e}")),
                     }
                 }
-                crate::repair::merge_region_recovery(
-                    &merged, &wide, blocks)
+                accept_region_merges(page, merged, per_region,
+                    image, page_w_pt, page_h_pt)
             }
         } else {
             // Coverage crops plus unclaimed-ink bands (footnote,
@@ -512,16 +537,17 @@ impl VisionClient {
             });
             regions.truncate(4);
             if regions.is_empty() { return layout; }
-            let mut blocks = Vec::new();
+            let mut per_region = Vec::new();
             for r in &regions {
                 match self.transcribe_region(
                     page, image, *r, page_w_pt, page_h_pt) {
-                    Ok(mut b) => blocks.append(&mut b),
+                    Ok(b) => per_region.push((*r, b)),
                     Err(e) => crate::progress::log_line(format!(
                         "page {page} region strip failed: {e}")),
                 }
             }
-            crate::repair::merge_region_recovery(&layout, &regions, blocks)
+            accept_region_merges(page, layout.clone(), per_region,
+                image, page_w_pt, page_h_pt)
         };
         // Dedupe fragments/slabs the strips added before
         // scoring, or overlaps reject a recovery that
@@ -553,6 +579,46 @@ impl VisionClient {
             before.coverage_area * 100.0, after.coverage_area * 100.0));
         recovered
     }
+}
+
+
+/// Merge recovery regions one at a time, keeping only merges
+/// that do not worsen the page. All-or-nothing acceptance
+/// let one fragment-spewing strip reject the whole recovery
+/// — caption/footer/slogan gains included — so isolated
+/// lines stayed image-only across seeds (manual 83.5% at
+/// seeds 99081 and 57116). Each decision is logged.
+fn accept_region_merges(page: u32, base: PageLayout,
+                        per_region: Vec<(crate::layout::BBox,
+                                         Vec<crate::layout::Block>)>,
+                        image: &image::RgbImage,
+                        page_w_pt: f32, page_h_pt: f32) -> PageLayout {
+    let mut current = base;
+    let mut cur = crate::repair::assess_page(
+        &current, image, page_w_pt, page_h_pt);
+    for (i, (region, blocks)) in per_region.into_iter().enumerate() {
+        if blocks.is_empty() {
+            crate::progress::log_line(format!(
+                "page {page} recovery region {}: no blocks, skipped",
+                i + 1));
+            continue;
+        }
+        let mut candidate = crate::repair::merge_region_recovery(
+            &current, &[region], blocks);
+        crate::repair::repair_layout_page(&mut candidate, page_h_pt);
+        let after = crate::repair::assess_page(
+            &candidate, image, page_w_pt, page_h_pt);
+        let keep = after.score() <= cur.score() + 2.0
+            && after.native_chars + 10 >= cur.native_chars;
+        crate::progress::log_line(format!(
+            "page {page} recovery region {} [{:.2},{:.2},{:.2},{:.2}]:              score {:.1} -> {:.1}, chars {} -> {} -> {}",
+            i + 1, region.x0, region.y0, region.x1, region.y1,
+            cur.score(), after.score(),
+            cur.native_chars, after.native_chars,
+            if keep { "kept" } else { "rejected" }));
+        if keep { current = candidate; cur = after; }
+    }
+    current
 }
 
 /// Last-resort page salvage: vision failed three times, but

@@ -86,6 +86,32 @@ pub fn write_zip(path: &Path, entries: &[(String, Vec<u8>)]) -> Result<(), Strin
     std::fs::write(path, out).map_err(|e| format!("could not write bundle: {e}"))
 }
 
+
+/// Read one stored entry back from a zip written by
+/// write_zip (local-header walk; stored entries only).
+pub fn read_zip_entry(path: &Path, want: &str) -> Option<Vec<u8>> {
+    let data = std::fs::read(path).ok()?;
+    let mut i = 0usize;
+    while i + 30 <= data.len() {
+        let sig = u32::from_le_bytes(data[i..i+4].try_into().ok()?);
+        if sig != 0x0403_4b50 { break; }
+        let method = u16::from_le_bytes(data[i+8..i+10].try_into().ok()?);
+        let size = u32::from_le_bytes(data[i+18..i+22].try_into().ok()?) as usize;
+        let nlen = u16::from_le_bytes(data[i+26..i+28].try_into().ok()?) as usize;
+        let elen = u16::from_le_bytes(data[i+28..i+30].try_into().ok()?) as usize;
+        let name_start = i + 30;
+        let data_start = name_start + nlen + elen;
+        if data_start + size > data.len() { return None; }
+        let name = std::str::from_utf8(
+            &data[name_start..name_start + nlen]).ok()?;
+        if name == want && method == 0 {
+            return Some(data[data_start..data_start + size].to_vec());
+        }
+        i = data_start + size;
+    }
+    None
+}
+
 // ------------------------------------------------------------ bundle export
 
 #[derive(Debug, Serialize)]

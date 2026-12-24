@@ -1405,7 +1405,21 @@ pub extern "C" fn pt_self_test(
             |input, output| {
                 let r = convert_preset(input, output, &url, &model,
                     layout::Preset::Manual);
-                (r.ok, r.error)
+                // Pipeline evidence for the self-test log:
+                // coverage/recovery/retry/verify lines only,
+                // capped (full report log has heartbeats).
+                let lines: Vec<String> = r.log.iter()
+                    .chain(r.warnings.iter())
+                    .filter(|l| {
+                        let l = l.to_lowercase();
+                        l.contains("selectable coverage")
+                            || l.contains("recovery")
+                            || l.contains("retry")
+                            || l.contains("verification")
+                            || l.contains("image-only")
+                    })
+                    .take(60).cloned().collect();
+                (r.ok, r.error, lines)
             });
         json_string(&card)
     });
@@ -1419,9 +1433,16 @@ pub extern "C" fn pt_self_test(
 pub extern "C" fn pt_self_test_last(out_dir: *const c_char) -> *mut c_char {
     let result = std::panic::catch_unwind(|| {
         let out_dir = cstr_to_string(out_dir).unwrap_or_else(|| ".".into());
-        let path = Path::new(&out_dir)
-            .join("papertrail-selftest").join("scorecard.json");
-        match std::fs::read_to_string(&path) {
+        // Single-zip layout: scorecard lives inside the zip
+        // (loose scorecard.json is a legacy fallback).
+        let dir = Path::new(&out_dir).join("papertrail-selftest");
+        if let Some(bytes) = training::read_zip_entry(
+            &dir.join("papertrail-selftest.zip"), "scorecard.json") {
+            if let Ok(json) = String::from_utf8(bytes) {
+                return json;
+            }
+        }
+        match std::fs::read_to_string(dir.join("scorecard.json")) {
             Ok(json) => json,
             Err(_) => "{\"categories\":[]}".to_string(),
         }

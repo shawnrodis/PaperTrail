@@ -3379,8 +3379,8 @@ class _HomePageState extends State<HomePage>
           '(bills, receipts, manuals, warranty columns, forms, '
           'rotated pages and more), converts them, and scores how '
           'much printed text came back selectable. Nothing to feed '
-          'in; results, log, and failures are zipped (capped at 8 MB) '
-          'land in Downloads/papertrail-selftest.'),
+          'in; one single zip (scorecard, log, and documents, '
+          'capped at 8 MB) lands in Downloads/papertrail-selftest.'),
       Row(children: [
         Expanded(
           child: ElevatedButton(
