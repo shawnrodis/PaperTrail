@@ -370,7 +370,8 @@ impl VisionClient {
                 Cover the strip top to bottom; do not skip small print, \
                 headers, or footers. Do not invent text that is not \
                 printed here; if a word is cut off at the strip edge, \
-                include only the visible part.";
+                OMIT that word entirely — never transcribe a partial \
+                word fragment.";
             let (reply, _notes) = self.chat_resilient(page, prompt, &png.into_inner())?;
             let aspect = Some((rw as f32 * page_w_pt / iw as f32)
                 / (h as f32 * page_h_pt / ih as f32).max(1.0));
@@ -425,9 +426,12 @@ impl VisionClient {
             &layout, image, page_w_pt, page_h_pt);
         crate::progress::log_line(format!(
             "page {page} selectable coverage: native_chars={} \
-             image_only_area={:.1}% duplicate_text={:.0}% overlaps={}",
+             image_only_area={:.1}% duplicate_text={:.0}% overlaps={} \
+             unclaimed_ink={:.0}% missing_lines={:.0}%",
             before.native_chars, before.coverage_area * 100.0,
-            before.duplicate_char_frac * 100.0, before.overlap_pairs));
+            before.duplicate_char_frac * 100.0, before.overlap_pairs,
+            before.unclaimed_ink_frac * 100.0,
+            before.missing_line_frac * 100.0));
         let Some(why) = before.needs_recovery() else {
             return layout;
         };
@@ -456,8 +460,27 @@ impl VisionClient {
             }
             crate::repair::merge_column_strips(&layout, columns, strips)
         } else {
+            // Coverage crops plus unclaimed-ink bands (footnote,
+            // footer, omitted lines the crops didn't name).
             let mut regions: Vec<_> = before.coverage_regions.iter()
+                .chain(before.unclaimed_regions.iter())
                 .copied().filter(|r| r.area() > 0.004).collect();
+            regions.sort_by(|a, b| a.y0.total_cmp(&b.y0));
+            regions.dedup_by(|b, a| {
+                a.intersection_area(b) > 0.6 * a.area().min(b.area())
+            });
+            // Missing lines inside a paragraph bbox: re-ask
+            // the whole text region in strips.
+            if before.missing_line_frac > 0.18 {
+                if let Some(tr) = before.text_region {
+                    if !regions.iter().any(|r| {
+                        r.intersection_area(&tr)
+                            > 0.6 * r.area().min(tr.area())
+                    }) {
+                        regions.push(tr);
+                    }
+                }
+            }
             // Thin header/footer lines first (the owners-manual
             // footer was filtered/truncated away), then largest.
             regions.sort_by(|a, b| {

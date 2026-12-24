@@ -424,8 +424,13 @@ pub fn correct_geometry_with(img: &RgbImage, allow_auto_crop: bool) -> (RgbImage
     // Upside-down (180) page: strong negative upright evidence
     // across many text bands. Near-symmetric pages score near
     // zero and are left alone (still a stated limitation).
+    // Tiered gate (self-test seed 22269): a sparse page —
+    // heading + five body lines, content in the bottom half —
+    // scored -0.43 over only 7 bands and the old >=8-band gate
+    // left it upside down (45% coverage). Very strong evidence
+    // needs fewer bands; weak evidence still needs many.
     let (score, bands) = upright_evidence(&cur);
-    if score < -0.12 && bands >= 8 {
+    if (score < -0.12 && bands >= 8) || (score < -0.20 && bands >= 6) {
         cur = rotate_quarter(&cur, 180);
         fix.rotated_deg += 180.0;
         fix.notes.push(format!(
@@ -608,6 +613,40 @@ mod tests {
             "{:?}", fix.notes);
         assert!(upright_score(&fixed) > 0.0);
         // Upright original is not flipped.
+        let (_, fix2) = correct_geometry(&img);
+        assert!(!fix2.notes.iter().any(|n| n.contains("upside-down")));
+    }
+
+    #[test]
+    fn sparse_upside_down_page_is_rotated_back() {
+        // Self-test seed 22269 shape: heading + five body lines
+        // only (6-7 bands), content ending mid-page. The old
+        // >=8-band gate left it upside down.
+        let mut img = RgbImage::from_pixel(800, 1000, Rgb([255, 255, 255]));
+        for y in 40..70 { for x in 200..600 {
+            img.put_pixel(x, y, Rgb([0, 0, 0]));
+        } }
+        let mut y = 120;
+        for _ in 0..5 {
+            let mut x = 60;
+            while x + 40 < 740 {
+                for yy in y..y + 8 { for xx in x..x + 6 {
+                    img.put_pixel(xx, yy, Rgb([0, 0, 0]));
+                } }
+                for yy in y + 8..y + 22 { for xx in x..x + 34 {
+                    img.put_pixel(xx, yy, Rgb([0, 0, 0]));
+                } }
+                x += 46;
+            }
+            y += 44;
+        }
+        let flipped = rotate_quarter(&img, 180);
+        let (score, bands) = upright_evidence(&flipped);
+        assert!(bands < 8 && score < -0.20,
+            "sparse flipped evidence: score {score} bands {bands}");
+        let (_, fix) = correct_geometry(&flipped);
+        assert!(fix.notes.iter().any(|n| n.contains("upside-down")),
+            "{:?}", fix.notes);
         let (_, fix2) = correct_geometry(&img);
         assert!(!fix2.notes.iter().any(|n| n.contains("upside-down")));
     }

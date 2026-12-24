@@ -16,6 +16,41 @@ fn norm_text(s: &str) -> String {
         .to_lowercase()
 }
 
+/// Token equality tolerant of strip-edge truncation: recovery
+/// strips cut words at chunk edges ("1. Unpac the w",
+/// "2. Conne", "VICES LLC" from SERVICES), so exact-token
+/// containment missed those fragments and they survived as
+/// doubled garble over the full text (self-test seed 22269).
+/// A token matches when equal, when one is a >=3-char prefix
+/// of the other, or when the shorter (>=4 chars) is a
+/// substring of the longer.
+fn token_matches(a: &str, b: &str) -> bool {
+    if a == b { return true; }
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    (short.len() >= 3 && long.starts_with(short))
+        || (short.len() >= 4 && long.contains(short))
+}
+
+fn word_tokens(s: &str) -> Vec<String> {
+    norm_text(s).split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() > 1).map(|w| w.to_string()).collect()
+}
+
+/// Fraction of `small`'s tokens matched (truncation-tolerant,
+/// each big token used once) in `big`.
+fn token_containment(small: &[String], big: &[String]) -> f32 {
+    if small.is_empty() { return 0.0; }
+    let mut pool: Vec<&str> = big.iter().map(|t| t.as_str()).collect();
+    let mut matched = 0usize;
+    for t in small {
+        if let Some(pos) = pool.iter().position(|p| token_matches(t, p)) {
+            pool.remove(pos);
+            matched += 1;
+        }
+    }
+    matched as f32 / small.len() as f32
+}
+
 /// Repair in place; returns human-readable repair notes (also
 /// appended to layout warnings by the caller).
 pub fn repair_layout(layout: &mut PageLayout) -> Vec<String> {
@@ -269,6 +304,37 @@ fn dedupe_blocks(layout: &mut PageLayout, notes: &mut Vec<String>) {
             }
         }
     }
+    // Stray section-bar slab: a bar whose fill covers a text
+    // block and whose own text is empty or only a fragment of
+    // that text ("VICES LLC" black slab over the invoice
+    // header, form-title slab, seed 22269). A real band
+    // carries its full title and no separate text block
+    // underneath, so it is untouched.
+    for i in 0..layout.blocks.len() {
+        if drop[i] || layout.blocks[i].kind != BlockKind::SectionBar
+            || layout.blocks[i].obscured { continue; }
+        let bar = &layout.blocks[i];
+        let bar_toks = word_tokens(&bar.text);
+        for j in 0..layout.blocks.len() {
+            if i == j || drop[j]
+                || layout.blocks[j].kind != BlockKind::Text { continue; }
+            let t = &layout.blocks[j];
+            let inter = bar.bbox.intersection_area(&t.bbox);
+            if inter <= 0.40 * bar.bbox.area().max(f32::EPSILON) {
+                continue;
+            }
+            let t_toks = word_tokens(&t.text);
+            if bar_toks.is_empty()
+                || (token_containment(&bar_toks, &t_toks) >= 0.85
+                    && t_toks.len() > bar_toks.len()) {
+                drop[i] = true;
+                notes.push(format!(
+                    "auto-repair: dropped stray section-bar slab {i} \
+                     covering text block {j}"));
+                break;
+            }
+        }
+    }
     // Near-duplicate copies across kinds/scales (self-test
     // seed 6477): recovery strips and whole-page asks both
     // transcribe the same lines, leaving a truncated fragment
@@ -298,8 +364,12 @@ fn dedupe_blocks(layout: &mut PageLayout, notes: &mut Vec<String>) {
             let a = &layout.blocks[i];
             if !matches!(a.kind, BlockKind::Text | BlockKind::SectionBar
                 | BlockKind::Badge | BlockKind::Table) { continue; }
-            if texts[i].trim().chars().count() < 10
-                || token_sets[i].len() < 2 { continue; }
+            // Short fragments count too ("present", "3. Press"
+            // as black slabs over the full step, seed 22269);
+            // the overlap/band condition below guards legit
+            // short labels elsewhere on the page.
+            if texts[i].trim().chars().count() < 4
+                || token_sets[i].is_empty() { continue; }
             for j in 0..layout.blocks.len() {
                 if i == j || drop[j] || layout.blocks[j].obscured { continue; }
                 let b = &layout.blocks[j];
@@ -307,21 +377,26 @@ fn dedupe_blocks(layout: &mut PageLayout, notes: &mut Vec<String>) {
                     | BlockKind::Badge | BlockKind::Table) { continue; }
                 // Only the smaller (or equal, once) copy can drop.
                 if token_sets[i].len() > token_sets[j].len()
-                    || (token_sets[i].len() == token_sets[j].len() && i > j) {
+                    || (token_sets[i].len() == token_sets[j].len() && i > j
+                        && !(a.kind == BlockKind::SectionBar
+                             && b.kind == BlockKind::Text)) {
                     continue;
                 }
-                let mut pool: std::collections::HashMap<&str, usize> =
-                    std::collections::HashMap::new();
-                for t in &token_sets[j] { *pool.entry(t).or_default() += 1; }
-                let mut matched = 0usize;
-                for t in &token_sets[i] {
-                    if let Some(n) = pool.get_mut(t.as_str()) {
-                        if *n > 0 { *n -= 1; matched += 1; }
-                    }
-                }
-                if (matched as f32) < 0.85 * token_sets[i].len() as f32 {
+                // Equal copies: a section-bar slab over a text
+                // block is the victim, never the text (form
+                // title black slab, seed 22269).
+                if token_sets[i].len() == token_sets[j].len()
+                    && a.kind == BlockKind::Text
+                    && b.kind == BlockKind::SectionBar {
                     continue;
                 }
+                let contained = token_containment(
+                    &token_sets[i], &token_sets[j]);
+                if contained < 0.85 {
+                    continue;
+                }
+                let matched = (contained * token_sets[i].len() as f32)
+                    .round() as usize;
                 let inter = a.bbox.intersection_area(&b.bbox);
                 let smaller_area = a.bbox.area().min(b.bbox.area())
                     .max(f32::EPSILON);
@@ -3542,6 +3617,27 @@ pub struct PageDefects {
     /// has no detectable columns).
     pub coverage_regions: Vec<BBox>,
     pub native_chars: usize,
+    /// Fraction of text ink (outside artwork/crop/bar areas)
+    /// not covered by any native text/table bbox — printed
+    /// words the model never transcribed, however small the
+    /// coverage crop carrying them (book-page footnote +
+    /// omitted lines, manual footer, form email line,
+    /// seed 22269: coverage area stayed under the old 10%
+    /// trigger and no recovery ran).
+    pub unclaimed_ink_frac: f32,
+    /// Row-band regions around unclaimed ink, for recovery
+    /// re-asks when coverage crops don't name the area.
+    pub unclaimed_regions: Vec<BBox>,
+    /// Fraction of printed text lines (ink bands) with no
+    /// native line to account for them. Omitted lines inside
+    /// a large paragraph bbox are invisible to unclaimed-ink
+    /// (the ink sits inside the bbox); band count vs the
+    /// lines the native chars can fill catches them
+    /// (book-page: ~13 bands, ~9 lines of text, seed 22269).
+    pub missing_line_frac: f32,
+    /// Largest native text bbox — recovery region fallback
+    /// when missing lines trigger but no crop names the area.
+    pub text_region: Option<BBox>,
 }
 
 impl PageDefects {
@@ -3552,6 +3648,8 @@ impl PageDefects {
     pub fn score(&self) -> f32 {
         self.coverage_area * 60.0
             + self.duplicate_char_frac * 40.0
+            + self.unclaimed_ink_frac * 40.0
+            + self.missing_line_frac * 40.0
             + self.overlap_pairs as f32 * 2.0
     }
 
@@ -3567,6 +3665,14 @@ impl PageDefects {
         if self.duplicate_char_frac > 0.08 {
             why.push(format!("{:.0}% of native text duplicated",
                 self.duplicate_char_frac * 100.0));
+        }
+        if self.unclaimed_ink_frac > 0.15 {
+            why.push(format!("{:.0}% of text ink untranscribed",
+                self.unclaimed_ink_frac * 100.0));
+        }
+        if self.missing_line_frac > 0.18 {
+            why.push(format!("{:.0}% of printed lines missing",
+                self.missing_line_frac * 100.0));
         }
         if self.overlap_pairs >= 8 {
             why.push(format!("{} colliding text blocks", self.overlap_pairs));
@@ -3626,10 +3732,195 @@ pub fn assess_page(layout: &PageLayout, img: &RgbImage,
     repair_layout_page(&mut probe, page_h_pt);
     let columns = column_regions(img, &probe);
     snap_layout_to_ink(&mut probe, img, page_w_pt, page_h_pt);
+    // Coverage crops that are really artwork (barcode bars,
+    // photo/diagram ink: near-every row inked at high density)
+    // are not untranscribed text — counting them triggered
+    // pointless recovery re-asks on receipt/newsletter/manual
+    // pages (55-110s single pages, seed 22269).
+    let artwork_like = |r: &BBox| -> bool {
+        if r.height() < 0.06 { return false; }
+        let (iw, ih) = (img.width(), img.height());
+        let (x0, y0) = ((r.x0 * iw as f32) as u32, (r.y0 * ih as f32) as u32);
+        let (x1, y1) = (((r.x1 * iw as f32) as u32).min(iw),
+                        ((r.y1 * ih as f32) as u32).min(ih));
+        if x1 <= x0 || y1 <= y0 { return false; }
+        let step = 3u32;
+        let (mut rows_inked, mut rows, mut ink, mut total) = (0u32, 0u32, 0u32, 0u32);
+        let mut y = y0;
+        while y < y1 {
+            let mut row_ink = 0u32;
+            let mut x = x0;
+            while x < x1 {
+                total += 1;
+                if is_ink_any(img.get_pixel(x, y).0) { ink += 1; row_ink += 1; }
+                x += step;
+            }
+            rows += 1;
+            if row_ink > 2 { rows_inked += 1; }
+            y += step;
+        }
+        rows > 0 && total > 0
+            && rows_inked as f32 / rows as f32 > 0.88
+            && ink as f32 / total as f32 > 0.25
+    };
     let coverage_regions: Vec<BBox> = probe.blocks.iter()
-        .filter(|b| b.from_coverage).map(|b| b.bbox).collect();
+        .filter(|b| b.from_coverage && !artwork_like(&b.bbox))
+        .map(|b| b.bbox).collect();
     let coverage_area: f32 = coverage_regions.iter()
         .map(|b| b.area()).sum::<f32>().min(1.0);
+    // Unclaimed text ink: sampled ink outside artwork areas
+    // (crops, bars/badges fill, boxes, rules, barcode coverage)
+    // and outside every native text/table bbox.
+    let (unclaimed_ink_frac, unclaimed_regions,
+         missing_line_frac, text_region) = {
+        let artwork: Vec<BBox> = probe.blocks.iter()
+            .filter(|b| (matches!(b.kind, BlockKind::Diagram
+                | BlockKind::Image | BlockKind::Qr | BlockKind::Box
+                | BlockKind::Rule | BlockKind::SectionBar
+                | BlockKind::Badge) && !b.from_coverage)
+                || (b.from_coverage && artwork_like(&b.bbox)))
+            .map(|b| b.bbox).collect();
+        let native: Vec<BBox> = probe.blocks.iter()
+            .filter(|b| matches!(b.kind, BlockKind::Text
+                | BlockKind::Table) && !b.text.trim().is_empty()
+                || b.kind == BlockKind::Table)
+            .map(|b| BBox {
+                x0: (b.bbox.x0 - 0.006).max(0.0),
+                y0: (b.bbox.y0 - 0.004).max(0.0),
+                x1: (b.bbox.x1 + 0.006).min(1.0),
+                y1: (b.bbox.y1 + 0.004).min(1.0),
+            }).collect();
+        let inside = |boxes: &[BBox], x: f32, y: f32| {
+            boxes.iter().any(|b| x >= b.x0 && x <= b.x1
+                && y >= b.y0 && y <= b.y1)
+        };
+        let (iw, ih) = (img.width(), img.height());
+        let step = (iw.max(ih) / 900).max(1);
+        let (mut denom, mut unclaimed) = (0usize, 0usize);
+        let mut pts: Vec<(f32, f32)> = Vec::new();
+        let mut y = 0u32;
+        while y < ih {
+            let mut x = 0u32;
+            while x < iw {
+                if is_ink_any(img.get_pixel(x, y).0) {
+                    let (fx, fy) = (x as f32 / iw as f32,
+                                    y as f32 / ih as f32);
+                    if !inside(&artwork, fx, fy) {
+                        denom += 1;
+                        if !inside(&native, fx, fy) {
+                            unclaimed += 1;
+                            pts.push((fx, fy));
+                        }
+                    }
+                }
+                x += step;
+            }
+            y += step;
+        }
+        let frac = if denom > 0 {
+            unclaimed as f32 / denom as f32
+        } else { 0.0 };
+        // Cluster unclaimed points into row-band regions.
+        pts.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let mut regions: Vec<BBox> = Vec::new();
+        let mut i = 0;
+        while i < pts.len() {
+            let mut j = i;
+            while j + 1 < pts.len() && pts[j + 1].1 - pts[j].1 <= 0.025 {
+                j += 1;
+            }
+            if j + 1 - i >= 15 {
+                let band = &pts[i..=j];
+                let x0 = band.iter().map(|p| p.0).fold(1.0f32, f32::min);
+                let x1 = band.iter().map(|p| p.0).fold(0.0f32, f32::max);
+                regions.push(BBox {
+                    x0: (x0 - 0.01).max(0.0),
+                    y0: (band[0].1 - 0.008).max(0.0),
+                    x1: (x1 + 0.01).min(1.0),
+                    y1: (band[band.len() - 1].1 + 0.008).min(1.0),
+                });
+            }
+            i = j + 1;
+        }
+        // Missing lines: printed ink bands (outside artwork)
+        // vs lines the native chars can fill at their font
+        // size and snapped bbox width.
+        let missing = {
+            let h_bins = (ih / step).max(1) as usize;
+            let mut rows = vec![0u32; h_bins];
+            let mut row_x0 = vec![1.0f32; h_bins];
+            let mut row_x1 = vec![0.0f32; h_bins];
+            let mut y = 0u32;
+            while y < ih {
+                let mut x = 0u32;
+                while x < iw {
+                    if is_ink_any(img.get_pixel(x, y).0) {
+                        let (fx, fy) = (x as f32 / iw as f32,
+                                        y as f32 / ih as f32);
+                        if !inside(&artwork, fx, fy) {
+                            let bin = ((y / step) as usize).min(h_bins - 1);
+                            rows[bin] += 1;
+                            row_x0[bin] = row_x0[bin].min(fx);
+                            row_x1[bin] = row_x1[bin].max(fx);
+                        }
+                    }
+                    x += step;
+                }
+                y += step;
+            }
+            let mut bands = 0usize;
+            let mut i = 0;
+            while i < h_bins {
+                if rows[i] == 0 { i += 1; continue; }
+                let start = i;
+                let mut last = i;
+                let mut gap = 0;
+                while i < h_bins {
+                    if rows[i] > 0 { last = i; gap = 0; }
+                    else { gap += 1; if gap > 1 { break; } }
+                    i += 1;
+                }
+                let ink: u32 = rows[start..=last].iter().sum();
+                let x0 = row_x0[start..=last].iter()
+                    .fold(1.0f32, |a, &b| a.min(b));
+                let x1 = row_x1[start..=last].iter()
+                    .fold(0.0f32, |a, &b| a.max(b));
+                if (2..=40).contains(&(last + 1 - start))
+                    && ink >= 15 && x1 - x0 > 0.12 {
+                    bands += 1;
+                }
+            }
+            let mut lines_est = 0.0f32;
+            for b in probe.blocks.iter().filter(|b| {
+                matches!(b.kind, BlockKind::Text | BlockKind::SectionBar)
+                    && !b.text.trim().is_empty()
+            }) {
+                let explicit = b.text.lines().count().max(1) as f32;
+                let fs = b.font_size_pt.filter(|f| *f > 0.0)
+                    .unwrap_or_else(|| {
+                        (b.bbox.height() * page_h_pt / explicit * 0.8)
+                            .clamp(6.0, 36.0)
+                    });
+                let cpl = (b.bbox.width() * page_w_pt
+                    / (0.48 * fs)).max(10.0);
+                lines_est += explicit.max(
+                    b.text.chars().count() as f32 / cpl);
+            }
+            for b in probe.blocks.iter()
+                .filter(|b| b.kind == BlockKind::Table) {
+                lines_est += b.rows.len() as f32;
+            }
+            if bands >= 6 && lines_est > 0.0 {
+                (1.0 - lines_est / bands as f32).clamp(0.0, 1.0)
+            } else { 0.0 }
+        };
+        let text_region = probe.blocks.iter()
+            .filter(|b| b.kind == BlockKind::Text
+                && !b.text.trim().is_empty())
+            .max_by(|a, b| a.bbox.area().total_cmp(&b.bbox.area()))
+            .map(|b| b.bbox);
+        (frac, regions, missing, text_region)
+    };
     let texts: Vec<&crate::layout::Block> = probe.blocks.iter()
         .filter(|b| b.kind == BlockKind::Text && !b.text.trim().is_empty())
         .collect();
@@ -3651,6 +3942,10 @@ pub fn assess_page(layout: &PageLayout, img: &RgbImage,
         coverage_regions,
         native_chars: probe.blocks.iter()
             .map(|b| b.text.chars().count()).sum(),
+        unclaimed_ink_frac,
+        unclaimed_regions,
+        missing_line_frac,
+        text_region,
     }
 }
 
@@ -3720,11 +4015,8 @@ pub fn merge_region_recovery(original: &PageLayout,
         blocks: Vec::new(),
         warnings: original.warnings.clone(),
     };
-    let recovered_tokens: std::collections::HashSet<String> = recovered.iter()
-        .flat_map(|b| norm_text(&b.text).split_whitespace()
-            .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_string())
-            .collect::<Vec<_>>())
-        .filter(|w| w.len() > 1).collect();
+    let recovered_tokens: Vec<String> = recovered.iter()
+        .flat_map(|b| word_tokens(&b.text)).collect();
     for b in &original.blocks {
         if matches!(b.kind, BlockKind::Text | BlockKind::SectionBar
             | BlockKind::Table | BlockKind::Badge) {
@@ -3736,19 +4028,33 @@ pub fn merge_region_recovery(original: &PageLayout,
             }
             // Original text the recovered strips already carry
             // (wherever it was centred) is a duplicate copy.
-            let toks: Vec<String> = norm_text(&b.text).split_whitespace()
-                .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric())
-                    .to_string())
-                .filter(|w| w.len() > 1).collect();
-            if toks.len() >= 3 {
-                let hit = toks.iter()
-                    .filter(|t| recovered_tokens.contains(*t)).count();
-                if hit as f32 >= 0.85 * toks.len() as f32 { continue; }
+            let toks = word_tokens(&b.text);
+            if toks.len() >= 3
+                && token_containment(&toks, &recovered_tokens) >= 0.85 {
+                continue;
             }
         }
         out.blocks.push(b.clone());
     }
-    out.blocks.extend(recovered);
+    // Recovered fragments that duplicate kept original text
+    // they overlap (letter page: strip fragments at wild scale
+    // over the paragraph, 44% excess words, seed 22269) are
+    // dropped. Position-guarded: a legitimately repeated
+    // passage recovered elsewhere on the page survives.
+    let kept: Vec<crate::layout::Block> = out.blocks.clone();
+    for rec in recovered {
+        let rec_toks = word_tokens(&rec.text);
+        let fragment = rec_toks.len() >= 2 && kept.iter().any(|k| {
+            matches!(k.kind, BlockKind::Text | BlockKind::SectionBar
+                | BlockKind::Table)
+                && rec.bbox.intersection_area(&k.bbox)
+                    > 0.10 * rec.bbox.area().min(k.bbox.area())
+                        .max(f32::EPSILON)
+                && token_containment(&rec_toks, &word_tokens(&k.text))
+                    >= 0.85
+        });
+        if !fragment { out.blocks.push(rec); }
+    }
     out
 }
 
@@ -4597,6 +4903,64 @@ mod snap_real {
         assert!(l.blocks.iter().any(|b| b.kind == BlockKind::Table));
         assert!(!texts.iter().any(|t| *t == "Widget body description"),
             "table cell copy dropped: {texts:?}");
+    }
+
+    #[test]
+    fn truncated_fragments_and_bar_slabs_dropped() {
+        // Self-test seed 22269 shapes: strip-edge truncated
+        // fragments over full steps, short black slabs, an
+        // invoice header slab fragment; a real filled band
+        // with its own title survives.
+        let mut l = parse_layout(r##"{"blocks":[
+          {"kind":"section_bar","bbox":[40,40,960,100],"text":"WIDGET X200 - SETUP GUIDE","fill":"#222222","color":"#ffffff"},
+          {"kind":"text","bbox":[60,130,560,420],"text":"1. Unpack the widget and check all parts are present. 2. Connect the power cable to the rear socket. 3. Press and hold the power button for three seconds."},
+          {"kind":"text","bbox":[60,130,300,160],"text":"1. Unpac the w"},
+          {"kind":"text","bbox":[60,200,220,230],"text":"2. Conne"},
+          {"kind":"section_bar","bbox":[60,165,180,195],"text":"present","fill":"#000000","color":"#ffffff"},
+          {"kind":"text","bbox":[60,500,500,540],"text":"EXAMPLE SERVICES LLC"},
+          {"kind":"section_bar","bbox":[300,495,560,545],"text":"VICES LLC","fill":"#000000","color":"#ffffff"}
+        ]}"##).unwrap();
+        let notes = repair_layout_page(&mut l, 792.0);
+        let texts: Vec<&str> = l.blocks.iter().map(|b| b.text.as_str()).collect();
+        assert!(!texts.iter().any(|t| t.contains("Unpac the")),
+            "truncated fragment dropped: {texts:?} {notes:?}");
+        assert!(!texts.iter().any(|t| *t == "2. Conne"),
+            "short fragment dropped: {texts:?}");
+        assert!(!texts.iter().any(|t| *t == "present" || *t == "VICES LLC"),
+            "bar slabs dropped: {texts:?}");
+        assert!(texts.iter().any(|t| t.contains("SETUP GUIDE")),
+            "real band kept: {texts:?}");
+        assert!(texts.iter().any(|t| t.contains("EXAMPLE SERVICES")),
+            "header text kept: {texts:?}");
+    }
+
+    #[test]
+    fn assess_unclaimed_ink_names_omitted_lines() {
+        // Book-page shape: body transcribed, footnote + last
+        // lines omitted. Coverage area alone stayed under the
+        // old trigger; unclaimed ink must name it.
+        let mut img = RgbImage::from_pixel(1000, 1300, image::Rgb([255, 255, 255]));
+        let line = |img: &mut RgbImage, y: u32| {
+            for yy in y..y + 14 {
+                let mut x = 90u32;
+                while x < 880 {
+                    for xx in x..x + 34 { img.put_pixel(xx, yy, image::Rgb([0, 0, 0])); }
+                    x += 46;
+                }
+            }
+        };
+        for i in 0..8 { line(&mut img, 100 + i * 34); }
+        for i in 0..4 { line(&mut img, 500 + i * 34); }
+        line(&mut img, 1100);
+        let l = parse_layout(r##"{"blocks":[
+          {"kind":"text","bbox":[80,60,920,650],"text":"transcribed body text covering the first eight printed lines of the page fully","font_size_pt":12}
+        ]}"##).unwrap();
+        let d = assess_page(&l, &img, 612.0, 792.0);
+        assert!(d.missing_line_frac > 0.18,
+            "omitted lines measured: {d:?}");
+        assert!(d.needs_recovery().is_some());
+        assert!(d.text_region.is_some(),
+            "recovery region fallback named: {d:?}");
     }
 
     #[test]
