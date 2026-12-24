@@ -10,6 +10,9 @@ original page design: real selectable text you can search and copy,
 vector section bars, boxes, rules and tables, and cleaned diagram
 and photo crops — instead of a blurry page scan. Windows and Mac.
 
+I built this for scanned manuals I wanted to actually search and
+copy from, not just look at.
+
 ## What's new in v0.2.0
 
 Patched (2026-12-24): crash-on-first-launch rollback — the
