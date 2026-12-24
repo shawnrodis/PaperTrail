@@ -1,0 +1,512 @@
+//! In-app synthetic self-test ("Quick learn" / "Deep learn").
+//!
+//! Generates scanned-looking documents with known ground truth
+//! (bills, receipts, manuals, warranty columns, forms, rotated
+//! pages, ...), converts each through the real pipeline, and
+//! scores selectable-text word coverage against ground truth.
+//! Scorecard is written incrementally after every category, so
+//! stopping at any point (or closing the app) keeps partial
+//! results; the failure export is capped for upload limits.
+//! Synthetic only — no real documents, seeded for reproducibility.
+
+use crate::layout::{parse_layout, PageLayout};
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+
+pub const EXPORT_CAP_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Serialize, Clone, Default)]
+pub struct CategoryResult {
+    pub name: String,
+    pub pages: usize,
+    pub status: String, // pass | fail | error | not-run
+    pub word_coverage: f32,
+    pub ground_truth_words: usize,
+    pub output_chars: usize,
+    pub elapsed_ms: u64,
+    pub note: String,
+}
+
+#[derive(Serialize, Clone, Default)]
+pub struct Scorecard {
+    pub mode: String,
+    pub seed: u64,
+    pub partial: bool,
+    pub elapsed_ms: u64,
+    pub categories: Vec<CategoryResult>,
+    pub export_path: Option<String>,
+    pub export_bytes: usize,
+    pub export_omitted: Vec<String>,
+    pub error: Option<String>,
+}
+
+struct Category {
+    name: &'static str,
+    /// Clean pages as layout JSON (ground truth = block text).
+    pages: Vec<&'static str>,
+    width_pt: f32,
+    height_pt: f32,
+    rotate_deg: i32,
+    skew_deg: f32,
+    noise: u32,
+    fade: f32,
+}
+
+fn cat(name: &'static str, pages: Vec<&'static str>) -> Category {
+    Category { name, pages, width_pt: 612.0, height_pt: 792.0,
+        rotate_deg: 0, skew_deg: 0.6, noise: 900, fade: 0.06 }
+}
+
+const BODY: &str = "This synthetic document was generated locally by PaperTrail for self testing. \
+Every printed word on this page is known in advance, so the conversion can be scored exactly \
+instead of judged by eye. The quick brown fox jumps over the lazy dog near the river bank. \
+Pack my box with five dozen liquor jugs before the meeting on Tuesday morning at nine.";
+
+fn categories(mode: &str, seed: u64) -> Vec<Category> {
+    let variant = (seed % 3) as usize;
+    let amounts = ["$142.18", "$87.40", "$231.99"][variant];
+    let mut bill = cat("utility-bill", vec![Box::leak(format!(r##"{{"blocks":[
+      {{"kind":"section_bar","bbox":[40,40,960,95],"text":"CITY POWER AND WATER","fill":"#123a6d","color":"#ffffff"}},
+      {{"kind":"text","bbox":[60,120,520,220],"text":"Account holder: J. Example\nService address: 12 Sample Street\nAccount number: 0042-8817-03","font_size_pt":12}},
+      {{"kind":"box","bbox":[600,120,940,230],"stroke":"#123a6d"}},
+      {{"kind":"text","bbox":[620,135,920,215],"text":"AMOUNT DUE {amounts}\nDue date: January 15\nPay online or by mail","font_size_pt":13,"bold":true}},
+      {{"kind":"table","bbox":[60,270,940,520],"rows":[["Service","Usage","Charge"],["Electric","412 kWh","$61.20"],["Water","9 units","$38.55"],["Sewer","9 units","$27.10"],["Taxes and fees","","$15.33"]],"grid":true}},
+      {{"kind":"text","bbox":[60,560,940,760],"text":"{BODY}","font_size_pt":11}}
+    ]}}"##).into_boxed_str()) as &'static str]);
+    bill.skew_deg = 0.4;
+    let receipt = {
+        let mut c = cat("thermal-receipt", vec![r##"{"blocks":[
+          {"kind":"text","bbox":[120,40,880,300],"text":"SAMPLE MART\n123 Example Avenue\nOpen daily 7am to 10pm\n\nMilk 1 gallon        4.29\nEggs dozen           3.99\nCoffee beans         11.50\nPaper towels         6.75\n\nSubtotal            26.53\nTax                  1.59\nTOTAL               28.12\nCash                30.00\nChange               1.88\n\nThank you for shopping","font_size_pt":13,"align":"center"},
+          {"kind":"diagram","bbox":[300,640,700,760]},
+          {"kind":"text","bbox":[250,770,750,820],"text":"8 901234 567890","font_size_pt":12,"align":"center"}
+        ]}"##]);
+        c.width_pt = 288.0; c.height_pt = 640.0; c.fade = 0.22; c.noise = 1600; c
+    };
+    let manual = cat("owners-manual", vec![r##"{"blocks":[
+      {"kind":"section_bar","bbox":[40,40,960,100],"text":"WIDGET X200 - SETUP GUIDE","fill":"#222222","color":"#ffffff"},
+      {"kind":"text","bbox":[60,130,560,420],"text":"1. Unpack the widget and check all parts are present.\n2. Connect the power cable to the rear socket.\n3. Press and hold the power button for three seconds.\n4. Follow the on-screen prompts to finish setup.\n\nWARNING: Keep the widget away from water. Do not open the casing; there are no user serviceable parts inside.","font_size_pt":12},
+      {"kind":"diagram","bbox":[600,130,940,420]},
+      {"kind":"text","bbox":[600,435,940,475],"text":"Figure 1: Rear panel connections","font_size_pt":10,"italic":true,"align":"center"},
+      {"kind":"table","bbox":[60,520,940,720],"rows":[["Part","Qty","Description"],["A","1","Widget body"],["B","1","Power cable"],["C","4","Mounting screws"]],"grid":true},
+      {"kind":"text","bbox":[60,750,940,790],"text":"Model X200 - Page 1 of 12 - Printed on recycled paper","font_size_pt":9,"align":"center"}
+    ]}"##]);
+    let warranty = cat("warranty-columns", vec![r##"{"blocks":[
+      {"kind":"section_bar","bbox":[20,60,330,110],"text":"LIMITED WARRANTY","fill":"#023866","color":"#ffffff"},
+      {"kind":"section_bar","bbox":[345,60,655,110],"text":"GARANTIA LIMITADA","fill":"#023866","color":"#ffffff"},
+      {"kind":"section_bar","bbox":[670,60,980,110],"text":"GARANTIE LIMITEE","fill":"#023866","color":"#ffffff"},
+      {"kind":"text","bbox":[30,140,320,700],"text":"This limited warranty covers any manufacturing defect present prior to the time of use. The manufacturer reserves the right to repair or replace the defective product with a similar item of equal or greater value. Keep this warranty card and your original receipt as proof of purchase.","font_size_pt":11},
+      {"kind":"text","bbox":[355,140,645,700],"text":"Esta garantia limitada cubre cualquier defecto de fabricacion presente antes del momento de uso. El fabricante se reserva el derecho de reparar o reemplazar el producto defectuoso con un articulo similar de igual o mayor valor. Conserve esta tarjeta de garantia y su recibo original.","font_size_pt":11},
+      {"kind":"text","bbox":[680,140,970,700],"text":"Cette garantie limitee couvre tout defaut de fabrication present avant le moment de l'utilisation. Le fabricant se reserve le droit de reparer ou de remplacer le produit defectueux par un article similaire de valeur egale ou superieure. Conservez cette carte de garantie et votre recu original.","font_size_pt":11},
+      {"kind":"text","bbox":[30,730,970,780],"text":"WE HAVE SOLUTIONS TO HELP YOU SLEEP BETTER","font_size_pt":12,"bold":true,"align":"center"}
+    ]}"##]);
+    let form = cat("form", vec![r##"{"blocks":[
+      {"kind":"text","bbox":[60,50,940,110],"text":"APPLICATION FORM","font_size_pt":20,"bold":true,"align":"center"},
+      {"kind":"text","bbox":[60,150,940,520],"text":"Full name: ________________________________\n\nDate of birth: ____ / ____ / ________\n\nEmail address: ________________________________\n\n[ ] I agree to the terms and conditions\n[ ] Send me updates by email\n[ ] I need assistance completing this form\n\nSignature: ________________________________   Date: ____________","font_size_pt":13},
+      {"kind":"box","bbox":[60,560,940,700],"stroke":"#444444"},
+      {"kind":"text","bbox":[80,580,920,680],"text":"Office use only. Received by: ____________  Reference: ____________","font_size_pt":11}
+    ]}"##]);
+    let mut sideways = cat("sideways-page", vec![Box::leak(format!(r##"{{"blocks":[
+      {{"kind":"text","bbox":[60,60,940,160],"text":"SIDEWAYS REFERENCE CHART","font_size_pt":18,"bold":true,"align":"center"}},
+      {{"kind":"text","bbox":[60,200,940,700],"text":"{BODY}","font_size_pt":12}}
+    ]}}"##).into_boxed_str()) as &'static str]);
+    sideways.rotate_deg = 90; sideways.skew_deg = 0.0;
+
+    let mut out = vec![bill, receipt, manual, warranty, form, sideways];
+    if mode != "deep" { return out; }
+
+    let invoice = cat("invoice", vec![r##"{"blocks":[
+      {"kind":"text","bbox":[60,50,600,180],"text":"EXAMPLE SERVICES LLC\nInvoice 1042\nIssued January 3","font_size_pt":13},
+      {"kind":"table","bbox":[60,230,940,520],"rows":[["Item","Hours","Rate","Amount"],["Consulting","6","$95","$570"],["Travel","","","$84"],["Materials","","","$129"]],"grid":true},
+      {"kind":"text","bbox":[560,560,940,680],"text":"Subtotal $783\nTax $47\nTOTAL DUE $830","font_size_pt":13,"bold":true},
+      {"kind":"text","bbox":[60,720,940,780],"text":"Payment due within thirty days. Thank you for your business.","font_size_pt":11}
+    ]}"##]);
+    let letter = cat("letter", vec![Box::leak(format!(r##"{{"blocks":[
+      {{"kind":"text","bbox":[80,70,920,760],"text":"Dear Ms Example,\n\nThank you for your letter of last Tuesday. {BODY}\n\nWe look forward to hearing from you soon.\n\nYours sincerely,\nA. Sample","font_size_pt":12}}
+    ]}}"##).into_boxed_str()) as &'static str]);
+    let mut label = cat("shipping-label", vec![r##"{"blocks":[
+      {"kind":"box","bbox":[60,60,940,760],"stroke":"#000000"},
+      {"kind":"text","bbox":[100,100,900,420],"text":"SHIP TO:\nJ EXAMPLE\n12 SAMPLE STREET\nSPRINGFIELD VA 22150\n\nPriority Mail - 2 lb","font_size_pt":16,"bold":true},
+      {"kind":"diagram","bbox":[200,480,800,640]},
+      {"kind":"text","bbox":[250,660,750,710],"text":"9400 1000 2000 3000 4000","font_size_pt":13,"align":"center"}
+    ]}"##]);
+    label.width_pt = 432.0; label.height_pt = 576.0;
+    let book = cat("book-page", vec![Box::leak(format!(r##"{{"blocks":[
+      {{"kind":"text","bbox":[90,70,910,720],"text":"Chapter Four\n\n{BODY} {BODY}","font_size_pt":11}},
+      {{"kind":"text","bbox":[90,740,910,800],"text":"1. A footnote with small print at the bottom of the page.","font_size_pt":8}},
+      {{"kind":"text","bbox":[450,820,550,855],"text":"42","font_size_pt":10,"align":"center"}}
+    ]}}"##).into_boxed_str()) as &'static str]);
+    let newsletter = cat("newsletter", vec![r##"{"blocks":[
+      {"kind":"section_bar","bbox":[40,40,960,110],"text":"THE SAMPLE GAZETTE","fill":"#7a1f1f","color":"#ffffff"},
+      {"kind":"text","bbox":[60,140,600,700],"text":"Local library opens new reading room this spring, with evening hours on Thursdays and a community archive of photographs dating back to 1912. Residents are invited to bring documents for scanning during the opening week.","font_size_pt":12},
+      {"kind":"diagram","bbox":[630,140,940,420]},
+      {"kind":"text","bbox":[630,435,940,485],"text":"The new reading room on opening day.","font_size_pt":10,"italic":true,"align":"center"},
+      {"kind":"box","bbox":[630,520,940,720],"fill":"#f2ead8","stroke":"#7a1f1f"},
+      {"kind":"text","bbox":[650,545,920,700],"text":"A room full of light, said the mayor at the ceremony.","font_size_pt":14,"italic":true,"align":"center"}
+    ]}"##]);
+    let certificate = cat("certificate", vec![r##"{"blocks":[
+      {"kind":"box","bbox":[50,50,950,800],"stroke":"#8a6d1f"},
+      {"kind":"text","bbox":[100,120,900,650],"text":"Certificate of Achievement\n\nPresented to\nJ. Example\n\nfor outstanding work in synthetic document testing\n\nAwarded this day by the Sample Institute","font_size_pt":16,"align":"center"},
+      {"kind":"badge","bbox":[430,670,570,800],"text":"SEAL","fill":"#8a6d1f","color":"#ffffff"}
+    ]}"##]);
+    let mut upside = cat("upside-down-page", vec![Box::leak(format!(r##"{{"blocks":[
+      {{"kind":"text","bbox":[60,60,940,160],"text":"REFERENCE NOTES","font_size_pt":18,"bold":true,"align":"center"}},
+      {{"kind":"text","bbox":[60,200,940,700],"text":"{BODY}","font_size_pt":12}}
+    ]}}"##).into_boxed_str()) as &'static str]);
+    upside.rotate_deg = 180; upside.skew_deg = 0.0;
+    let out_of_order = cat("out-of-order-pages", vec![
+        r##"{"blocks":[{"kind":"text","bbox":[60,60,940,700],"text":"Second page of the report. The results described here follow from the method on page one. Measurements were taken three times and averaged. Page 2","font_size_pt":12}]}"##,
+        r##"{"blocks":[{"kind":"text","bbox":[60,60,940,700],"text":"First page of the report. This document describes a simple method for measuring synthetic pages. Page 1","font_size_pt":12}]}"##,
+    ]);
+    let mut noisy = cat("noisy-low-contrast", vec![Box::leak(format!(r##"{{"blocks":[
+      {{"kind":"text","bbox":[60,60,940,160],"text":"FADED MEMORANDUM","font_size_pt":16,"bold":true}},
+      {{"kind":"text","bbox":[60,200,940,700],"text":"{BODY}","font_size_pt":12}}
+    ]}}"##).into_boxed_str()) as &'static str]);
+    noisy.noise = 9000; noisy.fade = 0.38; noisy.skew_deg = 1.4;
+    let stamped = cat("stamp-and-handwriting", vec![Box::leak(format!(r##"{{"blocks":[
+      {{"kind":"text","bbox":[60,60,940,650],"text":"DELIVERY NOTE\n\n{BODY}","font_size_pt":12}},
+      {{"kind":"section_bar","bbox":[560,620,930,700],"text":"RECEIVED","fill":"#b00020","color":"#ffffff","rotation_deg":-8}}
+    ]}}"##).into_boxed_str()) as &'static str]);
+    let mut mixed = cat("blank-and-mixed-orientation", vec![
+        r##"{"blocks":[]}"##,
+        Box::leak(format!(r##"{{"blocks":[{{"kind":"text","bbox":[60,60,940,700],"text":"APPENDIX CHART\n\n{BODY}","font_size_pt":12}}]}}"##).into_boxed_str()) as &'static str,
+    ]);
+    mixed.rotate_deg = 0;
+    out.extend([invoice, letter, label, book, newsletter, certificate,
+        upside, out_of_order, noisy, stamped, mixed]);
+    out
+}
+
+fn rng(seed: &mut u64) -> u64 {
+    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    *seed >> 33
+}
+
+/// Degrade a clean render into a scan: fade toward off-white,
+/// speckle noise, slight skew, optional quarter rotation,
+/// barcode-like bars where a diagram block sits (receipt/label).
+fn degrade(img: &image::RgbImage, c: &Category, seed: u64,
+           diagrams: &[(f32, f32, f32, f32)]) -> image::RgbImage {
+    let mut img = img.clone();
+    let (w, h) = (img.width(), img.height());
+    for (x0, y0, x1, y1) in diagrams {
+        // Barcode bars + finder squares: artwork that must be
+        // carried as a crop, never transcribed as text.
+        let mut s = seed ^ 0x9e3779b9;
+        let (px0, py0) = ((x0 * w as f32) as u32, (y0 * h as f32) as u32);
+        let (px1, py1) = ((x1 * w as f32) as u32, (y1 * h as f32) as u32);
+        let mut x = px0;
+        while x < px1 {
+            let bw = 2 + (rng(&mut s) % 7) as u32;
+            if rng(&mut s) % 2 == 0 {
+                for yy in py0..py1 { for xx in x..(x + bw).min(px1) {
+                    img.put_pixel(xx, yy, image::Rgb([20, 20, 20]));
+                } }
+            }
+            x += bw + 2;
+        }
+    }
+    let mut s = seed;
+    for _ in 0..c.noise {
+        let x = (rng(&mut s) % w as u64) as u32;
+        let y = (rng(&mut s) % h as u64) as u32;
+        let v = 90 + (rng(&mut s) % 120) as u8;
+        img.put_pixel(x, y, image::Rgb([v, v, v]));
+    }
+    if c.fade > 0.0 {
+        for p in img.pixels_mut() {
+            for ch in 0..3 {
+                p.0[ch] = (p.0[ch] as f32 * (1.0 - c.fade)
+                    + 248.0 * c.fade) as u8;
+            }
+        }
+    }
+    if c.skew_deg.abs() > 0.05 {
+        img = crate::geometry::rotate_small(&img, c.skew_deg);
+    }
+    if c.rotate_deg != 0 {
+        img = crate::geometry::rotate_quarter(&img, c.rotate_deg);
+    }
+    img
+}
+
+/// Write pages as a scanned-image PDF (JPEG XObjects).
+fn write_image_pdf(pages: &[(image::RgbImage, f32, f32)], out: &Path)
+    -> Result<(), String> {
+    use lopdf::{Dictionary, Document, Object, Stream};
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let mut kids = Vec::new();
+    for (img, w_pt, h_pt) in pages {
+        let mut jpg = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img.clone())
+            .write_to(&mut jpg, image::ImageFormat::Jpeg)
+            .map_err(|e| e.to_string())?;
+        let mut dict = Dictionary::new();
+        dict.set("Type", Object::Name(b"XObject".to_vec()));
+        dict.set("Subtype", Object::Name(b"Image".to_vec()));
+        dict.set("Width", Object::Integer(img.width() as i64));
+        dict.set("Height", Object::Integer(img.height() as i64));
+        dict.set("ColorSpace", Object::Name(b"DeviceRGB".to_vec()));
+        dict.set("BitsPerComponent", Object::Integer(8));
+        dict.set("Filter", Object::Name(b"DCTDecode".to_vec()));
+        let img_id = doc.add_object(Object::Stream(
+            Stream::new(dict, jpg.into_inner())));
+        let content = format!("q {w_pt} 0 0 {h_pt} 0 0 cm /Im0 Do Q");
+        let content_id = doc.add_object(Object::Stream(Stream::new(
+            Dictionary::new(), content.into_bytes())));
+        let mut resources = Dictionary::new();
+        let mut xobjects = Dictionary::new();
+        xobjects.set("Im0", Object::Reference(img_id));
+        resources.set("XObject", Object::Dictionary(xobjects));
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Parent", Object::Reference(pages_id));
+        page.set("MediaBox", Object::Array(vec![
+            0.into(), 0.into(),
+            Object::Real(*w_pt), Object::Real(*h_pt)]));
+        page.set("Resources", Object::Dictionary(resources));
+        page.set("Contents", Object::Reference(content_id));
+        kids.push(Object::Reference(doc.add_object(Object::Dictionary(page))));
+    }
+    let mut pages_dict = Dictionary::new();
+    pages_dict.set("Type", Object::Name(b"Pages".to_vec()));
+    pages_dict.set("Kids", Object::Array(kids.clone()));
+    pages_dict.set("Count", Object::Integer(kids.len() as i64));
+    doc.objects.insert(pages_id, Object::Dictionary(pages_dict));
+    let mut catalog = Dictionary::new();
+    catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+    catalog.set("Pages", Object::Reference(pages_id));
+    let catalog_id = doc.add_object(Object::Dictionary(catalog));
+    doc.trailer.set("Root", Object::Reference(catalog_id));
+    doc.save(out).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Generate one category's scanned source PDF + ground truth.
+fn generate(c: &Category, seed: u64, dir: &Path)
+    -> Result<(PathBuf, String), String> {
+    let mut layouts: Vec<PageLayout> = Vec::new();
+    let mut truth = String::new();
+    for json in &c.pages {
+        let l = if json.contains("\"blocks\":[]") {
+            PageLayout::default() // blank page category
+        } else {
+            parse_layout(json).map_err(|e| e.to_string())?
+        };
+        truth.push_str(&l.expected_text());
+        truth.push('\n');
+        layouts.push(l);
+    }
+    // Clean native PDF, rendered back and degraded = scan.
+    let prepared: Vec<crate::cleanup::PreparedPage> = layouts.iter()
+        .enumerate().map(|(i, l)| crate::cleanup::PreparedPage {
+            index: i, width_pt: c.width_pt, height_pt: c.height_pt,
+            layout: l.clone(),
+            crops: vec![None; l.blocks.len()],
+            source_mask: crate::render::InkMask {
+                width: 0, height: 0, bits: Vec::new(),
+                ink_fraction: 0.0, edge_ink_fraction: 0.0 },
+            timings: Default::default(),
+            geometry_notes: Vec::new(), repair_notes: Vec::new(),
+        }).collect();
+    let clean = dir.join(format!("{}-clean.pdf", c.name));
+    crate::rebuild::rebuild_pdf(&prepared, &clean, "PaperTrail self-test")?;
+    let mut pages = Vec::new();
+    for (i, l) in layouts.iter().enumerate() {
+        let img = crate::render::render_page(
+            &clean, i, c.width_pt, c.height_pt, 200.0)?;
+        let diagrams: Vec<(f32, f32, f32, f32)> = l.blocks.iter()
+            .filter(|b| b.kind == crate::layout::BlockKind::Diagram)
+            .map(|b| (b.bbox.x0, b.bbox.y0, b.bbox.x1, b.bbox.y1))
+            .collect();
+        let scan = degrade(&img, c, seed + i as u64 * 7919, &diagrams);
+        let (w_pt, h_pt) = if c.rotate_deg % 180 != 0 {
+            (c.height_pt, c.width_pt)
+        } else { (c.width_pt, c.height_pt) };
+        pages.push((scan, w_pt, h_pt));
+    }
+    let src = dir.join(format!("{}-source.pdf", c.name));
+    write_image_pdf(&pages, &src)?;
+    let _ = std::fs::remove_file(&clean);
+    Ok((src, truth))
+}
+
+fn words(s: &str) -> Vec<String> {
+    s.to_lowercase().split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.len() > 1).map(|t| t.to_string()).collect()
+}
+
+fn coverage(truth: &str, output: &str) -> (f32, usize) {
+    let exp = words(truth);
+    if exp.is_empty() { return (1.0, 0); }
+    let mut have: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for t in words(output) { *have.entry(t).or_default() += 1; }
+    let mut found = 0usize;
+    for t in &exp {
+        if let Some(n) = have.get_mut(t) {
+            if *n > 0 { *n -= 1; found += 1; }
+        }
+    }
+    (found as f32 / exp.len() as f32, exp.len())
+}
+
+/// Run Quick/Deep learn. `convert` is lib's convert_preset.
+/// Scorecard persisted after every category under
+/// `<out_dir>/papertrail-selftest/scorecard.json`; failure
+/// export zip beside it, capped at EXPORT_CAP_BYTES.
+pub fn run<F>(mode: &str, seed: u64, out_dir: &Path, convert: F)
+    -> Scorecard
+where F: Fn(&str, &str) -> (bool, Option<String>) {
+    let dir = out_dir.join("papertrail-selftest");
+    let _ = std::fs::create_dir_all(&dir);
+    let cats = categories(mode, seed);
+    let t0 = std::time::Instant::now();
+    let mut card = Scorecard {
+        mode: mode.to_string(), seed, partial: false,
+        categories: cats.iter().map(|c| CategoryResult {
+            name: c.name.to_string(), pages: c.pages.len(),
+            status: "not-run".into(), ..Default::default()
+        }).collect(),
+        ..Default::default()
+    };
+    let save = |card: &Scorecard| {
+        if let Ok(json) = serde_json::to_string_pretty(card) {
+            let _ = std::fs::write(dir.join("scorecard.json"), json);
+        }
+    };
+    save(&card);
+    for (i, c) in cats.iter().enumerate() {
+        if crate::progress::cancelled() {
+            card.partial = true;
+            break;
+        }
+        let ct = std::time::Instant::now();
+        let result = (|| -> Result<CategoryResult, String> {
+            let (src, truth) = generate(c, seed, &dir)?;
+            let out = dir.join(format!("{}-output.pdf", c.name));
+            let (ok, err) = convert(
+                &src.to_string_lossy(), &out.to_string_lossy());
+            if !ok {
+                return Ok(CategoryResult {
+                    name: c.name.into(), pages: c.pages.len(),
+                    status: "error".into(),
+                    note: err.unwrap_or_else(|| "conversion failed".into()),
+                    ..Default::default()
+                });
+            }
+            let doc = lopdf::Document::load(&out)
+                .map_err(|e| e.to_string())?;
+            let mut text = String::new();
+            for n in 1..=doc.get_pages().len() as u32 {
+                text.push_str(&std::panic::catch_unwind(
+                    std::panic::AssertUnwindSafe(||
+                        doc.extract_text(&[n]).unwrap_or_default()))
+                    .unwrap_or_default());
+                text.push('\n');
+            }
+            let (cov, nwords) = coverage(&truth, &text);
+            let blank_ok = nwords == 0 && text.trim().len() < 20;
+            Ok(CategoryResult {
+                name: c.name.into(), pages: c.pages.len(),
+                status: if cov >= 0.85 || blank_ok { "pass" } else { "fail" }.into(),
+                word_coverage: cov, ground_truth_words: nwords,
+                output_chars: text.chars().count(),
+                note: if cov < 0.85 {
+                    "word coverage below 85% — see failure export".into()
+                } else { String::new() },
+                ..Default::default()
+            })
+        })();
+        let mut r = result.unwrap_or_else(|e| CategoryResult {
+            name: c.name.into(), pages: c.pages.len(),
+            status: "error".into(), note: e, ..Default::default()
+        });
+        r.elapsed_ms = ct.elapsed().as_millis() as u64;
+        crate::progress::log_line(format!(
+            "self-test {}: {} coverage {:.0}% ({} words) in {}s",
+            r.name, r.status, r.word_coverage * 100.0,
+            r.ground_truth_words, r.elapsed_ms / 1000));
+        card.categories[i] = r;
+        card.elapsed_ms = t0.elapsed().as_millis() as u64;
+        if crate::progress::cancelled() { card.partial = true; }
+        save(&card);
+        if card.partial { break; }
+    }
+    card.elapsed_ms = t0.elapsed().as_millis() as u64;
+    // Failure export: scorecard first-class, failing
+    // source/output PDFs until the cap; omitted named.
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let card_json = serde_json::to_string_pretty(&card)
+        .unwrap_or_default().into_bytes();
+    let mut total = card_json.len();
+    entries.push(("scorecard.json".into(), card_json));
+    for r in &card.categories {
+        if r.status != "fail" && r.status != "error" { continue; }
+        for suffix in ["source", "output"] {
+            let p = dir.join(format!("{}-{suffix}.pdf", r.name));
+            if let Ok(bytes) = std::fs::read(&p) {
+                if total + bytes.len() <= EXPORT_CAP_BYTES {
+                    total += bytes.len();
+                    entries.push((format!("{}-{suffix}.pdf", r.name), bytes));
+                } else {
+                    card.export_omitted.push(
+                        format!("{}-{suffix}.pdf ({} bytes)", r.name, bytes.len()));
+                }
+            }
+        }
+    }
+    let zip = dir.join("papertrail-selftest-failures.zip");
+    match crate::training::write_zip(&zip, &entries) {
+        Ok(()) => {
+            card.export_bytes = std::fs::metadata(&zip)
+                .map(|m| m.len() as usize).unwrap_or(total);
+            card.export_path = Some(zip.to_string_lossy().into_owned());
+        }
+        Err(e) => card.error = Some(format!("failure export: {e}")),
+    }
+    save(&card);
+    card
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_and_deep_category_counts() {
+        assert_eq!(categories("quick", 1).len(), 6);
+        let deep = categories("deep", 1);
+        assert_eq!(deep.len(), 17);
+        let pages: usize = deep.iter().map(|c| c.pages.len()).sum();
+        assert!((17..=22).contains(&pages), "deep pages {pages}");
+        for c in &deep {
+            for json in &c.pages {
+                if !json.contains("\"blocks\":[]") {
+                    parse_layout(json).unwrap_or_else(|e|
+                        panic!("{} layout: {e}", c.name));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn coverage_scoring_is_exact() {
+        let (cov, n) = coverage("the quick brown fox", "the quick fox");
+        assert_eq!(n, 4);
+        assert!((cov - 0.75).abs() < 0.001);
+        assert_eq!(coverage("", "anything"), (1.0, 0));
+    }
+
+    #[test]
+    fn image_pdf_roundtrip() {
+        let img = image::RgbImage::from_pixel(200, 260, image::Rgb([240, 240, 240]));
+        let dir = std::env::temp_dir()
+            .join(format!("papertrail-selftest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("scan.pdf");
+        write_image_pdf(&[(img, 612.0, 792.0)], &out).unwrap();
+        let doc = lopdf::Document::load(&out).unwrap();
+        assert_eq!(doc.get_pages().len(), 1);
+    }
+}
