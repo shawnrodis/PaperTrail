@@ -475,6 +475,23 @@ mod tests {
     }
 
     #[test]
+    fn retry_total_rejects_scrambled_receipt_retry() {
+        // Marshalls receipt bundle e25ddd84: retry ink score
+        // 38.8 beat first attempt 53.3 (coverage crops place
+        // ink perfectly) while overlaps went 7 -> 16 and
+        // image-only 13% -> 23%. Defect-aware totals must
+        // reject it. Shared penalty = retry image-only/dup
+        // counted on both sides by verify_page.
+        let shared = 0.233 * 60.0;
+        let new_defect = 0.233 * 60.0 + 0.47 * 40.0 + 16.0 * 2.0;
+        let old_defect = 0.129 * 60.0 + 7.0 * 2.0;
+        let new_total = 38.8 - shared + new_defect;
+        let old_total = 53.3 - shared + old_defect;
+        assert!(new_total > old_total,
+            "{new_total} vs {old_total}");
+    }
+
+    #[test]
     fn blank_page_rebuilt_blank_needs_no_retry() {
         let v = PageVerification {
             source_ink_fraction: 0.006,

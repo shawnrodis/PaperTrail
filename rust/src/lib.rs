@@ -857,13 +857,14 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
     // once with its verification warnings as flag context,
     // instead of shipping garbage. Best-effort: a failed retry
     // keeps the first attempt and is reported.
-    let bad_pages: Vec<(usize, String, String)> = report.page_reports.iter()
+    let bad_pages: Vec<(usize, String, String, verify::PageVerification)> =
+        report.page_reports.iter()
         .enumerate()
         .filter_map(|(i, pr)| pr.verification.as_ref()
-            .and_then(|v| v.needs_retry())
-            .map(|why| (i, why, pr.warnings.join("; "))))
+            .and_then(|v| v.needs_retry().map(|why| (why, v.clone())))
+            .map(|(why, v)| (i, why, pr.warnings.join("; "), v)))
         .collect();
-    for (i, why, flags) in bad_pages {
+    for (i, why, flags, old_verification) in bad_pages {
         if progress::cancelled() {
             report.warnings.push("auto-retry skipped: cancelled by user".into());
             break;
@@ -878,7 +879,7 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
             &format!("Verification failed: {why}. {flags}. Re-read carefully: \
                 tight bboxes, seals/icons are diagram artwork not badges, \
                 font sizes must fit their bbox."),
-            preset);
+            preset, Some(old_verification));
         progress::log_line(format!("retry/splice: page {} done ok={}", i + 1, r.ok));
         if r.ok {
             report.warnings.push(format!("page {} auto-retry rebuilt and spliced", i + 1));
@@ -1079,6 +1080,7 @@ fn retry_page(
     model: &str,
     flag_context: &str,
     preset: layout::Preset,
+    old_verification: Option<verify::PageVerification>,
 ) -> RetryReport {
     let fail = |e: String| RetryReport {
         ok: false,
@@ -1184,12 +1186,44 @@ fn retry_page(
             Some(verify::verify_page(&prepared, &mask, &text).ink_score())
         };
         if let (Some(new_score), Some(old_score)) = (score_of(&tmp_path, 0), score_of(out_path, page)) {
+            // verify_page judged BOTH masks against the retry
+            // layout, so image-only/duplicate penalties inside
+            // ink_score are the retry's on both sides. Strip
+            // them and add each attempt's own defect score:
+            // ink placement alone spliced a scrambled retry
+            // (overlaps 16, image-only 23%) over a better
+            // first attempt (7, 13%) on the Marshalls receipt
+            // bundle e25ddd84 because coverage crops place
+            // ink exactly where the source had it.
+            let retry_image_only: f32 = prepared.layout.blocks.iter()
+                .filter(|b| b.from_coverage)
+                .map(|b| b.bbox.area()).sum::<f32>().min(1.0);
+            let retry_dup = repair::duplicate_char_frac(&prepared.layout);
+            let shared = retry_image_only * 60.0 + retry_dup * 40.0;
+            let new_defects = repair::assess_page(
+                &prepared.layout, &image, width_pt, height_pt);
+            let new_total = new_score - shared + new_defects.score();
+            let (old_total, old_defect) = match &old_verification {
+                Some(v) => {
+                    let d = v.image_only_area * 60.0
+                        + v.duplicate_text_frac * 40.0
+                        + v.overlaps.len() as f32 * 2.0;
+                    (old_score - shared + d, d)
+                }
+                // Manual re-run: user asked for this page;
+                // keep the ink-only comparison.
+                None => (old_score, 0.0),
+            };
             progress::log_line(format!(
-                "retry/splice: page {} ink score new {new_score:.1} vs old {old_score:.1}",
-                page + 1));
-            if new_score > old_score {
+                "retry/splice: page {} ink score new {new_score:.1} vs old {old_score:.1}; \
+                 defect new {:.1} (image-only {:.0}%, overlaps {}) vs old {old_defect:.1}; \
+                 total new {new_total:.1} vs old {old_total:.1}",
+                page + 1, new_defects.score(),
+                new_defects.coverage_area * 100.0,
+                new_defects.overlap_pairs));
+            if new_total > old_total {
                 let _ = std::fs::remove_file(&tmp_path);
-                return fail(format!("retry verification worse (score {new_score:.1} vs {old_score:.1}); first attempt kept"));
+                return fail(format!("retry verification worse (total {new_total:.1} vs {old_total:.1}, ink {new_score:.1} vs {old_score:.1}); first attempt kept"));
             }
         }
     }
@@ -1246,6 +1280,7 @@ pub extern "C" fn pt_retry_page(
             &norm_model(cstr_to_string(model)),
             &cstr_to_string(flag_context).unwrap_or_default(),
             layout::Preset::parse(&cstr_to_string(preset).unwrap_or_default()),
+            None,
         ))
     });
     to_c_string(result.unwrap_or_else(|_| {

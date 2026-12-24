@@ -603,6 +603,38 @@ fn salvage_offpage_crop(v: &serde_json::Value) -> Option<BBox> {
     Some(BBox { x0: nx0, y0: ny0, x1: nx0 + w, y1: ny0 + h })
 }
 
+fn bbox_coords(v: &serde_json::Value) -> Option<[f32; 4]> {
+    if let Some(arr) = v.as_array() {
+        if arr.len() != 4 { return None; }
+        let mut c = [0f32; 4];
+        for (i, item) in arr.iter().enumerate() {
+            c[i] = item.as_f64()? as f32;
+        }
+        return Some(c);
+    }
+    let obj = v.as_object()?;
+    let get = |keys: &[&str]| keys.iter()
+        .find_map(|k| obj.get(*k).and_then(|x| x.as_f64()))
+        .map(|n| n as f32);
+    Some([
+        get(&["x0", "left", "x_min", "xmin"])?,
+        get(&["y0", "top", "y_min", "ymin"])?,
+        get(&["x1", "right", "x_max", "xmax"])?,
+        get(&["y1", "bottom", "y_max", "ymax"])?,
+    ])
+}
+
+fn scale_bbox_value(v: &serde_json::Value, xs: f32, ys: f32)
+    -> serde_json::Value
+{
+    if xs == 1.0 && ys == 1.0 { return v.clone(); }
+    match bbox_coords(v) {
+        Some(c) if c.iter().all(|n| n.abs() <= 2.0) => serde_json::json!([
+            c[0] * xs, c[1] * ys, c[2] * xs, c[3] * ys]),
+        _ => v.clone(),
+    }
+}
+
 /// Parse + validate one page of vision layout JSON. `content` is the
 /// raw model reply; markdown fences and leading prose are tolerated,
 /// anything structurally wrong is an error naming the block.
@@ -610,8 +642,45 @@ pub fn parse_layout(content: &str) -> Result<PageLayout, String> { parse_layout_
 pub fn parse_layout_aspect(content: &str, aspect: Option<f32>) -> Result<PageLayout, String> {
     let raw: RawLayout = parse_raw_layout(content)?;
 
+    // Narrow tall page (thermal receipt, aspect ~0.33): the
+    // model returned coordinates in a padded-square space —
+    // every x compressed into the left ~37% and line y
+    // marching past 1.35, so the bottom lines were dropped
+    // as off-page and ink-snap had to guess segment
+    // assignment from scrambled priors (Marshalls receipt
+    // bundle e25ddd84). When the whole layout shows that
+    // signature, rescale both axes back to page fractions;
+    // ink-snap then aligns by sequence from sane priors.
+    let (mut x_scale, mut y_scale) = (1.0f32, 1.0f32);
+    if aspect.is_some_and(|a| a < 0.6) && raw.blocks.len() >= 8 {
+        let coords: Vec<[f32; 4]> = raw.blocks.iter()
+            .filter_map(|rb| bbox_coords(&rb.bbox))
+            .filter(|c| c.iter().all(|v| v.abs() <= 2.0))
+            .collect();
+        if coords.len() >= 8 {
+            let max_x1 = coords.iter().map(|c| c[0].max(c[2]))
+                .fold(0.0f32, f32::max);
+            let max_y1 = coords.iter().map(|c| c[1].max(c[3]))
+                .fold(0.0f32, f32::max);
+            let off_bottom = coords.iter()
+                .filter(|c| c[1].min(c[3]) >= 1.0).count();
+            if (0.2..0.55).contains(&max_x1) {
+                x_scale = 1.0 / max_x1;
+            }
+            if max_y1 > 1.15 && off_bottom >= 3 {
+                y_scale = 1.0 / max_y1;
+            }
+        }
+    }
+
     let mut layout = PageLayout::default();
+    if x_scale != 1.0 || y_scale != 1.0 {
+        layout.warnings.push(format!(
+            "narrow-page coordinate rescale: x x{x_scale:.2}, y x{y_scale:.2} \
+             (model used padded-square coordinates)"));
+    }
     for (i, rb) in raw.blocks.into_iter().enumerate() {
+        let rb_bbox = scale_bbox_value(&rb.bbox, x_scale, y_scale);
         let kind = match parse_kind(&rb.kind) {
             Ok(k) => k,
             Err(e) => {
@@ -619,13 +688,13 @@ pub fn parse_layout_aspect(content: &str, aspect: Option<f32>) -> Result<PageLay
                 continue;
             }
         };
-        let bbox = match parse_bbox_aspect(&rb.bbox, aspect) {
+        let bbox = match parse_bbox_aspect(&rb_bbox, aspect) {
             Ok(b) => b,
             Err(e) => {
                 // Off-page artwork is rescued, not dropped:
                 // ink-snap searches unclaimed ink for it.
                 match if kind.is_crop() {
-                    salvage_offpage_crop(&rb.bbox)
+                    salvage_offpage_crop(&rb_bbox)
                 } else { None } {
                     Some(b) => {
                         layout.warnings.push(format!(
@@ -1242,6 +1311,33 @@ mod tests {
         assert_eq!(l.blocks[0].kind, BlockKind::Image);
         assert!(l.blocks[0].bbox.x1 <= 1.0 && l.blocks[0].bbox.x0 > 0.9);
         assert!(l.warnings.iter().any(|w| w.contains("ink rescue")));
+    }
+
+    #[test]
+    fn narrow_receipt_padded_square_coords_rescaled() {
+        // Marshalls receipt bundle e25ddd84: aspect 0.325,
+        // model x compressed to <=0.37, bottom lines y>1.35
+        // dropped as off-page (THANKS/refund lines lost).
+        let mut blocks = String::new();
+        for i in 0..10 {
+            let y = 0.1 + i as f32 * 0.15;
+            blocks.push_str(&format!(
+                r#"{{"kind":"text","bbox":[0.016,{y:.3},0.37,{:.3}],"text":"line {i}"}},"#,
+                y + 0.02));
+        }
+        let json = format!(r#"{{"blocks":[{}]}}"#,
+            blocks.trim_end_matches(','));
+        let l = parse_layout_aspect(&json, Some(0.325)).unwrap();
+        assert_eq!(l.blocks.len(), 10, "bottom lines kept: {:?}",
+            l.warnings);
+        assert!(l.blocks.iter().all(|b| b.bbox.x1 > 0.9
+            && b.bbox.y1 <= 1.0));
+        assert!(l.warnings.iter()
+            .any(|w| w.contains("narrow-page coordinate rescale")));
+        // Letter aspect must not rescale: same shape there is
+        // a genuinely left-column layout with off-page junk.
+        let l2 = parse_layout_aspect(&json, Some(0.77)).unwrap();
+        assert!(l2.blocks.len() < 10);
     }
 
     #[test]
