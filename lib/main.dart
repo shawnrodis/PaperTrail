@@ -490,7 +490,7 @@ class _HomePageState extends State<HomePage>
       label.write(' · STALLED — no progress; Cancel is safe, '
           'completed pages are checkpointed');
     }
-    if (converting || batchRunning) {
+    if (converting || batchRunning || _selfTestRunning) {
       label.write(' · ETA ${_fmtDuration(prog?['eta_ms'] as num?)}');
       if (rate > 0) label.write(' · ${rate.toStringAsFixed(1)} pages/min');
     }
@@ -508,7 +508,7 @@ class _HomePageState extends State<HomePage>
       const SizedBox(height: 6),
       Text(label.toString(),
           style: const TextStyle(color: navyMuted, fontSize: 12.5)),
-      if (converting || batchRunning) ...[
+      if (converting || batchRunning || _selfTestRunning) ...[
         const SizedBox(height: 4),
         _utilBar('CPU (live)', cpu == null ? null : cpu / 100,
             cpu == null ? 'not measured' : '${cpu.round()}%'),
@@ -3324,6 +3324,27 @@ class _HomePageState extends State<HomePage>
     }
   }
 
+  Widget _selfTestProgressLine() {
+    final prog = convertProgress;
+    final total = (prog?['selftest_total'] as num?)?.toInt() ?? 0;
+    final done = (prog?['selftest_done'] as num?)?.toInt() ?? 0;
+    final current = prog?['selftest_current']?.toString() ?? '';
+    if (total == 0) return const SizedBox.shrink();
+    final eta = prog?['selftest_eta_ms'] as num?;
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      LinearProgressIndicator(
+          value: total == 0 ? null : (done / total).clamp(0.0, 1.0)),
+      const SizedBox(height: 6),
+      Text('Category ${done + (done < total ? 1 : 0)}/$total'
+          '${current.isEmpty ? '' : ' · $current'}'
+          ' · $done done'
+          ' · elapsed ${_fmtDuration(prog?['selftest_elapsed_ms'] as num?)}'
+          ' · ETA ${eta == null ? 'estimating…' : _fmtDuration(eta)}',
+          style: const TextStyle(color: navyMuted, fontSize: 12.5)),
+      const SizedBox(height: 6),
+    ]);
+  }
+
   Widget _selfTestCardWidget() {
     final card = _selfTestCard;
     final cats = (card?['categories'] as List?) ?? const [];
@@ -3362,6 +3383,10 @@ class _HomePageState extends State<HomePage>
         ],
       ]),
       if (_selfTestStatus.isNotEmpty) Text(_selfTestStatus),
+      if (_selfTestRunning) ...[
+        _selfTestProgressLine(),
+        _progressPanel(),
+      ],
       if (card != null) ...[
         Text('${card['mode'] == 'deep' ? 'Deep' : 'Quick'} learn'
             '${card['partial'] == true ? ' (partial)' : ''} — '

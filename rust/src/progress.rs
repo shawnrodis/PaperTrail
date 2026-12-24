@@ -28,12 +28,21 @@ struct State {
     last_change: Option<Instant>,
     detail: String,
     heartbeat: Vec<String>,
+    // Self-test suite progress (Quick/Deep learn): categories
+    // done/total, current category, measured durations for
+    // ETA. Survives per-category conversion start() resets.
+    st_total: usize,
+    st_done: usize,
+    st_current: String,
+    st_started: Option<Instant>,
+    st_category_started: Option<Instant>,
+    st_durations_ms: Vec<u64>,
 }
 impl Default for State {
     fn default() -> Self {
         Self { active:false, stage:"idle".into(), page:0, total:0, rendered:0,
             vision_done:0, cleanup_done:0, doc_frac:0.0, started:None,
-            vision_started:None, vision_durations_ms:Vec::new(), error:None, stage_since:None, last_change:None, detail:String::new(), heartbeat:Vec::new() }
+            vision_started:None, vision_durations_ms:Vec::new(), error:None, stage_since:None, last_change:None, detail:String::new(), heartbeat:Vec::new(), st_total:0, st_done:0, st_current:String::new(), st_started:None, st_category_started:None, st_durations_ms:Vec::new() }
     }
 }
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -63,9 +72,21 @@ pub fn detail(d: &str) { with(|s| { s.detail = d.into(); tick(s); }); }
 
 pub fn start(total: usize) {
     clear_cancel();
-    with(|s| { *s = State { active:true, stage:"rendering".into(), total,
-        started:Some(Instant::now()), stage_since:Some(Instant::now()),
-        ..Default::default() }; tick(s); });
+    with(|s| {
+        // Keep self-test suite progress across the per-category
+        // conversion resets (stats/ETA during Quick/Deep learn).
+        let (st_total, st_done, st_current, st_started,
+             st_category_started, st_durations_ms) = (
+            s.st_total, s.st_done, std::mem::take(&mut s.st_current),
+            s.st_started, s.st_category_started,
+            std::mem::take(&mut s.st_durations_ms));
+        *s = State { active:true, stage:"rendering".into(), total,
+            started:Some(Instant::now()), stage_since:Some(Instant::now()),
+            st_total, st_done, st_current, st_started,
+            st_category_started, st_durations_ms,
+            ..Default::default() };
+        tick(s);
+    });
     log_line(format!("stage enter: rendering ({total} pages)"));
 }
 pub fn rendered() { with(|s| { s.rendered += 1; tick(s); }); }
@@ -113,6 +134,37 @@ pub fn doc_stage(stage: &str, frac: f64) {
     with(|s| { s.stage = stage.into(); s.doc_frac = frac.clamp(0.0,1.0);
         s.stage_since = Some(Instant::now()); tick(s); });
     log_line(format!("stage enter: {stage}"));
+}
+pub fn selftest_start(total: usize) {
+    with(|s| { s.st_total = total; s.st_done = 0;
+        s.st_current = String::new();
+        s.st_started = Some(Instant::now());
+        s.st_category_started = None;
+        s.st_durations_ms.clear(); tick(s); });
+}
+pub fn selftest_category(name: &str) {
+    with(|s| { s.st_current = name.into();
+        s.st_category_started = Some(Instant::now()); tick(s); });
+}
+pub fn selftest_category_done() {
+    with(|s| { s.st_done += 1;
+        if let Some(t) = s.st_category_started.take() {
+            s.st_durations_ms.push(t.elapsed().as_millis() as u64);
+        }
+        tick(s); });
+}
+/// Suite ETA from measured per-category pace: mean duration
+/// times categories remaining (including the one running),
+/// minus time already spent in it. None before the first
+/// category finishes — no guessed rate.
+fn selftest_eta_ms(durations: &[u64], total: usize, done: usize,
+                   current_elapsed_ms: u64) -> Option<u64> {
+    if durations.is_empty() || done >= total { return None; }
+    let mean = durations.iter().sum::<u64>() as f64
+        / durations.len() as f64;
+    let remaining = (total - done) as f64;
+    Some((mean * remaining - current_elapsed_ms as f64)
+        .max(mean * (remaining - 1.0) + 1000.0) as u64)
 }
 pub fn finish(error: Option<String>) {
     with(|s| { s.active = false;
@@ -296,6 +348,16 @@ pub fn snapshot_json() -> String {
             "error": s.error, "detail": s.detail,
             "stage_ms": stage_ms, "since_change_ms": since_change_ms,
             "stalled": stalled, "cancel_requested": cancelled(),
+            "selftest_total": s.st_total,
+            "selftest_done": s.st_done,
+            "selftest_current": s.st_current,
+            "selftest_elapsed_ms": s.st_started
+                .map(|t| t.elapsed().as_millis() as u64),
+            "selftest_eta_ms": selftest_eta_ms(
+                &s.st_durations_ms, s.st_total, s.st_done,
+                s.st_category_started
+                    .map(|t| t.elapsed().as_millis() as u64)
+                    .unwrap_or(0)),
         }).to_string()
     })
 }
@@ -319,6 +381,11 @@ mod tests {
         let eta = eta_from_durations(&[35_000], 15, 5_000, 7_000).unwrap();
         assert!(eta > 7 * 60_000 && eta < 10 * 60_000, "{eta}");
         assert_eq!(eta_from_durations(&[], 15, 0, 0), None);
+        // Self-test ETA from measured category pace.
+        assert_eq!(selftest_eta_ms(&[], 6, 0, 0), None);
+        let eta = selftest_eta_ms(&[60_000, 90_000], 6, 2, 10_000)
+            .unwrap();
+        assert!(eta > 240_000 && eta < 320_000, "{eta}");
         finish(None);
         let v: serde_json::Value = serde_json::from_str(&snapshot_json()).unwrap();
         assert_eq!(v["fraction"], 1.0);

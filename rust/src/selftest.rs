@@ -404,11 +404,13 @@ where F: Fn(&str, &str) -> (bool, Option<String>) {
         }
     };
     save(&card);
+    crate::progress::selftest_start(cats.len());
     for (i, c) in cats.iter().enumerate() {
         if crate::progress::cancelled() {
             card.partial = true;
             break;
         }
+        crate::progress::selftest_category(c.name);
         card.categories[i].status = "running".into();
         card.elapsed_ms = t0.elapsed().as_millis() as u64;
         save(&card);
@@ -469,6 +471,7 @@ where F: Fn(&str, &str) -> (bool, Option<String>) {
             "self-test {}: {} coverage {:.0}% ({} words) in {}s",
             r.name, r.status, r.word_coverage * 100.0,
             r.ground_truth_words, r.elapsed_ms / 1000));
+        crate::progress::selftest_category_done();
         card.categories[i] = r;
         card.elapsed_ms = t0.elapsed().as_millis() as u64;
         if crate::progress::cancelled() { card.partial = true; }
