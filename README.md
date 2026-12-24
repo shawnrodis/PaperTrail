@@ -10,6 +10,20 @@ original page design: real selectable text you can search and copy,
 vector section bars, boxes, rules and tables, and cleaned diagram
 and photo crops — instead of a blurry page scan. Windows and Mac.
 
+## What's new in v0.2.0
+
+- Updates now install themselves: PaperTrail checks on opening
+  and periodically while open, then downloads, verifies
+  (SHA-256), installs, and relaunches with no button press. The
+  restart waits for a safe moment — not while converting, not
+  over a fullscreen app, not during work hours (Tue-Sat
+  12:30-21:00 ET), and an hour after a release appears.
+  **Update now** / **Reinstall / patch** in Settings bypass the
+  wait, dismissing a build stops only that build, and a short
+  changelog note shows after an update lands.
+- The update download streams to disk instead of loading the
+  whole installer into memory.
+
 ## Screenshots
 
 ![Convert](docs/screenshots/papertrail-convert-v2.png)
@@ -125,7 +139,9 @@ where it stopped with Run / resume.
 
 Everything is local. Your PDFs never leave your machine; the only
 network traffic is to Ollama on your own computer (and a GitHub
-check for PaperTrail updates).
+check for PaperTrail updates, on opening and periodically while
+open — updates then install automatically at a safe moment, see
+What's new above).
 
 **Ollama with the vision model is required.** If Ollama is not
 running, the model is not pulled, or the bundled Pdfium library is

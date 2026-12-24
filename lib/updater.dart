@@ -302,3 +302,153 @@ String windowsUpdateBatScript({
       'start "" "%PT_EXE%"\r\n'
       'del "%~f0"\r\n';
 }
+
+// -------------------------------------------------- auto-update policy
+//
+// Fleet standard: check on opening and periodically while open,
+// then download / verify / install / restart with no press.
+// The restart is deferred to a safe moment: not while the app is
+// busy (converting, batch, self-test, model setup), not over a
+// fullscreen app, and not during work hours (Tue-Sat
+// 12:30-21:00 America/New_York). A staged-rollout delay holds
+// auto-install until the release asset is an hour old, so a bad
+// asset can be replaced before it auto-installs everywhere.
+// The manual Update now / Reinstall buttons bypass every
+// deferral (and a per-asset dismiss); dismissing an asset stops
+// only its automatic install. All of this is pure so the policy
+// is unit-tested without Flutter or the network.
+
+/// How long a release asset must exist before it auto-installs.
+const int stagedRolloutMinutes = 60;
+
+/// Periodic check cadence while the app stays open.
+const int periodicCheckMinutes = 240;
+
+/// Re-check a deferred update this often (busy/quiet/staged).
+const int deferRecheckMinutes = 5;
+
+/// Delay before the next periodic check. Success: the normal
+/// cadence. Failure: exponential backoff 15m, 30m, 1h, 2h,
+/// capped at the normal cadence, so a GitHub outage or a dead
+/// network never turns into a hammer. [jitter01] is a caller-
+/// supplied 0..1 random value applying +/-10% jitter so a fleet
+/// of installs does not check in lockstep.
+Duration nextCheckDelay({required int consecutiveFailures, double jitter01 = 0.5}) {
+  int minutes;
+  if (consecutiveFailures <= 0) {
+    minutes = periodicCheckMinutes;
+  } else if (consecutiveFailures >= 5) {
+    minutes = periodicCheckMinutes;
+  } else {
+    minutes = 15 << (consecutiveFailures - 1);
+  }
+  final j = jitter01.clamp(0.0, 1.0);
+  final factor = 0.9 + 0.2 * j;
+  return Duration(milliseconds: (minutes * 60 * 1000 * factor).round());
+}
+
+int _nthSundayDay(int year, int month, int n) {
+  final firstWeekday = DateTime.utc(year, month, 1).weekday; // Mon=1..Sun=7
+  final firstSunday = 1 + (7 - firstWeekday) % 7;
+  return firstSunday + 7 * (n - 1);
+}
+
+/// America/New_York UTC offset (hours) at [utc]: EDT (-4) from
+/// the second Sunday of March 07:00 UTC to the first Sunday of
+/// November 06:00 UTC, EST (-5) otherwise. Computed directly so
+/// no timezone database/package is needed.
+int easternOffsetHours(DateTime utc) {
+  final u = utc.toUtc();
+  final dstStart = DateTime.utc(u.year, 3, _nthSundayDay(u.year, 3, 2), 7);
+  final dstEnd = DateTime.utc(u.year, 11, _nthSundayDay(u.year, 11, 1), 6);
+  return (u.isAfter(dstStart) && u.isBefore(dstEnd)) ? -4 : -5;
+}
+
+/// Work hours when an automatic restart would be disruptive:
+/// Tuesday-Saturday 12:30-21:00 America/New_York.
+bool inQuietWorkHours(DateTime utc) {
+  final et = utc.toUtc().add(Duration(hours: easternOffsetHours(utc)));
+  if (et.weekday < DateTime.tuesday || et.weekday > DateTime.saturday) {
+    return false;
+  }
+  final minutes = et.hour * 60 + et.minute;
+  return minutes >= 12 * 60 + 30 && minutes < 21 * 60;
+}
+
+/// Minutes until [assetUpdatedAt] (GitHub ISO-8601) is old
+/// enough to auto-install; 0 when already eligible or the
+/// timestamp is missing/unparseable (GitHub always sends one;
+/// a parse failure must not wedge updates forever).
+int stagedMinutesRemaining(String assetUpdatedAt, DateTime nowUtc) {
+  final updated = DateTime.tryParse(assetUpdatedAt);
+  if (updated == null) return 0;
+  final ageMinutes = nowUtc.toUtc().difference(updated.toUtc()).inMinutes;
+  final remaining = stagedRolloutMinutes - ageMinutes;
+  return remaining > 0 ? remaining : 0;
+}
+
+/// Decide whether an available update may auto-install now.
+/// Returns (action, reason): action is 'install', 'defer', or
+/// 'dismissed'; reason is a short human string for the status
+/// line and diagnostics log. Manual installs bypass everything.
+({String action, String reason}) autoUpdateDecision({
+  required bool manual,
+  required bool dismissed,
+  required bool busy,
+  required bool fullscreen,
+  required DateTime nowUtc,
+  required String assetUpdatedAt,
+}) {
+  if (manual) return (action: 'install', reason: 'manual');
+  if (dismissed) return (action: 'dismissed', reason: 'dismissed by you');
+  if (busy) return (action: 'defer', reason: 'waiting until work finishes');
+  if (fullscreen) {
+    return (action: 'defer', reason: 'waiting until fullscreen ends');
+  }
+  if (inQuietWorkHours(nowUtc)) {
+    return (action: 'defer', reason: 'waiting until after work hours');
+  }
+  final staged = stagedMinutesRemaining(assetUpdatedAt, nowUtc);
+  if (staged > 0) {
+    return (
+      action: 'defer',
+      reason: 'staged rollout, auto-installs in about $staged min'
+    );
+  }
+  return (action: 'install', reason: 'safe moment');
+}
+
+/// Short plain-text excerpt of a release body for the changelog
+/// note: markdown headings/links flattened, blank runs
+/// collapsed, cut at a line boundary near [maxChars].
+String changelogExcerpt(String body, {int maxChars = 500}) {
+  var text = body.replaceAll('\r\n', '\n');
+  text = text.replaceAllMapped(
+      RegExp(r'\[([^\]]+)\]\([^)]*\)'), (m) => m.group(1) ?? '');
+  final lines = <String>[];
+  for (final raw in text.split('\n')) {
+    final line = raw.replaceAll(RegExp(r'^#{1,6}\s*'), '').trim();
+    if (line.isEmpty) {
+      if (lines.isNotEmpty && lines.last.isNotEmpty) lines.add('');
+    } else {
+      lines.add(line);
+    }
+  }
+  while (lines.isNotEmpty && lines.last.isEmpty) {
+    lines.removeLast();
+  }
+  var out = lines.join('\n');
+  if (out.length > maxChars) {
+    final cut = out.lastIndexOf('\n', maxChars);
+    out = '${out.substring(0, cut > 0 ? cut : maxChars).trim()}…';
+  }
+  return out;
+}
+
+/// Download progress only needs a repaint when the whole
+/// percent changes (or it completes) — a 100 MB installer
+/// otherwise rebuilds the window per network chunk.
+bool progressShouldReport(double oldFraction, double newFraction) {
+  if (newFraction >= 1.0) return oldFraction < 1.0;
+  return (oldFraction * 100).floor() != (newFraction * 100).floor();
+}

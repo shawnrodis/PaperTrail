@@ -1,0 +1,222 @@
+// Updater policy tests. lib/updater.dart is pure Dart on
+// purpose so this runs in CI on both platforms without the
+// Rust core, the network, or a window.
+import 'package:flutter_test/flutter_test.dart';
+
+import '../lib/updater.dart';
+
+void main() {
+  group('version comparison', () {
+    test('numeric, not lexicographic', () {
+      expect(updateVersionNewer('1.10.0', '1.9.0'), isTrue);
+      expect(updateVersionNewer('0.2.0', '0.1.0'), isTrue);
+      expect(updateVersionNewer('0.1.0', '0.1.0'), isFalse);
+      expect(updateVersionNewer('0.1.0', '0.2.0'), isFalse);
+      expect(updateVersionSame('v0.2.0', '0.2.0'), isTrue);
+      expect(parseUpdateVersion('v1.2.3+4'), [1, 2, 3]);
+    });
+  });
+
+  group('asset selection and fingerprint', () {
+    test('exact platform asset only', () {
+      expect(expectedUpdateAssetName('0.2.0', true), 'PaperTrail-v0.2.0.dmg');
+      expect(expectedUpdateAssetName('0.2.0', false),
+          'PaperTrail-Setup-v0.2.0.exe');
+      final assets = [
+        {'name': 'PaperTrail-Windows.zip'},
+        {'name': 'PaperTrail-Setup-v0.2.0.exe', 'size': 5},
+      ];
+      expect(selectUpdateAsset(assets, 'PaperTrail-Setup-v0.2.0.exe')?['size'],
+          5);
+      expect(selectUpdateAsset(assets, 'PaperTrail-v0.2.0.dmg'), isNull);
+    });
+
+    test('same-version patch detection and dismiss', () {
+      const installed = 'a|1|t1|sha256:x';
+      const patched = 'a|2|t2|sha256:y';
+      expect(
+          patchAvailable(
+              latestVersion: '0.2.0',
+              currentVersion: '0.2.0',
+              installedFingerprint: installed,
+              dismissedFingerprint: '',
+              latestFingerprint: patched),
+          isTrue);
+      // No baseline yet: never a patch, caller records baseline.
+      expect(
+          patchAvailable(
+              latestVersion: '0.2.0',
+              currentVersion: '0.2.0',
+              installedFingerprint: '',
+              dismissedFingerprint: '',
+              latestFingerprint: patched),
+          isFalse);
+      // Dismissed exact asset stays quiet; a re-upload re-offers.
+      expect(
+          shouldOfferUpdate(
+              latestVersion: '0.3.0',
+              currentVersion: '0.2.0',
+              installedFingerprint: installed,
+              dismissedFingerprint: patched,
+              latestFingerprint: patched),
+          isFalse);
+      expect(
+          shouldOfferUpdate(
+              latestVersion: '0.3.0',
+              currentVersion: '0.2.0',
+              installedFingerprint: installed,
+              dismissedFingerprint: patched,
+              latestFingerprint: 'a|3|t3|sha256:z'),
+          isTrue);
+    });
+  });
+
+  group('sha verification fails closed', () {
+    final hex = 'a' * 64;
+    test('match, mismatch, missing digest', () {
+      expect(sha256Matches('sha256:$hex', hex), isTrue);
+      expect(sha256Matches('sha256:$hex', 'b' * 64), isFalse);
+      expect(sha256Matches('', hex), isFalse);
+      expect(sha256Matches('md5:$hex', hex), isFalse);
+      expect(expectedSha256('sha256:not-hex'), isNull);
+    });
+  });
+
+  group('install helpers', () {
+    test('mac helper is a raw script with rollback, no escapes', () {
+      expect(macUpdateHelperScript.contains(r'\$'), isFalse);
+      expect(macUpdateHelperScript, contains('rollback'));
+      expect(macBundleFromExe('/Applications/PaperTrail.app/Contents/MacOS/x'),
+          '/Applications/PaperTrail.app');
+      expect(macBundleFromExe('/usr/local/bin/x'), isNull);
+    });
+
+    test('windows bat waits, installs silent, relaunches', () {
+      final bat = windowsUpdateBatScript(
+        pid: 42,
+        installerPath: r'C:\Temp\PaperTrail-Setup-v0.2.0.exe',
+        installDir: r'C:\Users\x\AppData\Local\PaperTrail',
+        exePath: r'C:\Users\x\AppData\Local\PaperTrail\papertrail_flutter.exe',
+        pendingMarker: r'C:\p.txt',
+        installedMarker: r'C:\i.txt',
+      );
+      expect(bat, contains('/S /D='));
+      expect(bat, contains('Wait-Process'));
+      expect(windowsPathSafeForBat(r'C:\ok\path'), isTrue);
+      expect(windowsPathSafeForBat(r'C:\bad%PATH%\x'), isFalse);
+      expect(windowsPathSafeForBat(''), isFalse);
+    });
+  });
+
+  group('periodic check backoff and jitter', () {
+    test('success cadence, failure backoff capped', () {
+      expect(nextCheckDelay(consecutiveFailures: 0).inMinutes, 240);
+      expect(nextCheckDelay(consecutiveFailures: 1).inMinutes, 15);
+      expect(nextCheckDelay(consecutiveFailures: 2).inMinutes, 30);
+      expect(nextCheckDelay(consecutiveFailures: 3).inMinutes, 60);
+      expect(nextCheckDelay(consecutiveFailures: 9).inMinutes, 240);
+      expect(nextCheckDelay(consecutiveFailures: 100).inMinutes, 240);
+    });
+    test('jitter stays within +/-10%', () {
+      final low = nextCheckDelay(consecutiveFailures: 0, jitter01: 0);
+      final high = nextCheckDelay(consecutiveFailures: 0, jitter01: 1);
+      expect(low.inMinutes, 216);
+      expect(high.inMinutes, 264);
+    });
+  });
+
+  group('quiet work hours (Tue-Sat 12:30-21:00 ET)', () {
+    test('EST and EDT, boundaries, days off', () {
+      // Thu 2026-12-24 18:00 UTC = 13:00 EST: quiet.
+      expect(inQuietWorkHours(DateTime.utc(2026, 12, 24, 18)), isTrue);
+      // Thu 17:29 UTC = 12:29 EST: not yet.
+      expect(inQuietWorkHours(DateTime.utc(2026, 12, 24, 17, 29)), isFalse);
+      // Thu 2027-01-01 02:00 UTC = Dec 31 21:00 EST: over.
+      expect(inQuietWorkHours(DateTime.utc(2027, 1, 1, 2)), isFalse);
+      // Sun 2026-12-27 18:00 UTC: day off.
+      expect(inQuietWorkHours(DateTime.utc(2026, 12, 27, 18)), isFalse);
+      // Mon 2026-12-28 18:00 UTC: day off.
+      expect(inQuietWorkHours(DateTime.utc(2026, 12, 28, 18)), isFalse);
+      // Tue 2026-07-07 17:00 UTC = 13:00 EDT: quiet.
+      expect(inQuietWorkHours(DateTime.utc(2026, 7, 7, 17)), isTrue);
+      expect(easternOffsetHours(DateTime.utc(2026, 7, 7)), -4);
+      expect(easternOffsetHours(DateTime.utc(2026, 12, 24)), -5);
+    });
+  });
+
+  group('staged rollout and auto decision', () {
+    // Sunday 2026-12-27 18:00 UTC: outside quiet hours.
+    final now = DateTime.utc(2026, 12, 27, 18);
+    String ago(int minutes) =>
+        now.subtract(Duration(minutes: minutes)).toIso8601String();
+
+    test('asset younger than an hour is staged', () {
+      expect(stagedMinutesRemaining(ago(10), now), 50);
+      expect(stagedMinutesRemaining(ago(61), now), 0);
+      expect(stagedMinutesRemaining('', now), 0);
+      expect(stagedMinutesRemaining('garbage', now), 0);
+    });
+
+    test('safe moment installs with no press', () {
+      final d = autoUpdateDecision(
+          manual: false,
+          dismissed: false,
+          busy: false,
+          fullscreen: false,
+          nowUtc: now,
+          assetUpdatedAt: ago(120));
+      expect(d.action, 'install');
+    });
+
+    test('busy, fullscreen, quiet, staged, dismissed defer', () {
+      String action(
+              {bool busy = false,
+              bool fs = false,
+              bool dis = false,
+              DateTime? at,
+              String? asset}) =>
+          autoUpdateDecision(
+                  manual: false,
+                  dismissed: dis,
+                  busy: busy,
+                  fullscreen: fs,
+                  nowUtc: at ?? now,
+                  assetUpdatedAt: asset ?? ago(120))
+              .action;
+      expect(action(busy: true), 'defer');
+      expect(action(fs: true), 'defer');
+      expect(action(dis: true), 'dismissed');
+      expect(action(asset: ago(5)), 'defer');
+      // Thu work hours.
+      expect(action(at: DateTime.utc(2026, 12, 24, 18)), 'defer');
+    });
+
+    test('manual bypasses every deferral and dismiss', () {
+      final d = autoUpdateDecision(
+          manual: true,
+          dismissed: true,
+          busy: true,
+          fullscreen: true,
+          nowUtc: DateTime.utc(2026, 12, 24, 18),
+          assetUpdatedAt: ago(1));
+      expect(d.action, 'install');
+    });
+  });
+
+  group('changelog excerpt and progress throttle', () {
+    test('markdown flattened and truncated', () {
+      final out = changelogExcerpt(
+          '## What changed\n\n- See [notes](https://example.com)\n- Second');
+      expect(out, contains('What changed'));
+      expect(out, contains('notes'));
+      expect(out, isNot(contains('https://')));
+      expect(changelogExcerpt('x' * 900).length, lessThanOrEqualTo(501));
+    });
+    test('repaint only on whole percent', () {
+      expect(progressShouldReport(0.501, 0.509), isFalse);
+      expect(progressShouldReport(0.501, 0.511), isTrue);
+      expect(progressShouldReport(0.999, 1.0), isTrue);
+      expect(progressShouldReport(1.0, 1.0), isFalse);
+    });
+  });
+}

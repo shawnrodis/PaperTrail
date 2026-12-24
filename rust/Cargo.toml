@@ -1,6 +1,6 @@
 [package]
 name = "papertrail_core"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "PaperTrail core: facsimile rebuild of scanned PDFs (pdfium render, local Ollama vision layout, native text)"

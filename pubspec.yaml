@@ -1,7 +1,7 @@
 name: papertrail_flutter
 description: "PaperTrail — Rust core + Flutter UI. Rebuilds scanned documents (manuals, forms, letters, reports) into native-looking PDFs via local Ollama."
 publish_to: 'none'
-version: 0.1.0+1
+version: 0.2.0+1
 
 environment:
   sdk: '>=3.4.0 <4.0.0'

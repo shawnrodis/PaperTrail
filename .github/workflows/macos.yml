@@ -24,7 +24,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Existing release tag to attach the DMG to (e.g. v0.1.0)"
+        description: "Existing release tag to attach the DMG to (e.g. v0.2.0)"
         required: true
         type: string
 
@@ -48,6 +48,16 @@ jobs:
         run: |
           bash scripts/fetch-fonts.sh assets/fonts
           cargo test --manifest-path rust/Cargo.toml
+      - name: Run updater unit tests
+        run: |
+          flutter create --platforms=macos --project-name papertrail_flutter testapp
+          cp -R lib/* testapp/lib/
+          cp pubspec.yaml testapp/pubspec.yaml
+          cp -R test/* testapp/test/
+          rm -f testapp/test/widget_test.dart
+          cd testapp
+          flutter pub get
+          flutter test
       - name: Build universal Rust core dylib
         run: |
           cargo build --release --manifest-path rust/Cargo.toml --target aarch64-apple-darwin

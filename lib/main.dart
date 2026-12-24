@@ -13,12 +13,19 @@
 //
 // Fleet rules implemented here:
 //  - Dark blue/black theme, tabs: Convert / Settings / About.
-//  - Update check on every opening, no throttle, with a banner
-//    (same-version patch detection via the release asset
-//    fingerprint, per-asset dismiss, SHA-256-verified download,
-//    silent NSIS install + relaunch on Windows, bundle swap with
-//    rollback on macOS). Settings has Check for updates next to
-//    Reinstall / patch. That check is the app's only network call
+//  - Updates check on opening and periodically while open, then
+//    download / verify / install / restart automatically with no
+//    press (same-version patch detection via the release asset
+//    fingerprint, per-asset dismiss, SHA-256-verified streaming
+//    download, silent NSIS install + relaunch on Windows, bundle
+//    swap with rollback on macOS). The restart waits for a safe
+//    moment: not while converting/batch/self-test/model setup is
+//    running, not over a fullscreen app, not during work hours
+//    (Tue-Sat 12:30-21:00 ET), and not until the release asset
+//    is an hour old (staged rollout). Update now / Reinstall in
+//    Settings bypass every deferral. A dismissible changelog
+//    note shows after an update lands. That check is the app's
+//    only network call
 //    besides local Ollama; no files or document contents are
 //    uploaded. Release assets: PaperTrail-Setup-vX.Y.Z.exe
 //    (Windows), PaperTrail-vX.Y.Z.dmg (macOS).
@@ -40,6 +47,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -62,7 +70,7 @@ import 'updater.dart';
 // KEEP IN SYNC WITH pubspec.yaml's version. This constant is the
 // version the updater compares against, and it is NOT derived from
 // pubspec at build time.
-const String appVersion = '0.1.0';
+const String appVersion = '0.2.0';
 
 // Dark blue/black card theme, matching the rest of the fleet:
 // deep navy surfaces, cyan accent, purple secondary (subtle only),
@@ -181,7 +189,16 @@ Future<void> _initDiagnostics(Settings s) async {
 class UpdateState {
   String installedFingerprint;
   String dismissedFingerprint;
-  UpdateState({this.installedFingerprint = '', this.dismissedFingerprint = ''});
+  // Version whose post-update changelog note is pending, and
+  // whether it was dismissed. Set when a self-update lands.
+  String changelogVersion;
+  bool changelogDismissed;
+  UpdateState({
+    this.installedFingerprint = '',
+    this.dismissedFingerprint = '',
+    this.changelogVersion = '',
+    this.changelogDismissed = false,
+  });
 }
 
 Future<Directory> _updateStateDir() async {
@@ -209,6 +226,8 @@ Future<UpdateState> loadUpdateState() async {
           (j['installedFingerprint'] as String?) ?? '';
       state.dismissedFingerprint =
           (j['dismissedFingerprint'] as String?) ?? '';
+      state.changelogVersion = (j['changelogVersion'] as String?) ?? '';
+      state.changelogDismissed = j['changelogDismissed'] as bool? ?? false;
     }
   } catch (_) {}
   try {
@@ -220,6 +239,9 @@ Future<UpdateState> loadUpdateState() async {
       final fp = (await marker.readAsString()).trim();
       if (fp.isNotEmpty) {
         state.installedFingerprint = fp;
+        // Show the dismissible changelog note for this build.
+        state.changelogVersion = appVersion;
+        state.changelogDismissed = false;
         if (state.dismissedFingerprint == fp) {
           state.dismissedFingerprint = '';
         }
@@ -243,6 +265,8 @@ Future<void> saveUpdateState(UpdateState state) async {
     await f.writeAsString(jsonEncode({
       'installedFingerprint': state.installedFingerprint,
       'dismissedFingerprint': state.dismissedFingerprint,
+      'changelogVersion': state.changelogVersion,
+      'changelogDismissed': state.changelogDismissed,
     }));
   } catch (_) {}
 }
@@ -419,11 +443,25 @@ class _HomePageState extends State<HomePage>
 
   DateTime? _lastHeartbeatLog;
   String? _lastStageLogged;
+  String? _lastProgressSignature;
   void _startProgressPolling() {
     _progressTimer?.cancel();
     _progressTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
       final prog = RustBridge.progress();
-      if (mounted && prog != null) setState(() => convertProgress = prog);
+      if (mounted && prog != null) {
+        // Skip the whole-window rebuild when nothing the panel
+        // shows changed (stalled/idle polls); elapsed is shown
+        // in whole seconds, live bars in whole percent.
+        final sig = '${prog['stage']}|${prog['page']}|${prog['done']}|'
+            '${prog['pages_done']}|${((prog['fraction'] as num?) ?? 0).toStringAsFixed(3)}|'
+            '${((prog['elapsed_ms'] as num?) ?? 0) ~/ 1000}|'
+            '${((prog['live_cpu_pct'] as num?) ?? 0).round()}|'
+            '${((prog['live_gpu_pct'] as num?) ?? 0).round()}|${prog['stalled']}';
+        if (sig != _lastProgressSignature) {
+          _lastProgressSignature = sig;
+          setState(() => convertProgress = prog);
+        }
+      }
       if (prog != null && prog['active'] == true) {
         final stage = prog['stage']?.toString();
         final now = DateTime.now();
@@ -580,7 +618,34 @@ class _HomePageState extends State<HomePage>
   double updateProgress = 0;
   String? updateStage;
   String? updateManualPath;
+  String updateAssetUpdatedAt = '';
+  String updateReleaseBody = '';
+  String updateReleaseBodyTag = '';
+  // Verified download waiting for a safe moment to install.
+  String? _pendingInstallPath;
+  String _updateDeferReason = '';
+  // One-line updater summary for Settings > Diagnostics.
+  String _updateDiagLine = 'Updater: not checked yet.';
+  Timer? _updateCheckTimer;
+  Timer? _updateDeferTimer;
+  int _updateFailures = 0;
+  final Random _updateRandom = Random();
   UpdateState _updateState = UpdateState();
+
+  /// Work an automatic restart must never interrupt.
+  bool get _updateBusy =>
+      converting ||
+      batchRunning ||
+      _selfTestRunning ||
+      ollamaBusy ||
+      _capturing ||
+      reviewLoading;
+
+  bool get _changelogNoteVisible =>
+      _updateState.changelogVersion == appVersion &&
+      !_updateState.changelogDismissed &&
+      !updateDownloading &&
+      updateStage == null;
 
   late final TabController _tabs;
   // One RepaintBoundary per tab, wrapping that tab's full scrolling
@@ -658,7 +723,10 @@ class _HomePageState extends State<HomePage>
       // deciding.
       await _loadBatchQueue();
       _updateState = await loadUpdateState();
+      // Opening check now, then periodic checks while open
+      // (backoff + jitter on failure, see _scheduleNextCheck).
       _checkUpdates();
+      _scheduleNextCheck();
       // Ollama status on opening too, so Convert/Settings show
       // ready / not-ready without a manual check first.
       _checkOllama();
@@ -672,6 +740,8 @@ class _HomePageState extends State<HomePage>
 
   @override
   void dispose() {
+    _updateCheckTimer?.cancel();
+    _updateDeferTimer?.cancel();
     _unloadModel();
     WidgetsBinding.instance.removeObserver(this);
     _tabs.dispose();
@@ -699,9 +769,19 @@ class _HomePageState extends State<HomePage>
 
   // ---------------------------------------------------------- convert
 
-  void _appendLog(String line) {
-    if (!mounted) return;
-    setState(() => statusLog.add(line));
+  void _appendLog(String line) => _appendLogLines([line]);
+
+  /// Append many lines with one rebuild (the core can return
+  /// hundreds of log lines at once) and cap the list so an
+  /// overnight batch cannot grow it without bound.
+  void _appendLogLines(List<String> lines) {
+    if (!mounted || lines.isEmpty) return;
+    setState(() {
+      statusLog.addAll(lines);
+      if (statusLog.length > 500) {
+        statusLog.removeRange(0, statusLog.length - 500);
+      }
+    });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_logScroll.hasClients) {
         _logScroll.jumpTo(_logScroll.position.maxScrollExtent);
@@ -842,8 +922,8 @@ class _HomePageState extends State<HomePage>
       }
       final coreLog = result['log'];
       if (coreLog is List) {
+        _appendLogLines([for (final line in coreLog) line.toString()]);
         for (final line in coreLog) {
-          _appendLog(line.toString());
           diag.log('core: $line');
         }
       }
@@ -1271,8 +1351,13 @@ class _HomePageState extends State<HomePage>
 
   /// Fetch the latest release and this platform's exact asset.
   /// Throws a StateError with a user-readable message on failure.
-  Future<({String tag, Map<String, dynamic> asset, String expected})>
-      _fetchLatestRelease() async {
+  Future<
+      ({
+        String tag,
+        Map<String, dynamic> asset,
+        String expected,
+        String body
+      })> _fetchLatestRelease() async {
     final resp = await http.get(
       Uri.parse(
           'https://api.github.com/repos/shawnrodis/PaperTrail/releases/latest'),
@@ -1297,7 +1382,12 @@ class _HomePageState extends State<HomePage>
     if (asset == null || assetUrl.isEmpty) {
       throw StateError('update file $expected not found on the releases page');
     }
-    return (tag: tag, asset: asset, expected: expected);
+    return (
+      tag: tag,
+      asset: asset,
+      expected: expected,
+      body: (body['body'] as String?) ?? ''
+    );
   }
 
   void _recordLatestAsset(
@@ -1308,6 +1398,7 @@ class _HomePageState extends State<HomePage>
     updateAssetSize = (asset['size'] as int?) ?? 0;
     updateAssetDigest = (asset['digest'] as String?) ?? '';
     updateFingerprint = fingerprintFromAsset(asset);
+    updateAssetUpdatedAt = (asset['updated_at'] as String?) ?? '';
   }
 
   void _clearLatestAsset() {
@@ -1320,15 +1411,169 @@ class _HomePageState extends State<HomePage>
     updateIsPatch = false;
     updateManualPath = null;
     updateStage = null;
+    updateAssetUpdatedAt = '';
+    _updateDeferReason = '';
+  }
+
+  void _setUpdateDiag(String line) {
+    _updateDiagLine = 'Updater: $line';
+    diag.log('updater: $line');
+    diag.flush();
+  }
+
+  /// Periodic checks while open: normal cadence after success,
+  /// exponential backoff after failure, +/-10% jitter either
+  /// way (policy in lib/updater.dart, unit-tested).
+  void _scheduleNextCheck() {
+    _updateCheckTimer?.cancel();
+    final delay = nextCheckDelay(
+        consecutiveFailures: _updateFailures,
+        jitter01: _updateRandom.nextDouble());
+    _updateCheckTimer = Timer(delay, () {
+      if (mounted) _checkUpdates();
+    });
+  }
+
+  void _scheduleDeferRecheck() {
+    _updateDeferTimer?.cancel();
+    _updateDeferTimer =
+        Timer(const Duration(minutes: deferRecheckMinutes), () {
+      if (mounted) _maybeAutoInstall();
+    });
+  }
+
+  /// Best-effort fullscreen probe: an automatic restart must
+  /// not pop over a fullscreen game/video. Any probe failure
+  /// reads as not-fullscreen, so updates are never wedged by it.
+  Future<bool> _isFullscreen() async {
+    try {
+      if (Platform.isWindows) {
+        const script = r'''
+Add-Type @"
+using System; using System.Runtime.InteropServices;
+public class PTWin {
+ [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+ [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+ [DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr h, uint f);
+ [DllImport("user32.dll")] public static extern bool GetMonitorInfo(IntPtr m, ref MONITORINFO i);
+ [DllImport("user32.dll", CharSet=CharSet.Auto)] public static extern int GetClassName(IntPtr h, System.Text.StringBuilder s, int n);
+ [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L,T,R,B; }
+ [StructLayout(LayoutKind.Sequential)] public struct MONITORINFO { public int Size; public RECT Monitor; public RECT Work; public uint Flags; }
+}
+"@
+$h=[PTWin]::GetForegroundWindow(); if($h -eq [IntPtr]::Zero){'false';exit}
+$sb=New-Object System.Text.StringBuilder 64; [void][PTWin]::GetClassName($h,$sb,64)
+if($sb.ToString() -eq 'Progman' -or $sb.ToString() -eq 'WorkerW'){'false';exit}
+$r=New-Object PTWin+RECT; [void][PTWin]::GetWindowRect($h,[ref]$r)
+$m=[PTWin]::MonitorFromWindow($h,2); $i=New-Object PTWin+MONITORINFO
+$i.Size=[System.Runtime.InteropServices.Marshal]::SizeOf($i)
+[void][PTWin]::GetMonitorInfo($m,[ref]$i)
+if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -and $r.B -ge $i.Monitor.B){'true'}else{'false'}
+''';
+        final r = await Process.run(
+                'powershell', ['-NoProfile', '-Command', script])
+            .timeout(const Duration(seconds: 10));
+        return r.stdout.toString().trim() == 'true';
+      }
+      if (Platform.isMacOS) {
+        const script = 'tell application "System Events" to set frontApp '
+            'to first application process whose frontmost is true
+'
+            'if name of frontApp is "PaperTrail" then return "false"
+'
+            'tell application "Finder" to set db to bounds of window of desktop
+'
+            'tell application "System Events" to set wb to '
+            '(position of window 1 of frontApp) & (size of window 1 of frontApp)
+'
+            'if (item 3 of wb) >= (item 3 of db) and '
+            '(item 4 of wb) >= (item 4 of db) then return "true"
+'
+            'return "false"';
+        final r = await Process.run('osascript', ['-e', script])
+            .timeout(const Duration(seconds: 10));
+        return r.stdout.toString().trim() == 'true';
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  /// Automatic install at a safe moment, no press. Deferred
+  /// updates re-evaluate every few minutes against the cached
+  /// asset (no network) until the moment is safe; the periodic
+  /// check keeps the asset itself fresh.
+  Future<void> _maybeAutoInstall() async {
+    if (!mounted ||
+        updateTag == null ||
+        updateDownloading ||
+        updateStage != null ||
+        updateManualPath != null) {
+      return;
+    }
+    final decision = autoUpdateDecision(
+      manual: false,
+      dismissed: _updateBannerDismissed,
+      busy: _updateBusy,
+      fullscreen: await _isFullscreen(),
+      nowUtc: DateTime.now().toUtc(),
+      assetUpdatedAt: updateAssetUpdatedAt,
+    );
+    if (!mounted || updateTag == null) return;
+    if (decision.action == 'install') {
+      _setUpdateDiag('v$updateTag auto-installing (${decision.reason})');
+      final pendingPath = _pendingInstallPath;
+      if (pendingPath != null && await File(pendingPath).exists()) {
+        _pendingInstallPath = null;
+        setState(() {
+          _updateDeferReason = '';
+          updateDownloading = true;
+          updateProgress = 1;
+        });
+        try {
+          await _installDownloaded(File(pendingPath));
+        } catch (e) {
+          _setUpdateDiag('pending install failed: $e');
+          if (mounted) {
+            setState(() {
+              updateDownloading = false;
+              updateStatus = 'Update failed ($e) — try Update now again.';
+            });
+          }
+        }
+        return;
+      }
+      setState(() {
+        _updateDeferReason = '';
+        updateStatus =
+            'Update v$updateTag found — downloading and installing automatically…';
+      });
+      await _downloadAndInstallUpdate(manual: false);
+    } else if (decision.action == 'defer') {
+      if (_updateDeferReason != decision.reason) {
+        _setUpdateDiag('v$updateTag deferred: ${decision.reason}');
+      }
+      setState(() {
+        _updateDeferReason = decision.reason;
+        updateStatus = 'Update v$updateTag ready — ${decision.reason}. '
+            'Update now in Settings installs immediately.';
+      });
+      _scheduleDeferRecheck();
+    } else {
+      _setUpdateDiag('v$updateTag not auto-installing: ${decision.reason}');
+    }
   }
 
   Future<void> _checkUpdates() async {
     if (!mounted) return;
+    if (updateChecking || updateDownloading) {
+      _scheduleNextCheck();
+      return;
+    }
     setState(() {
       updateChecking = true;
       updateStatus = 'Checking…';
-      _clearLatestAsset();
     });
+    var available = false;
     try {
       final latest = await _fetchLatestRelease();
       final tag = latest.tag;
@@ -1352,47 +1597,63 @@ class _HomePageState extends State<HomePage>
         latestFingerprint: fingerprint,
       );
       // A dismissed patch still records the asset so Settings can
-      // offer Update now; only the banner stays quiet.
+      // offer Update now; only the banner/auto-install stays quiet.
       final dismissedPatch = updateVersionSame(tag, appVersion) &&
           _updateState.installedFingerprint.isNotEmpty &&
           fingerprint != _updateState.installedFingerprint &&
           fingerprint == _updateState.dismissedFingerprint;
-      diag.log('update check: latest v$tag, running v$appVersion, '
+      _updateFailures = 0;
+      _setUpdateDiag('checked ${DateTime.now().toIso8601String()}, '
+          'latest v$tag, running v$appVersion, '
           '${newer ? 'newer version available' : patched ? 'patched build available' : dismissedPatch ? 'patched build available (dismissed)' : 'up to date'}');
-      diag.flush();
       if (!mounted) return;
       setState(() {
+        // Keep the release notes for the changelog note/banner.
+        updateReleaseBody = latest.body;
+        updateReleaseBodyTag = tag;
         if (newer || patched || dismissedPatch) {
           _recordLatestAsset(tag, latest.asset, latest.expected);
           updateIsPatch = patched || dismissedPatch;
           updateStatus = updateIsPatch
               ? 'Patched build available — v$tag was rebuilt since you installed it.'
               : 'Update available: v$tag (you have v$appVersion).';
+          available = true;
         } else {
+          _clearLatestAsset();
           updateStatus = 'Up to date (v$appVersion).';
         }
       });
     } catch (e) {
       final msg = e is StateError ? e.message : '$e';
-      diag.log('update check failed: $msg');
-      diag.flush();
+      _updateFailures++;
+      _setUpdateDiag(
+          'check failed ($msg), failure #$_updateFailures, backing off');
       if (mounted) {
         setState(() => updateStatus = 'Could not check for updates ($msg).');
       }
     }
     if (mounted) setState(() => updateChecking = false);
+    _scheduleNextCheck();
+    // No press needed: install now, or defer to a safe moment.
+    if (available) await _maybeAutoInstall();
   }
 
   Future<void> _dismissUpdate() async {
     if (updateFingerprint.isEmpty) return;
-    diag.log('update dismissed: v$updateTag build $updateFingerprint');
-    diag.flush();
+    _updateDeferTimer?.cancel();
+    _setUpdateDiag('v$updateTag dismissed; auto-install off for this build');
     _updateState.dismissedFingerprint = updateFingerprint;
     await saveUpdateState(_updateState);
     if (!mounted) return;
     setState(() => updateStatus =
         'Dismissed — this exact build will not be offered again. '
         'Update now in Settings still works, and a newer or patched build will be offered.');
+  }
+
+  Future<void> _dismissChangelog() async {
+    _updateState.changelogDismissed = true;
+    await saveUpdateState(_updateState);
+    if (mounted) setState(() {});
   }
 
   // Reinstall / patch: download the latest release and install it
@@ -1420,6 +1681,8 @@ class _HomePageState extends State<HomePage>
       } else {
         if (!mounted) return;
         setState(() {
+          updateReleaseBody = latest.body;
+          updateReleaseBodyTag = tag;
           _recordLatestAsset(tag, latest.asset, latest.expected);
           updateIsPatch = updateVersionSame(tag, appVersion);
           updateStatus = updateVersionNewer(tag, appVersion)
@@ -1427,7 +1690,7 @@ class _HomePageState extends State<HomePage>
               : 'Reinstalling v$tag over this copy — downloading…';
         });
         setState(() => updateChecking = false);
-        await _downloadAndInstallUpdate();
+        await _downloadAndInstallUpdate(manual: true);
         return;
       }
     } catch (e) {
@@ -1441,36 +1704,89 @@ class _HomePageState extends State<HomePage>
     if (mounted) setState(() => updateChecking = false);
   }
 
-  Future<void> _downloadAndInstallUpdate() async {
+  /// Download, verify, and install the recorded asset. Manual
+  /// calls (Update now / Reinstall) bypass every deferral; the
+  /// automatic path reaches here only at a safe moment.
+  ///
+  /// The download streams to disk with an incremental SHA-256:
+  /// the installer is ~100 MB, and accumulating it in a
+  /// List<int> (the old flow) held the whole file in memory
+  /// several times over before writing it out.
+  Future<void> _downloadAndInstallUpdate({bool manual = false}) async {
+    if (updateDownloading) return;
+    if (manual && _pendingInstallPath != null) {
+      final pendingPath = _pendingInstallPath!;
+      _pendingInstallPath = null;
+      _updateDeferTimer?.cancel();
+      setState(() {
+        updateDownloading = true;
+        updateProgress = 1;
+        _updateDeferReason = '';
+      });
+      try {
+        await _installDownloaded(File(pendingPath));
+      } catch (e) {
+        _setUpdateDiag('pending install failed: $e');
+        if (mounted) {
+          setState(() {
+            updateDownloading = false;
+            updateStatus = 'Update failed ($e) — try Update now again.';
+          });
+        }
+      }
+      return;
+    }
     if (updateAssetUrl.isEmpty || updateAssetName.isEmpty) return;
+    _updateDeferTimer?.cancel();
     setState(() {
       updateDownloading = true;
       updateProgress = 0;
       updateStage = null;
       updateManualPath = null;
+      _updateDeferReason = '';
     });
+    final dest = File(p.join(Directory.systemTemp.path, updateAssetName));
+    final client = http.Client();
     try {
-      final req = await http.Client()
-          .send(http.Request('GET', Uri.parse(updateAssetUrl)));
+      final req =
+          await client.send(http.Request('GET', Uri.parse(updateAssetUrl)));
       if (req.statusCode != 200) throw StateError('HTTP ${req.statusCode}');
       final total = req.contentLength ?? updateAssetSize;
-      final chunks = <int>[];
-      var got = 0;
-      await for (final chunk in req.stream) {
-        chunks.addAll(chunk);
-        got += chunk.length;
-        if (total > 0 && mounted) {
-          setState(() => updateProgress = got / total);
-        }
-      }
-      // Verify before anything runs: exact size, Windows MZ header,
-      // and SHA-256 against the digest GitHub reported (when it
-      // reported one). A redirect/error page or truncated file
-      // must never be installed, and must never exit the app.
-      if (chunks.isEmpty) throw StateError('download was empty');
       if (updateAssetSize <= 0) {
         throw StateError('release reported no size — download it manually');
       }
+      final sink = dest.openWrite();
+      crypto.Digest? digest;
+      final hashSink = crypto.sha256
+          .startChunkedConversion(ChunkedConversionSink<crypto.Digest>.withCallback(
+              (digests) => digest = digests.single));
+      var got = 0;
+      var firstBytes = <int>[];
+      try {
+        await for (final chunk in req.stream) {
+          if (firstBytes.length < 2) {
+            firstBytes = [...firstBytes, ...chunk.take(2 - firstBytes.length)];
+          }
+          sink.add(chunk);
+          hashSink.add(chunk);
+          got += chunk.length;
+          if (total > 0 && mounted) {
+            final fraction = got / total;
+            if (progressShouldReport(updateProgress, fraction)) {
+              setState(() => updateProgress = fraction);
+            }
+          }
+        }
+      } finally {
+        hashSink.close();
+        await sink.close();
+      }
+      // Verify before anything runs: exact size, Windows MZ
+      // header, and SHA-256 against the digest GitHub reported.
+      // A redirect/error page or truncated file must never be
+      // installed, and must never exit the app. Missing digest
+      // fails closed (sha256Matches).
+      if (got == 0) throw StateError('download was empty');
       if (got != updateAssetSize) {
         throw StateError(
             'downloaded size $got does not match release size $updateAssetSize');
@@ -1479,36 +1795,67 @@ class _HomePageState extends State<HomePage>
         throw StateError('download truncated ($got of $total bytes)');
       }
       if (!Platform.isMacOS &&
-          !(chunks.length >= 2 && chunks[0] == 0x4D && chunks[1] == 0x5A)) {
+          !(firstBytes.length >= 2 &&
+              firstBytes[0] == 0x4D &&
+              firstBytes[1] == 0x5A)) {
         throw StateError('downloaded installer failed verification');
       }
-      final actualSha = crypto.sha256.convert(chunks).toString();
-      if (!sha256Matches(updateAssetDigest, actualSha)) {
+      if (!sha256Matches(updateAssetDigest, digest?.toString() ?? '')) {
         throw StateError('downloaded file failed SHA-256 verification');
       }
-      final dest = File(p.join(Directory.systemTemp.path, updateAssetName));
-      await dest.writeAsBytes(chunks);
-      diag.log('update download verified: $updateAssetName '
-          '($got bytes, SHA-256 ok), installing v$updateTag');
-      diag.flush();
+      _setUpdateDiag('download verified: $updateAssetName '
+          '($got bytes, SHA-256 ok), installing v$updateTag'
+          '${manual ? ' (manual)' : ' (automatic)'}');
       // Record what is about to be installed; the installer helper
       // promotes this pending marker only on success (see the
       // update-state comment above loadUpdateState).
-      try {
-        final pending = await _pendingMarkerFile();
-        final marker = await _installedMarkerFile();
-        if (await marker.exists()) await marker.delete();
-        await pending.writeAsString(updateFingerprint);
-      } catch (_) {}
-      if (Platform.isMacOS) {
-        await _installMacUpdate(dest);
-      } else {
-        await _installWindowsUpdate(dest);
+      if (!manual) {
+        // Work may have started during the download: re-check
+        // the safe moment before quitting to install. The
+        // verified file is kept, so the deferred install does
+        // not download again.
+        final decision = autoUpdateDecision(
+          manual: false,
+          dismissed: _updateBannerDismissed,
+          busy: _updateBusy,
+          fullscreen: await _isFullscreen(),
+          nowUtc: DateTime.now().toUtc(),
+          assetUpdatedAt: updateAssetUpdatedAt,
+        );
+        if (decision.action != 'install') {
+          _pendingInstallPath = dest.path;
+          _setUpdateDiag(
+              'v$updateTag downloaded, install deferred: ${decision.reason}');
+          if (mounted) {
+            setState(() {
+              updateDownloading = false;
+              _updateDeferReason = decision.reason;
+              updateStatus = 'Update v$updateTag downloaded — '
+                  '${decision.reason}. Update now in Settings '
+                  'installs immediately.';
+            });
+          }
+          _scheduleDeferRecheck();
+          return;
+        }
       }
+      await _installDownloaded(dest);
     } catch (e) {
       final msg = e is StateError ? e.message : '$e';
-      diag.log('update download/install failed: $msg');
-      diag.flush();
+      _setUpdateDiag('download/install failed: $msg');
+      // Never leave a partial/unverified installer behind
+      // (but keep a file the manual fallback is pointing at).
+      if (updateManualPath == null) {
+        try {
+          if (await dest.exists()) await dest.delete();
+        } catch (_) {}
+      }
+      if (!manual) {
+        // Automatic path retries on the backoff schedule; the
+        // manual buttons stay available immediately.
+        _updateFailures++;
+        _scheduleNextCheck();
+      }
       if (!mounted) return;
       setState(() {
         updateDownloading = false;
@@ -1516,6 +1863,25 @@ class _HomePageState extends State<HomePage>
         updateStatus =
             'Update failed ($msg) — check your connection and try Update now again, or use Reinstall / patch.';
       });
+    } finally {
+      client.close();
+    }
+  }
+
+  /// Hand a verified download to the platform installer,
+  /// recording the pending fingerprint marker first (promoted
+  /// only on success; see loadUpdateState).
+  Future<void> _installDownloaded(File dest) async {
+    try {
+      final pending = await _pendingMarkerFile();
+      final marker = await _installedMarkerFile();
+      if (await marker.exists()) await marker.delete();
+      await pending.writeAsString(updateFingerprint);
+    } catch (_) {}
+    if (Platform.isMacOS) {
+      await _installMacUpdate(dest);
+    } else {
+      await _installWindowsUpdate(dest);
     }
   }
 
@@ -2032,6 +2398,7 @@ class _HomePageState extends State<HomePage>
         // The opening update check reports here, above every tab —
         // otherwise nobody sees it (every app checks for updates
         // upon opening).
+        if (_changelogNoteVisible) _buildChangelogNote(),
         if (_updateBannerVisible) _buildUpdateBanner(),
         Expanded(
           child: TabBarView(controller: _tabs, children: [
@@ -2041,6 +2408,46 @@ class _HomePageState extends State<HomePage>
           ]),
         ),
       ]),
+    );
+  }
+
+  /// Dismissible note after a self-update lands, with the
+  /// release-notes excerpt fetched by the opening check.
+  Widget _buildChangelogNote() {
+    final excerpt = updateReleaseBodyTag == appVersion
+        ? changelogExcerpt(updateReleaseBody)
+        : '';
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 860),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
+          child: Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(children: [
+                    Expanded(
+                      child: Text('Updated to v$appVersion',
+                          style: const TextStyle(
+                              fontWeight: FontWeight.bold)),
+                    ),
+                    TextButton(
+                        onPressed: _dismissChangelog,
+                        child: const Text('Dismiss')),
+                  ]),
+                  if (excerpt.isNotEmpty) ...[
+                    const SizedBox(height: 6),
+                    Text(excerpt),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 
@@ -2071,7 +2478,7 @@ class _HomePageState extends State<HomePage>
                     ),
                     if (!updateDownloading && updateStage == null) ...[
                       ElevatedButton(
-                          onPressed: _downloadAndInstallUpdate,
+                          onPressed: () => _downloadAndInstallUpdate(manual: true),
                           child: const Text('Update now')),
                       const SizedBox(width: 8),
                       TextButton(
@@ -2079,6 +2486,19 @@ class _HomePageState extends State<HomePage>
                           child: const Text('Dismiss')),
                     ],
                   ]),
+                  if (_updateDeferReason.isNotEmpty &&
+                      !updateDownloading) ...[
+                    const SizedBox(height: 6),
+                    Text('Will install automatically — '
+                        '$_updateDeferReason. Update now installs '
+                        'immediately.'),
+                  ],
+                  if (updateReleaseBody.isNotEmpty &&
+                      !updateDownloading) ...[
+                    const SizedBox(height: 6),
+                    Text(changelogExcerpt(updateReleaseBody,
+                        maxChars: 300)),
+                  ],
                   if (updateDownloading) ...[
                     const SizedBox(height: 8),
                     LinearProgressIndicator(value: updateProgress),
@@ -2416,9 +2836,7 @@ class _HomePageState extends State<HomePage>
       );
       final log = result['log'];
       if (log is List) {
-        for (final line in log) {
-          _appendLog(line.toString());
-        }
+        _appendLogLines([for (final line in log) line.toString()]);
       }
       if (result['ok'] == true) {
         _appendLog('Page ${reviewPage + 1} re-run done'
@@ -3482,8 +3900,14 @@ class _HomePageState extends State<HomePage>
         ]),
         Text(
             "You're running v$appVersion. The app checks GitHub for "
-            'updates each time it opens — that check is its only '
-            'network call besides local Ollama; no files or document '
+            'updates when it opens and periodically while open, then '
+            'downloads, verifies, installs, and relaunches '
+            'automatically — waiting for a safe moment (not while '
+            'converting, not over a fullscreen app, not during work '
+            'hours Tue-Sat 12:30-21:00 ET, and an hour after the '
+            'release asset appears). Update now and Reinstall / '
+            'patch bypass the wait. That check is its only network '
+            'call besides local Ollama; no files or document '
             'contents are uploaded. '
             '${Platform.isMacOS ? 'Update now downloads the disk image in-app (verified by name, size and SHA-256), swaps the app bundle in place, and relaunches. If anything fails, the old version is restored and the downloaded disk image is offered for manual install.' : 'Update now downloads the installer in-app (verified by name, size and SHA-256), installs silently over this copy, and relaunches.'}'),
         const Text(
@@ -3497,7 +3921,7 @@ class _HomePageState extends State<HomePage>
               child: ElevatedButton(
                 onPressed: (updateDownloading || updateStage != null)
                     ? null
-                    : _downloadAndInstallUpdate,
+                    : () => _downloadAndInstallUpdate(manual: true),
                 child: const Text('Update now'),
               ),
             ),
@@ -3557,6 +3981,7 @@ class _HomePageState extends State<HomePage>
             label: const Text('Open log'),
           ),
         ]),
+        Text(_updateDiagLine),
         if (_diagStatus.isNotEmpty) Text(_diagStatus),
       ]),
       _sectionCard('Screenshots', Icons.photo_camera_outlined, [
@@ -3617,8 +4042,8 @@ class _HomePageState extends State<HomePage>
         const Text(
             'Everything runs on this machine. The only network '
             'calls are to your local Ollama and the GitHub update '
-            'check on opening; no files or document contents are '
-            'uploaded.'),
+            'check (on opening and periodically while open); no '
+            'files or document contents are uploaded.'),
       ]),
       _sectionCard('Donations', Icons.favorite_border, [
         const Text(

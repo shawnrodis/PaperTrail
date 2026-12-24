@@ -108,4 +108,4 @@ jobs:
           name: papertrail-windows
           path: |
             PaperTrail-Windows.zip
-            installer/PaperTrail-Setup-v0.1.0.exe
+            installer/PaperTrail-Setup-v0.2.0.exe
