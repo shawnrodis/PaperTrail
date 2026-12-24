@@ -318,9 +318,9 @@ String windowsUpdateBatScript({
 // Fleet standard: check on opening and periodically while open,
 // then download / verify / install / restart with no press.
 // The restart is deferred to a safe moment: not while the app is
-// busy (converting, batch, self-test, model setup), not over a
-// fullscreen app, and not during work hours (Tue-Sat
-// 12:30-21:00 America/New_York). There is no staged-rollout
+// busy (converting, batch, self-test, model setup) and not over
+// a fullscreen app. No schedule/calendar deferral of any kind.
+// There is no staged-rollout
 // delay: an update downloads and verifies in the background as
 // soon as it is found -- including while a fullscreen app is in
 // front, paced to a low rate (see [backgroundPacingDelay]) so a
@@ -332,7 +332,7 @@ String windowsUpdateBatScript({
 // only its automatic install. All of this is pure so the policy
 // is unit-tested without Flutter or the network.
 
-/// Re-check a deferred restart this often (busy/quiet/fullscreen).
+/// Re-check a deferred restart this often (busy/fullscreen).
 const int deferRecheckMinutes = 5;
 
 /// Next periodic check: ~10 min after success (fleet cadence),
@@ -376,52 +376,20 @@ Duration? rateLimitDelay({
 String machineRole(String hostname) =>
     hostname.toUpperCase().contains('SERVER') ? 'server' : 'client';
 
-int _nthSundayDay(int year, int month, int n) {
-  final firstWeekday = DateTime.utc(year, month, 1).weekday; // Mon=1..Sun=7
-  final firstSunday = 1 + (7 - firstWeekday) % 7;
-  return firstSunday + 7 * (n - 1);
-}
-
-/// America/New_York UTC offset (hours) at [utc]: EDT (-4) from
-/// the second Sunday of March 07:00 UTC to the first Sunday of
-/// November 06:00 UTC, EST (-5) otherwise. Computed directly so
-/// no timezone database/package is needed.
-int easternOffsetHours(DateTime utc) {
-  final u = utc.toUtc();
-  final dstStart = DateTime.utc(u.year, 3, _nthSundayDay(u.year, 3, 2), 7);
-  final dstEnd = DateTime.utc(u.year, 11, _nthSundayDay(u.year, 11, 1), 6);
-  return (u.isAfter(dstStart) && u.isBefore(dstEnd)) ? -4 : -5;
-}
-
-/// Work hours when an automatic restart would be disruptive:
-/// Tuesday-Saturday 12:30-21:00 America/New_York.
-bool inQuietWorkHours(DateTime utc) {
-  final et = utc.toUtc().add(Duration(hours: easternOffsetHours(utc)));
-  if (et.weekday < DateTime.tuesday || et.weekday > DateTime.saturday) {
-    return false;
-  }
-  final minutes = et.hour * 60 + et.minute;
-  return minutes >= 12 * 60 + 30 && minutes < 21 * 60;
-}
-
 /// Decide whether an available update may auto-install now.
 /// Returns (action, reason): action is 'install' or 'defer';
 /// reason is a short human string for the status line and
-/// diagnostics log. Manual installs bypass fullscreen/quiet
+/// diagnostics log. Manual installs bypass fullscreen
 /// (the caller still defers manual installs while busy).
 ({String action, String reason}) autoUpdateDecision({
   required bool manual,
   required bool busy,
   required bool fullscreen,
-  required DateTime nowUtc,
 }) {
   if (manual) return (action: 'install', reason: 'manual');
   if (busy) return (action: 'defer', reason: 'waiting until work finishes');
   if (fullscreen) {
     return (action: 'defer', reason: 'waiting until fullscreen ends');
-  }
-  if (inQuietWorkHours(nowUtc)) {
-    return (action: 'defer', reason: 'waiting until after work hours');
   }
   return (action: 'install', reason: 'safe moment');
 }

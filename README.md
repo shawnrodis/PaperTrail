@@ -12,6 +12,13 @@ and photo crops — instead of a blurry page scan. Windows and Mac.
 
 ## What's new in v0.2.0
 
+Patched (2026-12-24): updates no longer wait out work
+hours — that restart deferral is removed entirely; an update
+installs and restarts as soon as it is found, deferring only
+while converting or over a fullscreen app. No schedule or
+calendar has any impact on the app. Same v0.2.0, rebuilt in
+place; the in-app update check offers it as a patched build.
+
 Patched (2026-12-24): smaller downloads — the Windows
 installer now uses solid LZMA compression and the Mac DMG
 uses ULMO (LZFSE) instead of zlib. Same v0.2.0, rebuilt in
@@ -37,8 +44,7 @@ patched build.
   download runs silently in the background at a reduced rate,
   even over a fullscreen game — no prompts, no focus steal;
   only the restart waits for a safe moment: not while
-  converting, not over a fullscreen app, and not during work
-  hours (Tue-Sat 12:30-21:00 ET). The verified installer is
+  converting and not over a fullscreen app. The verified installer is
   staged and swapped in at that moment. **Check for updates** /
   **Update now** / **Reinstall / patch** in Settings bypass the
   wait (busy work still defers), and a short changelog note

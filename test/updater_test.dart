@@ -141,59 +141,32 @@ void main() {
     });
   });
 
-  group('quiet work hours (Tue-Sat 12:30-21:00 ET)', () {
-    test('EST and EDT, boundaries, days off', () {
-      // Thu 2026-12-24 18:00 UTC = 13:00 EST: quiet.
-      expect(inQuietWorkHours(DateTime.utc(2026, 12, 24, 18)), isTrue);
-      // Thu 17:29 UTC = 12:29 EST: not yet.
-      expect(inQuietWorkHours(DateTime.utc(2026, 12, 24, 17, 29)), isFalse);
-      // Thu 2027-01-01 02:00 UTC = Dec 31 21:00 EST: over.
-      expect(inQuietWorkHours(DateTime.utc(2027, 1, 1, 2)), isFalse);
-      // Sun 2026-12-27 18:00 UTC: day off.
-      expect(inQuietWorkHours(DateTime.utc(2026, 12, 27, 18)), isFalse);
-      // Mon 2026-12-28 18:00 UTC: day off.
-      expect(inQuietWorkHours(DateTime.utc(2026, 12, 28, 18)), isFalse);
-      // Tue 2026-07-07 17:00 UTC = 13:00 EDT: quiet.
-      expect(inQuietWorkHours(DateTime.utc(2026, 7, 7, 17)), isTrue);
-      expect(easternOffsetHours(DateTime.utc(2026, 7, 7)), -4);
-      expect(easternOffsetHours(DateTime.utc(2026, 12, 24)), -5);
-    });
-  });
-
   group('auto decision (no staged-rollout delay)', () {
-    // Sunday 2026-12-27 18:00 UTC: outside quiet hours.
-    final now = DateTime.utc(2026, 12, 27, 18);
-
     test('safe moment installs with no press, as soon as found', () {
       final d = autoUpdateDecision(
           manual: false,
           busy: false,
-          fullscreen: false,
-          nowUtc: now);
+          fullscreen: false);
       expect(d.action, 'install');
     });
 
-    test('only busy, fullscreen, quiet defer the restart', () {
-      String action({bool busy = false, bool fs = false, DateTime? at}) =>
+    test('only busy and fullscreen defer the restart', () {
+      String action({bool busy = false, bool fs = false}) =>
           autoUpdateDecision(
                   manual: false,
                   busy: busy,
-                  fullscreen: fs,
-                  nowUtc: at ?? now)
+                  fullscreen: fs)
               .action;
       expect(action(busy: true), 'defer');
       expect(action(fs: true), 'defer');
-      // Thu work hours.
-      expect(action(at: DateTime.utc(2026, 12, 24, 18)), 'defer');
       expect(action(), 'install');
     });
 
-    test('manual bypasses fullscreen and quiet', () {
+    test('manual bypasses fullscreen', () {
       final d = autoUpdateDecision(
           manual: true,
           busy: false,
-          fullscreen: true,
-          nowUtc: DateTime.utc(2026, 12, 24, 18));
+          fullscreen: true);
       expect(d.action, 'install');
     });
 

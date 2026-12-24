@@ -21,8 +21,8 @@
 //    swap with rollback on macOS; no dismissal blocks an update,
 //    only the changelog note is dismissible). The restart waits for a safe
 //    moment: not while converting/batch/self-test/model setup is
-//    running, not over a fullscreen app, and not during work
-//    hours (Tue-Sat 12:30-21:00 ET). No staged-rollout delay:
+//    running and not over a fullscreen app. No schedule/calendar
+//    deferral, no staged-rollout delay:
 //    the download/verify runs silently in the background as soon
 //    as an update is found (paced low-I/O, no window raise or
 //    prompt over a fullscreen game); only the restart waits,
@@ -1518,7 +1518,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
   /// Automatic update, no press. Busy work holds everything;
   /// otherwise the download/verify runs
   /// right away in the background -- including over a
-  /// fullscreen game or during work hours, paced low-I/O with
+  /// fullscreen game, paced low-I/O with
   /// no window raise or prompt -- and only the restart waits
   /// for a safe moment, swapping the staged verified installer
   /// in then. A deferred restart re-evaluates every few minutes
@@ -1533,8 +1533,8 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
       return;
     }
     // A manual install deferred by busy work keeps its bypass:
-    // once work finishes it installs immediately, quiet/fullscreen
-    // gates notwithstanding. A periodic check must not lose it.
+    // once work finishes it installs immediately, the fullscreen
+    // gate notwithstanding. A periodic check must not lose it.
     if (_manualInstallPending) {
       if (_updateBusy) {
         _scheduleDeferRecheck();
@@ -1548,7 +1548,6 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
       manual: false,
       busy: _updateBusy,
       fullscreen: await _isFullscreen(),
-      nowUtc: DateTime.now().toUtc(),
     );
     if (!mounted || updateTag == null) return;
     final pendingPath = _pendingInstallPath;
@@ -1596,7 +1595,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
       return;
     }
     // Deferred restart. Busy work also holds the download; a
-    // fullscreen app or work hours do not -- download/verify
+    // fullscreen app does not -- download/verify
     // silently in the background now (the post-download check
     // in _downloadAndInstallUpdate stages the verified file and
     // defers the restart), unless it is already staged.
@@ -1797,7 +1796,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
 
   /// Download, verify, and install the recorded asset. Manual
   /// calls (Check / Update now / Reinstall) bypass the
-  /// fullscreen/quiet deferrals; busy work defers even manual
+  /// fullscreen deferral; busy work defers even manual
   /// installs (keeping the bypass) so a conversion is never
   /// quit mid-run. The automatic path reaches here only at a
   /// safe moment or to stage the download in the background.
@@ -4031,9 +4030,8 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
             'automatically. The download runs silently in the '
             'background at a reduced rate, even over a fullscreen '
             'game — no prompts, no focus steal; only the restart '
-            'waits for a safe moment (not while converting, not '
-            'over a fullscreen app, not during work hours '
-            'Tue-Sat 12:30-21:00 ET). Update now and Reinstall / '
+            'waits for a safe moment (not while converting and not '
+            'over a fullscreen app). Update now and Reinstall / '
             'patch bypass the wait. That check is its only network '
             'call besides local Ollama; no files or document '
             'contents are uploaded. '
