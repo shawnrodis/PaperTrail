@@ -624,13 +624,24 @@ fn bbox_coords(v: &serde_json::Value) -> Option<[f32; 4]> {
     ])
 }
 
+/// Raw bbox coords as page fractions: the model is asked for
+/// 0-1000 integers and usually obliges, but sometimes replies
+/// in 0-1 fractions. Mirror normalize_coords: values past 2
+/// are thousandths.
+fn frac_coords(c: [f32; 4]) -> [f32; 4] {
+    c.map(|n| if n.abs() > 2.0 { n / 1000.0 } else { n })
+}
+
 fn scale_bbox_value(v: &serde_json::Value, xs: f32, ys: f32)
     -> serde_json::Value
 {
     if xs == 1.0 && ys == 1.0 { return v.clone(); }
     match bbox_coords(v) {
-        Some(c) if c.iter().all(|n| n.abs() <= 2.0) => serde_json::json!([
-            c[0] * xs, c[1] * ys, c[2] * xs, c[3] * ys]),
+        Some(c) => {
+            let c = frac_coords(c);
+            serde_json::json!([
+                c[0] * xs, c[1] * ys, c[2] * xs, c[3] * ys])
+        }
         _ => v.clone(),
     }
 }
@@ -653,22 +664,35 @@ pub fn parse_layout_aspect(content: &str, aspect: Option<f32>) -> Result<PageLay
     // ink-snap then aligns by sequence from sane priors.
     let (mut x_scale, mut y_scale) = (1.0f32, 1.0f32);
     if aspect.is_some_and(|a| a < 0.6) && raw.blocks.len() >= 8 {
+        // Coords arrive as 0-1000 integers in production; the
+        // first version of this check filtered to fractions
+        // only, so it never fired on a real reply (bundle
+        // b2411507: bottom lines still dropped, no warning).
         let coords: Vec<[f32; 4]> = raw.blocks.iter()
             .filter_map(|rb| bbox_coords(&rb.bbox))
-            .filter(|c| c.iter().all(|v| v.abs() <= 2.0))
+            .map(frac_coords)
+            .filter(|c| c.iter().all(|v| v.is_finite()))
             .collect();
         if coords.len() >= 8 {
-            let max_x1 = coords.iter().map(|c| c[0].max(c[2]))
-                .fold(0.0f32, f32::max);
             let max_y1 = coords.iter().map(|c| c[1].max(c[3]))
                 .fold(0.0f32, f32::max);
             let off_bottom = coords.iter()
                 .filter(|c| c[1].min(c[3]) >= 1.0).count();
-            if (0.2..0.55).contains(&max_x1) {
-                x_scale = 1.0 / max_x1;
-            }
             if max_y1 > 1.15 && off_bottom >= 3 {
                 y_scale = 1.0 / max_y1;
+                // X compression: judge by the 90th percentile
+                // right edge, not the max — one full-width
+                // section bar at x1~1.0 hid the compression
+                // of every text line (x1<=0.46) in b2411507.
+                let mut x1s: Vec<f32> = coords.iter()
+                    .map(|c| c[0].max(c[2])).collect();
+                x1s.sort_by(|a, b| a.partial_cmp(b)
+                    .unwrap_or(std::cmp::Ordering::Equal));
+                let p90 = x1s[((x1s.len() as f32 * 0.9) as usize)
+                    .min(x1s.len() - 1)];
+                if (0.2..0.7).contains(&p90) {
+                    x_scale = 0.95 / p90;
+                }
             }
         }
     }
@@ -1338,6 +1362,29 @@ mod tests {
         // a genuinely left-column layout with off-page junk.
         let l2 = parse_layout_aspect(&json, Some(0.77)).unwrap();
         assert!(l2.blocks.len() < 10);
+
+        // Production replies use 0-1000 integers, and one
+        // full-width section bar must not hide the x
+        // compression of the text lines (bundle b2411507:
+        // rescale never fired, bottom lines dropped).
+        let mut blocks = String::new();
+        for i in 0..10 {
+            let y = 100 + i * 150;
+            blocks.push_str(&format!(
+                r#"{{"kind":"text","bbox":[16,{y},462,{}],"text":"line {i}"}},"#,
+                y + 20));
+        }
+        blocks.push_str(
+            r#"{"kind":"section_bar","bbox":[0,1231,1008,1281],"text":"bar"},"#);
+        let json = format!(r#"{{"blocks":[{}]}}"#,
+            blocks.trim_end_matches(','));
+        let l = parse_layout_aspect(&json, Some(0.325)).unwrap();
+        assert_eq!(l.blocks.len(), 11,
+            "bottom lines kept: {:?}", l.warnings);
+        assert!(l.warnings.iter()
+            .any(|w| w.contains("narrow-page coordinate rescale")),
+            "{:?}", l.warnings);
+        assert!(l.blocks.iter().all(|b| b.bbox.y1 <= 1.0));
     }
 
     #[test]
