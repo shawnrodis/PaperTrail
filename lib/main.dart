@@ -21,8 +21,8 @@
 //    swap with rollback on macOS; no dismissal blocks an update,
 //    only the changelog note is dismissible). The restart waits for a safe
 //    moment: not while converting/batch/self-test/model setup is
-//    running and not over a fullscreen app. No schedule/calendar
-//    deferral, no staged-rollout delay:
+//    running and not over a fullscreen app. No staged-rollout
+//    delay:
 //    the download/verify runs silently in the background as soon
 //    as an update is found (paced low-I/O, no window raise or
 //    prompt over a fullscreen game); only the restart waits,

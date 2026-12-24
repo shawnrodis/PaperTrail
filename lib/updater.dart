@@ -319,8 +319,7 @@ String windowsUpdateBatScript({
 // then download / verify / install / restart with no press.
 // The restart is deferred to a safe moment: not while the app is
 // busy (converting, batch, self-test, model setup) and not over
-// a fullscreen app. No schedule/calendar deferral of any kind.
-// There is no staged-rollout
+// a fullscreen app. There is no staged-rollout
 // delay: an update downloads and verifies in the background as
 // soon as it is found -- including while a fullscreen app is in
 // front, paced to a low rate (see [backgroundPacingDelay]) so a

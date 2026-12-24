@@ -12,11 +12,9 @@ and photo crops — instead of a blurry page scan. Windows and Mac.
 
 ## What's new in v0.2.0
 
-Patched (2026-12-24): updates no longer wait out work
-hours — that restart deferral is removed entirely; an update
+Patched (2026-12-24): update timing simplified — an update
 installs and restarts as soon as it is found, deferring only
-while converting or over a fullscreen app. No schedule or
-calendar has any impact on the app. Same v0.2.0, rebuilt in
+while converting or over a fullscreen app. Same v0.2.0, rebuilt in
 place; the in-app update check offers it as a patched build.
 
 Patched (2026-12-24): smaller downloads — the Windows
