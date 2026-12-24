@@ -3666,13 +3666,25 @@ impl PageDefects {
             why.push(format!("{:.0}% of native text duplicated",
                 self.duplicate_char_frac * 100.0));
         }
-        if self.unclaimed_ink_frac > 0.15 {
+        if self.unclaimed_ink_frac > 0.08 {
             why.push(format!("{:.0}% of text ink untranscribed",
                 self.unclaimed_ink_frac * 100.0));
         }
         if self.missing_line_frac > 0.18 {
             why.push(format!("{:.0}% of printed lines missing",
                 self.missing_line_frac * 100.0));
+        }
+        // One isolated untranscribed line (caption, footer,
+        // slogan, amount-due box lines) is a small fraction
+        // of page ink, so fraction triggers missed it and it
+        // stayed image-only (seed 99081: manual caption +
+        // footer, warranty slogan, utility amount box).
+        let isolated_line = self.coverage_regions.iter()
+            .chain(self.unclaimed_regions.iter())
+            .any(|r| r.height() <= 0.07 && r.width() >= 0.15
+                && r.area() >= 0.003);
+        if isolated_line {
+            why.push("isolated untranscribed line(s) image-only".into());
         }
         if self.overlap_pairs >= 8 {
             why.push(format!("{} colliding text blocks", self.overlap_pairs));
@@ -3775,11 +3787,27 @@ pub fn assess_page(layout: &PageLayout, img: &RgbImage,
          missing_line_frac, text_region) = {
         let artwork: Vec<BBox> = probe.blocks.iter()
             .filter(|b| (matches!(b.kind, BlockKind::Diagram
-                | BlockKind::Image | BlockKind::Qr | BlockKind::Box
+                | BlockKind::Image | BlockKind::Qr
                 | BlockKind::Rule | BlockKind::SectionBar
                 | BlockKind::Badge) && !b.from_coverage)
                 || (b.from_coverage && artwork_like(&b.bbox)))
             .map(|b| b.bbox).collect();
+        // A box's border is artwork; its interior is not —
+        // amount-due text inside a stroked box was excluded
+        // from unclaimed ink and stayed image-only
+        // (seed 99081 utility-bill).
+        let box_rings: Vec<BBox> = probe.blocks.iter()
+            .filter(|b| b.kind == BlockKind::Box)
+            .map(|b| b.bbox).collect();
+        let is_artwork = |x: f32, y: f32| -> bool {
+            artwork.iter().any(|b| x >= b.x0 && x <= b.x1
+                && y >= b.y0 && y <= b.y1)
+            || box_rings.iter().any(|b| {
+                x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1
+                && (x - b.x0 < 0.01 || b.x1 - x < 0.01
+                    || y - b.y0 < 0.01 || b.y1 - y < 0.01)
+            })
+        };
         let native: Vec<BBox> = probe.blocks.iter()
             .filter(|b| matches!(b.kind, BlockKind::Text
                 | BlockKind::Table) && !b.text.trim().is_empty()
@@ -3805,7 +3833,7 @@ pub fn assess_page(layout: &PageLayout, img: &RgbImage,
                 if is_ink_any(img.get_pixel(x, y).0) {
                     let (fx, fy) = (x as f32 / iw as f32,
                                     y as f32 / ih as f32);
-                    if !inside(&artwork, fx, fy) {
+                    if !is_artwork(fx, fy) {
                         denom += 1;
                         if !inside(&native, fx, fy) {
                             unclaimed += 1;
@@ -3857,7 +3885,7 @@ pub fn assess_page(layout: &PageLayout, img: &RgbImage,
                     if is_ink_any(img.get_pixel(x, y).0) {
                         let (fx, fy) = (x as f32 / iw as f32,
                                         y as f32 / ih as f32);
-                        if !inside(&artwork, fx, fy) {
+                        if !is_artwork(fx, fy) {
                             let bin = ((y / step) as usize).min(h_bins - 1);
                             rows[bin] += 1;
                             row_x0[bin] = row_x0[bin].min(fx);
@@ -4001,6 +4029,19 @@ pub fn merge_column_strips(original: &PageLayout,
             if !kept_any { out.blocks.extend(strip); }
         }
     }
+    // Full-width original text (footer slogan spanning the
+    // columns) belongs to no single strip; replacing text
+    // per column dropped it (seed 99081 warranty slogan).
+    let strip_tokens: Vec<String> = out.blocks.iter()
+        .flat_map(|b| word_tokens(&b.text)).collect();
+    for b in &original.blocks {
+        if matches!(b.kind, BlockKind::Text | BlockKind::SectionBar)
+            && b.bbox.width() > 0.55 && !b.text.trim().is_empty()
+            && token_containment(&word_tokens(&b.text),
+                                 &strip_tokens) < 0.85 {
+            out.blocks.push(b.clone());
+        }
+    }
     out
 }
 
@@ -4069,9 +4110,9 @@ mod snap_tests {
         // EONJOE-shaped page: 1200x800 (596x397pt), two cards,
         // green bars, bordered boxes, seal, right-column text
         // lines at real pitch; model layout on an invented grid.
-        let mut img = RgbImage::from_pixel(1200, 800, Rgb([255, 255, 255]));
+        let mut img = RgbImage::from_pixel(1200, 800, image::Rgb([255, 255, 255]));
         let green = Rgb([140, 200, 60]);
-        let black = Rgb([0, 0, 0]);
+        let black = image::Rgb([0, 0, 0]);
         let rect = |img: &mut RgbImage, x0: u32, y0: u32, x1: u32, y1: u32, c: Rgb<u8>| {
             for y in y0..y1 { for x in x0..x1 { img.put_pixel(x, y, c); } }
         };
@@ -4133,9 +4174,9 @@ mod snap_tests {
         // called flat bars, no panel box/table at all, fridge
         // seal snapped to a sliver, invented text grid with
         // wrong colours, heart off-page, one line omitted.
-        let mut img = RgbImage::from_pixel(1200, 800, Rgb([255, 255, 255]));
+        let mut img = RgbImage::from_pixel(1200, 800, image::Rgb([255, 255, 255]));
         let green = Rgb([140, 190, 60]);
-        let black = Rgb([0, 0, 0]);
+        let black = image::Rgb([0, 0, 0]);
         let red = Rgb([220, 60, 50]);
         let pink = Rgb([240, 150, 190]);
         let rect = |img: &mut RgbImage, x0: u32, y0: u32, x1: u32, y1: u32, c: Rgb<u8>| {
@@ -4244,9 +4285,9 @@ mod snap_tests {
         // Synthetic bundle-shaped page: green panels, caption
         // under a seal, bullet + red heading, prose lines,
         // pink heart artwork, huge wrong diagram, phantom rule.
-        let mut img = RgbImage::from_pixel(1200, 800, Rgb([255, 255, 255]));
+        let mut img = RgbImage::from_pixel(1200, 800, image::Rgb([255, 255, 255]));
         let green = Rgb([140, 200, 60]);
-        let black = Rgb([0, 0, 0]);
+        let black = image::Rgb([0, 0, 0]);
         let red = Rgb([220, 60, 50]);
         let pink = Rgb([240, 150, 190]);
         let rect = |img: &mut RgbImage, x0: u32, y0: u32, x1: u32, y1: u32, c: Rgb<u8>| {
@@ -4961,6 +5002,64 @@ mod snap_real {
         assert!(d.needs_recovery().is_some());
         assert!(d.text_region.is_some(),
             "recovery region fallback named: {d:?}");
+    }
+
+    #[test]
+    fn assess_isolated_footer_and_box_interior_trigger() {
+        // Seed 99081 shapes: body transcribed, footer slogan
+        // + amount-due text inside a stroked box omitted.
+        // Fractions stayed under old triggers; box interior
+        // was excluded as artwork entirely.
+        let mut img = RgbImage::from_pixel(1000, 1300, image::Rgb([255, 255, 255]));
+        let line = |img: &mut RgbImage, x0: u32, x1: u32, y: u32| {
+            for yy in y..y + 14 {
+                let mut x = x0;
+                while x < x1 {
+                    for xx in x..(x + 34).min(x1) {
+                        img.put_pixel(xx, yy, image::Rgb([0, 0, 0]));
+                    }
+                    x += 46;
+                }
+            }
+        };
+        for i in 0..10 { line(&mut img, 90, 560, 100 + i * 34); }
+        // Amount box border + interior lines.
+        for x in 600..940 { for y in [100, 101, 238, 239] {
+            img.put_pixel(x, y, image::Rgb([0, 0, 0])); } }
+        for y in 100..240 { for x in [600, 601, 938, 939] {
+            img.put_pixel(x, y, image::Rgb([0, 0, 0])); } }
+        for i in 0..3 { line(&mut img, 630, 910, 125 + i * 34); }
+        line(&mut img, 90, 910, 1180); // footer slogan
+        let l = parse_layout(r##"{"blocks":[
+          {"kind":"text","bbox":[80,60,580,400],"text":"transcribed body text covering the printed lines of this page fully and completely here","font_size_pt":12},
+          {"kind":"box","bbox":[600,75,940,185],"stroke":"#123a6d"}
+        ]}"##).unwrap();
+        let d = assess_page(&l, &img, 612.0, 792.0);
+        assert!(d.unclaimed_ink_frac > 0.05,
+            "box interior + footer unclaimed: {d:?}");
+        assert!(d.needs_recovery().is_some(),
+            "isolated lines trigger recovery: {d:?}");
+    }
+
+    #[test]
+    fn merge_column_strips_keeps_full_width_footer() {
+        let orig = parse_layout(r##"{"blocks":[
+          {"kind":"text","bbox":[30,730,970,780],"text":"WE HAVE SOLUTIONS TO HELP YOU SLEEP BETTER"}
+        ]}"##).unwrap();
+        let cols = vec![
+            BBox { x0: 0.0, y0: 0.0, x1: 0.33, y1: 1.0 },
+            BBox { x0: 0.34, y0: 0.0, x1: 0.66, y1: 1.0 },
+            BBox { x0: 0.67, y0: 0.0, x1: 1.0, y1: 1.0 },
+        ];
+        let strip = |t: &str| parse_layout(&format!(
+            r##"{{"blocks":[{{"kind":"text","bbox":[40,150,300,600],"text":"{t}"}}]}}"##))
+            .unwrap().blocks;
+        let long = "column body text with enough words to pass the strip threshold and keep going with more words here today ".repeat(3);
+        let merged = merge_column_strips(&orig, &cols,
+            vec![strip(&long), strip(&long), strip(&long)]);
+        assert!(merged.blocks.iter()
+            .any(|b| b.text.contains("SLEEP BETTER")),
+            "full-width footer survives column merge");
     }
 
     #[test]

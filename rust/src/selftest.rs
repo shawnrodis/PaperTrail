@@ -368,6 +368,13 @@ fn coverage_and_duplicates(truth: &str, output: &str) -> (f32, usize, f32) {
      excess as f32 / exp.len() as f32)
 }
 
+/// A scorecard is partial whenever any category never
+/// finished (not-run or left running by a stop/kill).
+fn mark_partial(card: &mut Scorecard) {
+    card.partial = card.categories.iter()
+        .any(|c| c.status == "not-run" || c.status == "running");
+}
+
 /// Run Quick/Deep learn. `convert` is lib's convert_preset.
 /// Scorecard persisted after every category under
 /// `<out_dir>/papertrail-selftest/scorecard.json`; failure
@@ -379,8 +386,12 @@ where F: Fn(&str, &str) -> (bool, Option<String>) {
     let _ = std::fs::create_dir_all(&dir);
     let cats = categories(mode, seed);
     let t0 = std::time::Instant::now();
+    // Partial until every category has finished: a run
+    // stopped/killed mid-category (seed 99081: form
+    // checkpoint left behind, scorecard still on disk)
+    // must never read partial=false with not-run rows.
     let mut card = Scorecard {
-        mode: mode.to_string(), seed, partial: false,
+        mode: mode.to_string(), seed, partial: true,
         categories: cats.iter().map(|c| CategoryResult {
             name: c.name.to_string(), pages: c.pages.len(),
             status: "not-run".into(), ..Default::default()
@@ -398,8 +409,15 @@ where F: Fn(&str, &str) -> (bool, Option<String>) {
             card.partial = true;
             break;
         }
+        card.categories[i].status = "running".into();
+        card.elapsed_ms = t0.elapsed().as_millis() as u64;
+        save(&card);
         let ct = std::time::Instant::now();
-        let result = (|| -> Result<CategoryResult, String> {
+        // A panic in one category (seed 99081 run ended
+        // mid-form with no partial marking) must not abort
+        // the suite: record error, continue with the rest.
+        let result = std::panic::catch_unwind(
+            std::panic::AssertUnwindSafe(|| -> Result<CategoryResult, String> {
             let (src, truth) = generate(c, seed, &dir)?;
             let out = dir.join(format!("{}-output.pdf", c.name));
             let (ok, err) = convert(
@@ -440,7 +458,8 @@ where F: Fn(&str, &str) -> (bool, Option<String>) {
                 } else { String::new() },
                 ..Default::default()
             })
-        })();
+        })).unwrap_or_else(|_| Err(
+            "internal panic during category (suite continued)".into()));
         let mut r = result.unwrap_or_else(|e| CategoryResult {
             name: c.name.into(), pages: c.pages.len(),
             status: "error".into(), note: e, ..Default::default()
@@ -457,6 +476,11 @@ where F: Fn(&str, &str) -> (bool, Option<String>) {
         if card.partial { break; }
     }
     card.elapsed_ms = t0.elapsed().as_millis() as u64;
+    mark_partial(&mut card);
+    if card.partial && card.error.is_none() {
+        card.error = Some(
+            "run ended before all categories finished".into());
+    }
     // Failure export: scorecard first-class, failing
     // source/output PDFs until the cap; omitted named.
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
@@ -523,6 +547,22 @@ mod tests {
         let (cov, _, dup) = coverage_and_duplicates(
             "the quick brown fox", "the quick brown fox the quick brown fox");
         assert!((cov - 1.0).abs() < 0.001 && dup > 0.9, "{cov} {dup}");
+    }
+
+    #[test]
+    fn stopped_run_is_partial() {
+        // Seed 99081: stopped during form, scorecard read
+        // partial=false with form/sideways not-run.
+        let mut card = Scorecard { categories: vec![
+            CategoryResult { status: "pass".into(), ..Default::default() },
+            CategoryResult { status: "running".into(), ..Default::default() },
+            CategoryResult { status: "not-run".into(), ..Default::default() },
+        ], ..Default::default() };
+        mark_partial(&mut card);
+        assert!(card.partial);
+        for c in &mut card.categories { c.status = "pass".into(); }
+        mark_partial(&mut card);
+        assert!(!card.partial);
     }
 
     #[test]

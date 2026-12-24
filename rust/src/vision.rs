@@ -458,13 +458,35 @@ impl VisionClient {
                     }
                 }
             }
-            crate::repair::merge_column_strips(&layout, columns, strips)
+            let merged = crate::repair::merge_column_strips(
+                &layout, columns, strips);
+            // Full-width bands (footer slogan) sit across the
+            // columns; no strip owns them, so re-ask those
+            // regions directly (seed 99081).
+            let wide: Vec<_> = before.coverage_regions.iter()
+                .chain(before.unclaimed_regions.iter())
+                .copied()
+                .filter(|r| r.width() > 0.55 && r.height() <= 0.09)
+                .take(2).collect();
+            if wide.is_empty() { merged } else {
+                let mut blocks = Vec::new();
+                for r in &wide {
+                    match self.transcribe_region(
+                        page, image, *r, page_w_pt, page_h_pt) {
+                        Ok(mut b) => blocks.append(&mut b),
+                        Err(e) => crate::progress::log_line(format!(
+                            "page {page} wide-band strip failed: {e}")),
+                    }
+                }
+                crate::repair::merge_region_recovery(
+                    &merged, &wide, blocks)
+            }
         } else {
             // Coverage crops plus unclaimed-ink bands (footnote,
             // footer, omitted lines the crops didn't name).
             let mut regions: Vec<_> = before.coverage_regions.iter()
                 .chain(before.unclaimed_regions.iter())
-                .copied().filter(|r| r.area() > 0.004).collect();
+                .copied().filter(|r| r.area() > 0.0025).collect();
             regions.sort_by(|a, b| a.y0.total_cmp(&b.y0));
             regions.dedup_by(|b, a| {
                 a.intersection_area(b) > 0.6 * a.area().min(b.area())
@@ -488,7 +510,7 @@ impl VisionClient {
                 thin(b).cmp(&thin(a))
                     .then(b.area().total_cmp(&a.area()))
             });
-            regions.truncate(5);
+            regions.truncate(4);
             if regions.is_empty() { return layout; }
             let mut blocks = Vec::new();
             for r in &regions {
@@ -501,6 +523,11 @@ impl VisionClient {
             }
             crate::repair::merge_region_recovery(&layout, &regions, blocks)
         };
+        // Dedupe fragments/slabs the strips added before
+        // scoring, or overlaps reject a recovery that
+        // actually transcribed the missing lines.
+        let mut recovered = recovered;
+        crate::repair::repair_layout_page(&mut recovered, page_h_pt);
         let after = crate::repair::assess_page(
             &recovered, image, page_w_pt, page_h_pt);
         crate::progress::log_line(format!(
@@ -519,7 +546,6 @@ impl VisionClient {
                 after.native_chars, before.native_chars));
             return layout;
         }
-        let mut recovered = recovered;
         recovered.warnings.push(format!(
             "recovery re-ask ({why}): native text {} -> {} chars, \
              image-only area {:.0}% -> {:.0}%",
