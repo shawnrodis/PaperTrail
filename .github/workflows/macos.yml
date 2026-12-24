@@ -57,6 +57,7 @@ jobs:
           rm -f testapp/test/widget_test.dart
           cd testapp
           flutter pub get
+          flutter analyze --no-fatal-infos --no-fatal-warnings
           flutter test
       - name: Build universal Rust core dylib
         run: |

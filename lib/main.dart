@@ -1477,18 +1477,13 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
       }
       if (Platform.isMacOS) {
         const script = 'tell application "System Events" to set frontApp '
-            'to first application process whose frontmost is true
-'
-            'if name of frontApp is "PaperTrail" then return "false"
-'
-            'tell application "Finder" to set db to bounds of window of desktop
-'
+            'to first application process whose frontmost is true\n'
+            'if name of frontApp is "PaperTrail" then return "false"\n'
+            'tell application "Finder" to set db to bounds of window of desktop\n'
             'tell application "System Events" to set wb to '
-            '(position of window 1 of frontApp) & (size of window 1 of frontApp)
-'
+            '(position of window 1 of frontApp) & (size of window 1 of frontApp)\n'
             'if (item 3 of wb) >= (item 3 of db) and '
-            '(item 4 of wb) >= (item 4 of db) then return "true"
-'
+            '(item 4 of wb) >= (item 4 of db) then return "true"\n'
             'return "false"';
         final r = await Process.run('osascript', ['-e', script])
             .timeout(const Duration(seconds: 10));

@@ -71,6 +71,7 @@ jobs:
             Remove-Item -Force -ErrorAction SilentlyContinue app/test/widget_test.dart
             cd app
             flutter pub get
+            flutter analyze --no-fatal-infos --no-fatal-warnings
             flutter test
           } else {
             Write-Host 'No test/ folder yet, skipping.'
