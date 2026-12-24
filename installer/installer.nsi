@@ -44,10 +44,26 @@ ShowInstDetails show
 Section "PaperTrail" SecApp
   SectionIn RO  ; required — cannot be unchecked
   SetOutPath "$INSTDIR"
+  ; A still-running instance (or antivirus) can lock the
+  ; core DLL/exe so File silently keeps the old binary --
+  ; seed 14378 updated the UI but not papertrail_core.dll.
+  ; Windows allows renaming a loaded DLL/exe, so move the
+  ; old binaries aside first, then extract fresh copies.
+  Delete "$INSTDIR\papertrail_core.dll.old"
+  Delete "$INSTDIR\papertrail_flutter.exe.old"
+  Delete "$INSTDIR\flutter_windows.dll.old"
+  Rename "$INSTDIR\papertrail_core.dll" "$INSTDIR\papertrail_core.dll.old"
+  Rename "$INSTDIR\papertrail_flutter.exe" "$INSTDIR\papertrail_flutter.exe.old"
+  Rename "$INSTDIR\flutter_windows.dll" "$INSTDIR\flutter_windows.dll.old"
+  Rename "$INSTDIR\data\app.so" "$INSTDIR\data\app.so.old"
   ; All files from the Flutter Windows Release folder, including
   ; data/ and papertrail_core.dll (the workflow copies it in and
   ; fails the build if it is missing).
   File /r "staging\*.*"
+  Delete "$INSTDIR\papertrail_core.dll.old"
+  Delete "$INSTDIR\papertrail_flutter.exe.old"
+  Delete "$INSTDIR\flutter_windows.dll.old"
+  Delete "$INSTDIR\data\app.so.old"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
   ; Add/Remove Programs entry (per-user).

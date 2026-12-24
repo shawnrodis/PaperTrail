@@ -911,7 +911,7 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
 /// Version string, e.g. "0.1.0". Free with `pt_free_string`.
 #[no_mangle]
 pub extern "C" fn pt_version() -> *mut c_char {
-    to_c_string(VERSION.to_string())
+    to_c_string(format!("{VERSION}+{}", option_env!("PT_BUILD").unwrap_or("dev")))
 }
 
 /// Free any string returned by this library. NULL is a no-op.

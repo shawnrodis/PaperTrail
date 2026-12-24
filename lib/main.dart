@@ -3333,10 +3333,10 @@ class _HomePageState extends State<HomePage>
           _selfTestStatus = card['partial'] == true
               ? (_selfTestStopRequested
                   ? 'Stopped — partial results kept below. '
-                      'Failure export is ready to send.'
+                      'Self-test zip is ready to send.'
                   : 'Ended early — partial results kept below. '
-                      'Failure export and log are ready to send.')
-              : 'Done. Failure export is ready to send.';
+                      'Self-test zip with log is ready to send.')
+              : 'Done. Self-test zip is ready to send.';
         });
       }
     } catch (e) {
@@ -3379,7 +3379,7 @@ class _HomePageState extends State<HomePage>
           '(bills, receipts, manuals, warranty columns, forms, '
           'rotated pages and more), converts them, and scores how '
           'much printed text came back selectable. Nothing to feed '
-          'in; results and a small failure export (capped at 8 MB) '
+          'in; results, log, and failures are zipped (capped at 8 MB) '
           'land in Downloads/papertrail-selftest.'),
       Row(children: [
         Expanded(
@@ -3429,7 +3429,7 @@ class _HomePageState extends State<HomePage>
               '${c['name']}  '
               '${c['status'] == 'not-run' ? '' : '${(((c['word_coverage'] as num?) ?? 0) * 100).round()}% words'}'),
         if (card['export_path'] != null)
-          Text('Failure export: ${card['export_path']} '
+          Text('Self-test zip: ${card['export_path']} '
               '(${(((card['export_bytes'] as num?) ?? 0) / 1024).round()} KB)'),
         if ((card['export_omitted'] as List?)?.isNotEmpty == true)
           Text('Omitted from export to stay under the cap: '

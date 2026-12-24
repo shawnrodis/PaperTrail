@@ -44,6 +44,12 @@ pub struct Scorecard {
     pub export_bytes: usize,
     pub export_omitted: Vec<String>,
     pub error: Option<String>,
+    /// Rust core build stamp (version+git sha from CI).
+    /// Seed 14378: Dart updated but core DLL apparently
+    /// did not, and nothing in the export could prove
+    /// which core ran. Now it can.
+    #[serde(default)]
+    pub core_build: String,
 }
 
 struct Category {
@@ -375,6 +381,46 @@ fn mark_partial(card: &mut Scorecard) {
         .any(|c| c.status == "not-run" || c.status == "running");
 }
 
+/// Redact local paths/usernames from exported log text:
+/// Windows drive paths and unix home paths become <path>.
+pub fn redact_log(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        let mut l = line.to_string();
+        // Windows paths: X:\... up to whitespace or quote.
+        loop {
+            let bytes = l.as_bytes();
+            let mut hit = None;
+            for i in 0..bytes.len().saturating_sub(2) {
+                if bytes[i].is_ascii_alphabetic()
+                    && bytes[i + 1] == b':'
+                    && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
+                { hit = Some(i); break; }
+            }
+            let Some(i) = hit else { break };
+            let end = l[i..].find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+                .map(|e| i + e).unwrap_or(l.len());
+            l.replace_range(i..end, "<path>");
+        }
+        for marker in ["/home/", "/Users/"] {
+            while let Some(i) = l.find(marker) {
+                let end = l[i..].find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+                    .map(|e| i + e).unwrap_or(l.len());
+                l.replace_range(i..end, "<path>");
+            }
+        }
+        out.push_str(&l);
+        out.push('\n');
+    }
+    out
+}
+
+/// Core build stamp shared with pt_version.
+pub fn core_build() -> String {
+    format!("{}+{}", env!("CARGO_PKG_VERSION"),
+        option_env!("PT_BUILD").unwrap_or("dev"))
+}
+
 /// Run Quick/Deep learn. `convert` is lib's convert_preset.
 /// Scorecard persisted after every category under
 /// `<out_dir>/papertrail-selftest/scorecard.json`; failure
@@ -384,6 +430,34 @@ pub fn run<F>(mode: &str, seed: u64, out_dir: &Path, convert: F)
 where F: Fn(&str, &str) -> (bool, Option<String>) {
     let dir = out_dir.join("papertrail-selftest");
     let _ = std::fs::create_dir_all(&dir);
+    // No mixed-seed leftovers: a new run overwrites the
+    // previous run's outputs in this folder.
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.ends_with("-source.pdf")
+                || name.ends_with("-output.pdf")
+                || name == "scorecard.json"
+                || name == "selftest.log"
+                || name.starts_with("papertrail-selftest")
+                    && name.ends_with(".zip")
+            { let _ = std::fs::remove_file(e.path()); }
+        }
+    }
+    // Suite log: every loop decision, written incrementally
+    // to selftest.log and included in the export zip, so
+    // the export alone proves why a run ended.
+    let log_path = dir.join("selftest.log");
+    let mut slog: Vec<String> = Vec::new();
+    macro_rules! slog {
+        ($($a:tt)*) => {{
+            let line = format!($($a)*);
+            crate::progress::log_line(line.clone());
+            slog.push(line);
+            let _ = std::fs::write(&log_path,
+                redact_log(&slog.join("\n")));
+        }};
+    }
     let cats = categories(mode, seed);
     let t0 = std::time::Instant::now();
     // Partial until every category has finished: a run
@@ -392,6 +466,7 @@ where F: Fn(&str, &str) -> (bool, Option<String>) {
     // must never read partial=false with not-run rows.
     let mut card = Scorecard {
         mode: mode.to_string(), seed, partial: true,
+        core_build: core_build(),
         categories: cats.iter().map(|c| CategoryResult {
             name: c.name.to_string(), pages: c.pages.len(),
             status: "not-run".into(), ..Default::default()
@@ -405,21 +480,24 @@ where F: Fn(&str, &str) -> (bool, Option<String>) {
     };
     save(&card);
     crate::progress::selftest_start(cats.len());
-    crate::progress::log_line(format!(
-        "self-test suite start: mode={mode} seed={seed} categories={}",
-        cats.len()));
+    slog!("self-test suite start: mode={mode} seed={seed} \
+           categories={} core={} cancelled={}",
+        cats.len(), core_build(), crate::progress::cancelled());
     let mut stopped = false;
     for (i, c) in cats.iter().enumerate() {
+        slog!("self-test loop decision before category {}/{} ({}): \
+               cancelled={} partial={} error={:?} -> {}",
+            i + 1, cats.len(), c.name,
+            crate::progress::cancelled(), card.partial, card.error,
+            if crate::progress::cancelled() { "break" } else { "run" });
         if crate::progress::cancelled() {
             stopped = true;
-            crate::progress::log_line(format!(
-                "self-test stop observed before category {}/{} ({})",
-                i + 1, cats.len(), c.name));
+            slog!("self-test stop observed before category {}/{} ({})",
+                i + 1, cats.len(), c.name);
             break;
         }
-        crate::progress::log_line(format!(
-            "self-test category {}/{} start: {}",
-            i + 1, cats.len(), c.name));
+        slog!("self-test category {}/{} start: {}",
+            i + 1, cats.len(), c.name);
         crate::progress::selftest_category(c.name);
         card.categories[i].status = "running".into();
         card.elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -477,10 +555,18 @@ where F: Fn(&str, &str) -> (bool, Option<String>) {
             status: "error".into(), note: e, ..Default::default()
         });
         r.elapsed_ms = ct.elapsed().as_millis() as u64;
-        crate::progress::log_line(format!(
-            "self-test {}: {} coverage {:.0}% ({} words) in {}s",
+        slog!("self-test {}: {} coverage {:.0}% dup {:.0}% ({} words) in {}s",
             r.name, r.status, r.word_coverage * 100.0,
-            r.ground_truth_words, r.elapsed_ms / 1000));
+            r.duplicate_word_frac * 100.0,
+            r.ground_truth_words, r.elapsed_ms / 1000);
+        // Core pipeline lines for this category into the
+        // exported log (they were drained into a conversion
+        // report nobody kept during self-test).
+        for line in crate::progress::drain_heartbeat() {
+            slog.push(format!("core: {line}"));
+        }
+        let _ = std::fs::write(&log_path,
+            redact_log(&slog.join("\n")));
         crate::progress::selftest_category_done();
         card.categories[i] = r;
         card.elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -490,11 +576,16 @@ where F: Fn(&str, &str) -> (bool, Option<String>) {
         // until mark_partial at the end (honest mid-run
         // marking) — it must never be the loop-exit test:
         // seed 91823 broke after category 1 that way.
+        slog!("self-test loop decision after category {}/{} ({}): \
+               cancelled={} partial={} error={:?} stopped={} -> {}",
+            i + 1, cats.len(), c.name,
+            crate::progress::cancelled(), card.partial, card.error,
+            stopped,
+            if crate::progress::cancelled() { "break" } else { "continue" });
         if crate::progress::cancelled() {
             stopped = true;
-            crate::progress::log_line(format!(
-                "self-test stop observed after category {}/{} ({})",
-                i + 1, cats.len(), c.name));
+            slog!("self-test stop observed after category {}/{} ({})",
+                i + 1, cats.len(), c.name);
             break;
         }
     }
@@ -507,8 +598,7 @@ where F: Fn(&str, &str) -> (bool, Option<String>) {
             "run ended before all categories finished".into()
         });
     }
-    crate::progress::log_line(format!(
-        "self-test suite end: mode={mode} seed={seed} partial={} \
+    slog!("self-test suite end: mode={mode} seed={seed} partial={} \
          stopped={stopped} finished={}/{} elapsed={}s{}",
         card.partial,
         card.categories.iter()
@@ -517,14 +607,20 @@ where F: Fn(&str, &str) -> (bool, Option<String>) {
         card.categories.len(),
         card.elapsed_ms / 1000,
         card.error.as_deref()
-            .map(|e| format!(" reason={e}")).unwrap_or_default()));
-    // Failure export: scorecard first-class, failing
+            .map(|e| format!(" reason={e}")).unwrap_or_default());
+    // Always zipped (pass, fail, or partial/stopped):
+    // scorecard + redacted log first-class, then failing
     // source/output PDFs until the cap; omitted named.
+    // Stable filename, overwritten every run.
+    slog!("self-test export: writing zip (partial={} error={:?})",
+        card.partial, card.error);
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     let card_json = serde_json::to_string_pretty(&card)
         .unwrap_or_default().into_bytes();
-    let mut total = card_json.len();
+    let log_bytes = redact_log(&slog.join("\n")).into_bytes();
+    let mut total = card_json.len() + log_bytes.len();
     entries.push(("scorecard.json".into(), card_json));
+    entries.push(("selftest.log".into(), log_bytes));
     for r in &card.categories {
         if r.status != "fail" && r.status != "error" { continue; }
         for suffix in ["source", "output"] {
@@ -540,7 +636,7 @@ where F: Fn(&str, &str) -> (bool, Option<String>) {
             }
         }
     }
-    let zip = dir.join("papertrail-selftest-failures.zip");
+    let zip = dir.join("papertrail-selftest.zip");
     match crate::training::write_zip(&zip, &entries) {
         Ok(()) => {
             card.export_bytes = std::fs::metadata(&zip)
@@ -630,7 +726,24 @@ mod tests {
             card.categories.iter().map(|c| &c.status)
                 .collect::<Vec<_>>());
         assert!(!card.partial, "error: {:?}", card.error);
+        // Always zipped with log; stale files overwritten.
+        let out = dir.join("papertrail-selftest");
+        assert!(out.join("papertrail-selftest.zip").exists());
+        let log = std::fs::read_to_string(
+            out.join("selftest.log")).unwrap();
+        assert!(log.contains("loop decision after category 1/6"),
+            "log: {log}");
+        assert!(log.contains("core="), "log: {log}");
+        assert!(!card.core_build.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redact_log_strips_paths() {
+        let r = redact_log(
+            "open C:\\Users\\someone\\Downloads\\x.pdf and /home/someone/y.pdf ok");
+        assert!(!r.contains("someone"), "{r}");
+        assert!(r.contains("<path>"), "{r}");
     }
 
     #[test]

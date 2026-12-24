@@ -34,6 +34,8 @@ jobs:
         run: cargo test --manifest-path rust/Cargo.toml
       - name: Build Rust core (papertrail_core.dll)
         run: cargo build --release --manifest-path rust/Cargo.toml
+        env:
+          PT_BUILD: ${{ github.sha }}
       # Pdfium is loaded at runtime by pdfium-render; it must ship
       # beside the exe or conversion fails with a named error.
       # Pinned to chromium/8179, matching pdfium-render 0.9.8 in
