@@ -1433,6 +1433,7 @@ pub extern "C" fn pt_self_test(
         let url = norm_url(cstr_to_string(url));
         let model = norm_model(cstr_to_string(model));
         progress::clear_cancel();
+        progress::set_selftest_model(&model);
         let card = selftest::run(
             if mode == "deep" { "deep" } else { "quick" },
             if seed > 0 { seed as u64 } else { 1 },

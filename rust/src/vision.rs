@@ -38,7 +38,10 @@ pub const STRIP_TIMEOUT_SECS: u64 = 60;
 pub fn strip_timeout(remaining: Duration) -> Option<Duration> {
     if remaining < Duration::from_secs(5) { return None; }
     // Deep learn (budget >90s) may spend longer per strip.
-    let cap = if crate::progress::recovery_budget_secs() > 90 {
+    // Budget 0 = Deep learn, no time pressure.
+    let cap = if crate::progress::recovery_budget_secs() == 0 {
+        240
+    } else if crate::progress::recovery_budget_secs() > 90 {
         90
     } else {
         STRIP_TIMEOUT_SECS
@@ -534,7 +537,8 @@ impl VisionClient {
         crate::progress::stage("recovering untranscribed regions");
         let budget_secs = crate::progress::recovery_budget_secs();
         let deadline = std::time::Instant::now()
-            + Duration::from_secs(budget_secs);
+            + Duration::from_secs(if budget_secs == 0 { 86400 }
+                                  else { budget_secs });
         let recovery_start = std::time::Instant::now();
         let recovered = if let Some(columns) = &before.columns {
             let mut strips = Vec::new();
@@ -789,9 +793,9 @@ mod tests {
         // Tier budgets: Quick strict, Deep thorough.
         crate::progress::set_recovery_budget_secs(45);
         assert_eq!(crate::progress::recovery_budget_secs(), 45);
-        crate::progress::set_recovery_budget_secs(180);
+        crate::progress::set_recovery_budget_secs(0);
         assert_eq!(strip_timeout(Duration::from_secs(600)),
-                   Some(Duration::from_secs(90)));
+                   Some(Duration::from_secs(240)));
         crate::progress::set_recovery_budget_secs(
             crate::progress::RECOVERY_BUDGET_DEFAULT_SECS);
     }

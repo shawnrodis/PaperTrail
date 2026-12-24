@@ -3297,8 +3297,8 @@ class _HomePageState extends State<HomePage>
       _selfTestRunning = true;
       _selfTestStopRequested = false;
       _selfTestStatus = mode == 'deep'
-          ? 'Deep learn running (17 synthetic documents, roughly '
-              '10-15 minutes on a fast GPU). Stop any time — '
+          ? 'Deep learn running (20 synthetic documents, takes '
+              'as long as it needs). Stop any time — '
               'completed categories are kept.'
           : 'Quick learn running (6 synthetic documents, roughly '
               'about 5 minutes on a fast GPU). Stop any time — '
@@ -3377,10 +3377,10 @@ class _HomePageState extends State<HomePage>
       const Text(
           'Generates synthetic scanned documents with known text '
           '(bills, receipts, manuals, warranty columns, forms, '
-          'rotated pages and more), converts them, and scores how '
-          'much printed text came back selectable. Nothing to feed '
-          'in; one single zip (scorecard, log, and documents, '
-          'capped at 8 MB) lands in Downloads/papertrail-selftest.'),
+          'rotated pages and more) and converts them. Nothing to '
+          'feed in; one single zip (measurements, log, and '
+          'documents, capped at 8 MB) lands in '
+          'Downloads/papertrail-selftest, ready to send for review.'),
       Row(children: [
         Expanded(
           child: ElevatedButton(
@@ -3420,14 +3420,13 @@ class _HomePageState extends State<HomePage>
       if (card != null) ...[
         Text('${card['mode'] == 'deep' ? 'Deep' : 'Quick'} learn'
             '${card['partial'] == true ? ' (partial)' : ''} — '
-            '${cats.where((c) => c['status'] == 'pass').length} pass, '
-            '${cats.where((c) => c['status'] == 'fail' || c['status'] == 'error').length} fail, '
+            '${cats.where((c) => c['status'] == 'done').length} done, '
             '${cats.where((c) => c['status'] == 'not-run').length} not run, '
             '${((card['elapsed_ms'] as num? ?? 0) / 1000).round()}s'),
         for (final c in cats)
-          Text('${c['status'] == 'pass' ? 'PASS' : c['status'] == 'not-run' ? '----' : 'FAIL'}  '
+          Text('${c['status'] == 'not-run' ? '----' : c['status'] == 'error' ? 'error' : 'done'}  '
               '${c['name']}  '
-              '${c['status'] == 'not-run' ? '' : '${(((c['word_coverage'] as num?) ?? 0) * 100).round()}% words'}'),
+              '${c['status'] == 'not-run' ? '' : '${(((c['word_coverage'] as num?) ?? 0) * 100).round()}% words · ${(((c['elapsed_ms'] as num?) ?? 0) / 1000).round()}s'}'),
         if (card['export_path'] != null)
           Text('Self-test zip: ${card['export_path']} '
               '(${(((card['export_bytes'] as num?) ?? 0) / 1024).round()} KB)'),

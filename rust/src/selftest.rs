@@ -59,6 +59,8 @@ pub struct Scorecard {
     /// which core ran. Now it can.
     #[serde(default)]
     pub core_build: String,
+    #[serde(default)]
+    pub model: String,
 }
 
 struct Category {
@@ -192,8 +194,30 @@ fn categories(mode: &str, seed: u64) -> Vec<Category> {
         Box::leak(format!(r##"{{"blocks":[{{"kind":"text","bbox":[60,60,940,700],"text":"APPENDIX CHART\n\n{BODY}","font_size_pt":12}}]}}"##).into_boxed_str()) as &'static str,
     ]);
     mixed.rotate_deg = 0;
+    // Real flaw classes from Shawn's bundles, synthetic:
+    // ribbon bars + seals/badges + captions (EONJOE),
+    // long narrow receipt (Marshalls), single blank page.
+    let ribbon = cat("ribbon-and-seals", vec![r##"{"blocks":[
+      {"kind":"section_bar","bbox":[40,40,960,95],"text":"THANK YOU FOR YOUR PURCHASE","fill":"#1d6f42","color":"#ffffff"},
+      {"kind":"text","bbox":[60,120,940,300],"text":"Register your product within thirty days to activate the extended coverage plan. Keep this card with your receipt.","font_size_pt":12},
+      {"kind":"badge","bbox":[120,340,320,500],"text":"SAFE","fill":"#1d6f42","color":"#ffffff"},
+      {"kind":"badge","bbox":[420,340,620,500],"text":"DISHWASHER","fill":"#123a6d","color":"#ffffff"},
+      {"kind":"text","bbox":[100,515,340,555],"text":"Food safe materials","font_size_pt":10,"align":"center"},
+      {"kind":"text","bbox":[400,515,640,555],"text":"Dishwasher safe","font_size_pt":10,"align":"center"},
+      {"kind":"section_bar","bbox":[40,620,960,675],"text":"WE ARE HERE TO HELP","fill":"#123a6d","color":"#ffffff"},
+      {"kind":"text","bbox":[60,700,940,790],"text":"Call 1-800-555-0100 Monday to Friday. Thank you for choosing our product and welcome to the family.","font_size_pt":11}
+    ]}"##]);
+    let mut narrow = cat("narrow-receipt-long", vec![r##"{"blocks":[
+      {"kind":"text","bbox":[80,30,920,900],"text":"SAMPLE MARKET\n456 Example Road\nOpen daily 7am to 10pm\n\nApples 3.20\nBread 2.50\nMilk 4.29\nEggs 3.99\nCoffee 11.50\nPaper towels 6.75\nSoap 5.25\nRice 8.40\n\nSubtotal 45.88\nTax 2.75\nTOTAL 48.63\nCash 50.00\nChange 1.37\n\nTHANKS FOR SHOPPING\nSEE YOU TOMORROW\nRefunds within thirty days with receipt","font_size_pt":12,"align":"center"},
+      {"kind":"diagram","bbox":[250,905,750,965]},
+      {"kind":"text","bbox":[250,968,750,995],"text":"8 901234 567890","font_size_pt":11,"align":"center"}
+    ]}"##]);
+    narrow.width_pt = 224.0; narrow.height_pt = 900.0;
+    narrow.fade = 0.18; narrow.noise = 1600;
+    let blank = cat("blank-page", vec![r##"{"blocks":[]}"##]);
     out.extend([invoice, letter, label, book, newsletter, certificate,
-        upside, out_of_order, noisy, stamped, mixed]);
+        upside, out_of_order, noisy, stamped, mixed,
+        ribbon, narrow, blank]);
     out
 }
 
@@ -433,6 +457,23 @@ fn ink_metrics(src: &Path, out: &Path, w_pt: f32, h_pt: f32,
     Some((ratio_sum / n as f32, mae_sum / n as f32))
 }
 
+/// Side-by-side source|output render for FRIDAY's visual
+/// judgment (the app itself renders no verdict).
+fn diff_png(src: &Path, out: &Path, w_pt: f32, h_pt: f32)
+    -> Option<Vec<u8>> {
+    let a = crate::render::render_page(src, 0, w_pt, h_pt, 80.0).ok()?;
+    let b = crate::render::render_page(out, 0, w_pt, h_pt, 80.0).ok()?;
+    let h = a.height().max(b.height());
+    let mut canvas = image::RgbImage::from_pixel(
+        a.width() + b.width() + 8, h, image::Rgb([200, 0, 0]));
+    image::imageops::overlay(&mut canvas, &a, 0, 0);
+    image::imageops::overlay(&mut canvas, &b, (a.width() + 8) as i64, 0);
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(canvas)
+        .write_to(&mut png, image::ImageFormat::Png).ok()?;
+    Some(png.into_inner())
+}
+
 /// A scorecard is partial whenever any category never
 /// finished (not-run or left running by a stop/kill).
 fn mark_partial(card: &mut Scorecard) {
@@ -482,7 +523,7 @@ pub fn core_build() -> String {
 
 /// Run Quick/Deep learn. `convert` is lib's convert_preset.
 /// Scorecard persisted after every category under
-/// `<out_dir>/papertrail-selftest/scorecard.json`; failure
+/// `<out_dir>/papertrail-selftest/measurements.json`; failure
 /// export zip beside it, capped at EXPORT_CAP_BYTES.
 pub fn run<F>(mode: &str, seed: u64, out_dir: &Path, convert: F)
     -> Scorecard
@@ -496,7 +537,7 @@ where F: Fn(&str, &str) -> (bool, Option<String>, Vec<String>) {
             let name = e.file_name().to_string_lossy().into_owned();
             if name.ends_with("-source.pdf")
                 || name.ends_with("-output.pdf")
-                || name == "scorecard.json"
+                || name == "measurements.json"
                 || name == "selftest.log"
                 || name.starts_with("papertrail-selftest")
                     && name.ends_with(".zip")
@@ -526,6 +567,7 @@ where F: Fn(&str, &str) -> (bool, Option<String>, Vec<String>) {
     let mut card = Scorecard {
         mode: mode.to_string(), seed, partial: true,
         core_build: core_build(),
+        model: crate::progress::selftest_model(),
         categories: cats.iter().map(|c| CategoryResult {
             name: c.name.to_string(), pages: c.pages.len(),
             status: "not-run".into(), ..Default::default()
@@ -534,7 +576,7 @@ where F: Fn(&str, &str) -> (bool, Option<String>, Vec<String>) {
     };
     let save = |card: &Scorecard| {
         if let Ok(json) = serde_json::to_string_pretty(card) {
-            let _ = std::fs::write(dir.join("scorecard.json"), json);
+            let _ = std::fs::write(dir.join("measurements.json"), json);
         }
     };
     save(&card);
@@ -542,7 +584,7 @@ where F: Fn(&str, &str) -> (bool, Option<String>, Vec<String>) {
     // Tier-aware recovery budget: Quick strict (~5 min
     // suite), Deep thorough (long runs live there).
     crate::progress::set_recovery_budget_secs(
-        if mode == "deep" { 180 } else { 45 });
+        if mode == "deep" { 0 } else { 45 }); // Deep: no time pressure
     slog!("self-test suite start: mode={mode} seed={seed} \
            categories={} core={} cancelled={}",
         cats.len(), core_build(), crate::progress::cancelled());
@@ -572,6 +614,8 @@ where F: Fn(&str, &str) -> (bool, Option<String>, Vec<String>) {
         let result = std::panic::catch_unwind(
             std::panic::AssertUnwindSafe(|| -> Result<CategoryResult, String> {
             let (src, truth) = generate(c, seed, &dir)?;
+            let _ = std::fs::write(
+                dir.join(format!("{}-truth.txt", c.name)), &truth);
             let out = dir.join(format!("{}-output.pdf", c.name));
             let (ok, err, conv_log) = convert(
                 &src.to_string_lossy(), &out.to_string_lossy());
@@ -617,15 +661,15 @@ where F: Fn(&str, &str) -> (bool, Option<String>, Vec<String>) {
                 && visual_ok;
             Ok(CategoryResult {
                 name: c.name.into(), pages: c.pages.len(),
-                status: if pass { "pass" } else { "fail" }.into(),
+                status: "done".into(), // no verdict: FRIDAY judges visually
                 word_coverage: cov, duplicate_word_frac: dup,
                 ink_ratio, grid_mae,
                 ground_truth_words: nwords,
                 output_chars: text.chars().count(),
                 note: if cov < 0.85 {
-                    "word coverage below 85% — see failure export".into()
+                    "word coverage below 85%".into()
                 } else if !visual_ok {
-                    format!("visually scrambled/duplicated                              (ink ratio {ink_ratio:.2}, grid MAE                              {grid_mae:.3}) — see failure export")
+                    format!("visually scrambled/duplicated                              (ink ratio {ink_ratio:.2}, grid MAE                              {grid_mae:.3})")
                 } else if dup > 0.35 {
                     format!("duplicated/garbled text ({:.0}% excess \
                              words) — see failure export", dup * 100.0)
@@ -705,17 +749,42 @@ where F: Fn(&str, &str) -> (bool, Option<String>, Vec<String>) {
         .unwrap_or_default().into_bytes();
     let log_bytes = redact_log(&slog.join("\n")).into_bytes();
     let mut total = card_json.len() + log_bytes.len();
-    entries.push(("scorecard.json".into(), card_json));
+    entries.push(("measurements.json".into(), card_json));
     entries.push(("selftest.log".into(), log_bytes));
     // Everything inside the one zip: failing categories
     // first (cap priority), then the rest.
     let mut ordered: Vec<&CategoryResult> = card.categories.iter()
-        .filter(|r| r.status == "fail" || r.status == "error")
+        .filter(|r| r.status == "error" || r.grid_mae > 0.04 || r.word_coverage < 0.85)
         .chain(card.categories.iter()
-            .filter(|r| r.status != "fail" && r.status != "error"))
+            .filter(|r| r.status != "error" && r.grid_mae <= 0.04 && r.word_coverage >= 0.85))
         .collect();
     ordered.dedup_by(|a, b| a.name == b.name);
+    let dims: std::collections::HashMap<String, (f32, f32)> =
+        categories(mode, seed).iter()
+            .map(|c| (c.name.to_string(), (c.width_pt, c.height_pt)))
+            .collect();
     for r in ordered {
+        // Diff image + ground truth first: judgment evidence.
+        if let Some((w, h)) = dims.get(&r.name) {
+            if let Some(png) = diff_png(
+                &dir.join(format!("{}-source.pdf", r.name)),
+                &dir.join(format!("{}-output.pdf", r.name)), *w, *h) {
+                if total + png.len() <= EXPORT_CAP_BYTES {
+                    total += png.len();
+                    entries.push((format!("{}-diff.png", r.name), png));
+                } else {
+                    card.export_omitted.push(
+                        format!("{}-diff.png ({} bytes)", r.name, png.len()));
+                }
+            }
+        }
+        if let Ok(truth) = std::fs::read(
+            dir.join(format!("{}-truth.txt", r.name))) {
+            if total + truth.len() <= EXPORT_CAP_BYTES {
+                total += truth.len();
+                entries.push((format!("{}-truth.txt", r.name), truth));
+            }
+        }
         for suffix in ["source", "output"] {
             let p = dir.join(format!("{}-{suffix}.pdf", r.name));
             if let Ok(bytes) = std::fs::read(&p) {
@@ -770,9 +839,9 @@ mod tests {
     fn quick_and_deep_category_counts() {
         assert_eq!(categories("quick", 1).len(), 6);
         let deep = categories("deep", 1);
-        assert_eq!(deep.len(), 17);
+        assert_eq!(deep.len(), 20);
         let pages: usize = deep.iter().map(|c| c.pages.len()).sum();
-        assert!((17..=22).contains(&pages), "deep pages {pages}");
+        assert!((20..=25).contains(&pages), "deep pages {pages}");
         for c in &deep {
             for json in &c.pages {
                 if !json.contains("\"blocks\":[]") {
@@ -828,13 +897,13 @@ mod tests {
         // Seed 99081: stopped during form, scorecard read
         // partial=false with form/sideways not-run.
         let mut card = Scorecard { categories: vec![
-            CategoryResult { status: "pass".into(), ..Default::default() },
+            CategoryResult { status: "done".into(), ..Default::default() },
             CategoryResult { status: "running".into(), ..Default::default() },
             CategoryResult { status: "not-run".into(), ..Default::default() },
         ], ..Default::default() };
         mark_partial(&mut card);
         assert!(card.partial);
-        for c in &mut card.categories { c.status = "pass".into(); }
+        for c in &mut card.categories { c.status = "done".into(); }
         mark_partial(&mut card);
         assert!(!card.partial);
     }

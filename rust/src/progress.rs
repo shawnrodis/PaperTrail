@@ -77,6 +77,13 @@ pub fn set_recovery_budget_secs(secs: u64) {
 pub fn recovery_budget_secs() -> u64 {
     RECOVERY_BUDGET_SECS.load(Ordering::SeqCst)
 }
+static SELFTEST_MODEL: Mutex<String> = Mutex::new(String::new());
+pub fn set_selftest_model(m: &str) {
+    *SELFTEST_MODEL.lock().unwrap_or_else(|e| e.into_inner()) = m.into();
+}
+pub fn selftest_model() -> String {
+    SELFTEST_MODEL.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 /// Stage entry/exit + heartbeat lines, drained into the report log.
 pub fn log_line(line: String) { with(|s| {
     s.heartbeat.push(format!("[{:?}] {line}", std::thread::current().id()));
