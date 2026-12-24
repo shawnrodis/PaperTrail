@@ -405,11 +405,21 @@ where F: Fn(&str, &str) -> (bool, Option<String>) {
     };
     save(&card);
     crate::progress::selftest_start(cats.len());
+    crate::progress::log_line(format!(
+        "self-test suite start: mode={mode} seed={seed} categories={}",
+        cats.len()));
+    let mut stopped = false;
     for (i, c) in cats.iter().enumerate() {
         if crate::progress::cancelled() {
-            card.partial = true;
+            stopped = true;
+            crate::progress::log_line(format!(
+                "self-test stop observed before category {}/{} ({})",
+                i + 1, cats.len(), c.name));
             break;
         }
+        crate::progress::log_line(format!(
+            "self-test category {}/{} start: {}",
+            i + 1, cats.len(), c.name));
         crate::progress::selftest_category(c.name);
         card.categories[i].status = "running".into();
         card.elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -474,16 +484,40 @@ where F: Fn(&str, &str) -> (bool, Option<String>) {
         crate::progress::selftest_category_done();
         card.categories[i] = r;
         card.elapsed_ms = t0.elapsed().as_millis() as u64;
-        if crate::progress::cancelled() { card.partial = true; }
         save(&card);
-        if card.partial { break; }
+        // Only an explicit cancel ends the suite early.
+        // card.partial stays true in the saved scorecard
+        // until mark_partial at the end (honest mid-run
+        // marking) — it must never be the loop-exit test:
+        // seed 91823 broke after category 1 that way.
+        if crate::progress::cancelled() {
+            stopped = true;
+            crate::progress::log_line(format!(
+                "self-test stop observed after category {}/{} ({})",
+                i + 1, cats.len(), c.name));
+            break;
+        }
     }
     card.elapsed_ms = t0.elapsed().as_millis() as u64;
     mark_partial(&mut card);
     if card.partial && card.error.is_none() {
-        card.error = Some(
-            "run ended before all categories finished".into());
+        card.error = Some(if stopped {
+            "stopped by user before all categories finished".into()
+        } else {
+            "run ended before all categories finished".into()
+        });
     }
+    crate::progress::log_line(format!(
+        "self-test suite end: mode={mode} seed={seed} partial={} \
+         stopped={stopped} finished={}/{} elapsed={}s{}",
+        card.partial,
+        card.categories.iter()
+            .filter(|c| c.status != "not-run" && c.status != "running")
+            .count(),
+        card.categories.len(),
+        card.elapsed_ms / 1000,
+        card.error.as_deref()
+            .map(|e| format!(" reason={e}")).unwrap_or_default()));
     // Failure export: scorecard first-class, failing
     // source/output PDFs until the cap; omitted named.
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
@@ -566,6 +600,37 @@ mod tests {
         for c in &mut card.categories { c.status = "pass".into(); }
         mark_partial(&mut card);
         assert!(!card.partial);
+    }
+
+    #[test]
+    fn suite_runs_every_category() {
+        // Seed 91823: Quick learn stopped by itself after
+        // utility-bill. card.partial starts true (honest
+        // mid-run marking) and the loop broke on it after
+        // category 1; only an explicit cancel may end the
+        // suite early. Fake convert copies source to output
+        // (image PDF, no selectable text -> fail, but every
+        // category must still run).
+        crate::progress::clear_cancel();
+        let dir = std::env::temp_dir()
+            .join(format!("papertrail-selftest-suite-{}",
+                          std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let card = run("quick", 91823, &dir, |src, out| {
+            match std::fs::copy(src, out) {
+                Ok(_) => (true, None),
+                Err(e) => (false, Some(e.to_string())),
+            }
+        });
+        assert_eq!(card.categories.len(), 6);
+        assert!(card.categories.iter()
+            .all(|c| c.status != "not-run" && c.status != "running"),
+            "categories: {:?}",
+            card.categories.iter().map(|c| &c.status)
+                .collect::<Vec<_>>());
+        assert!(!card.partial, "error: {:?}", card.error);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -435,7 +435,8 @@ class _HomePageState extends State<HomePage>
           diag.log('heartbeat stage=$stage page=${prog['page']}/${prog['total']} '
               'frac=${prog['fraction']} elapsed_ms=${prog['elapsed_ms']} '
               'stage_ms=${prog['stage_ms']} since_change_ms=${prog['since_change_ms']} '
-              'stalled=${prog['stalled']} detail=${prog['detail']}');
+              'stalled=${prog['stalled']} detail=${prog['detail']}'
+              '${(prog['selftest_total'] as num? ?? 0) > 0 ? ' selftest=${prog['selftest_done']}/${prog['selftest_total']} current=${prog['selftest_current']} selftest_elapsed_ms=${prog['selftest_elapsed_ms']} selftest_eta_ms=${prog['selftest_eta_ms']}' : ''}');
           diag.flush();
         }
       }
@@ -600,6 +601,7 @@ class _HomePageState extends State<HomePage>
   String _shotStatus = '';
   String _diagStatus = '';
   bool _selfTestRunning = false;
+  bool _selfTestStopRequested = false;
   Map<String, dynamic>? _selfTestCard;
   String _selfTestStatus = '';
 
@@ -3288,8 +3290,12 @@ class _HomePageState extends State<HomePage>
 
   Future<void> _runSelfTest(String mode) async {
     if (_selfTestRunning || converting) return;
+    final seed = DateTime.now().millisecondsSinceEpoch % 100000;
+    diag.log('self-test suite start: mode=$mode seed=$seed');
+    diag.flush();
     setState(() {
       _selfTestRunning = true;
+      _selfTestStopRequested = false;
       _selfTestStatus = mode == 'deep'
           ? 'Deep learn running (17 synthetic documents, roughly '
               '10-15 minutes on a fast GPU). Stop any time — '
@@ -3305,18 +3311,37 @@ class _HomePageState extends State<HomePage>
         ollamaUrl: settings.ollamaUrl,
         model: settings.model,
         outDir: _screenshotDir().path,
-        seed: DateTime.now().millisecondsSinceEpoch % 100000,
+        seed: seed,
       );
+      final cats = (card['categories'] as List?) ?? const [];
+      for (final c in cats) {
+        diag.log('self-test category ${c['name']}: ${c['status']} '
+            'coverage=${(((c['word_coverage'] as num?) ?? 0) * 100).round()}% '
+            'elapsed_ms=${c['elapsed_ms']}');
+      }
+      diag.log('self-test suite end: mode=$mode seed=$seed '
+          'partial=${card['partial']} '
+          'stop_requested=$_selfTestStopRequested '
+          'elapsed_ms=${card['elapsed_ms']} error=${card['error']}');
+      diag.flush();
       if (mounted) {
         setState(() {
           _selfTestCard = card;
+          // Buttons re-enable in finally when the core
+          // returns; say plainly whether that return was a
+          // user stop, a true completion, or an early end.
           _selfTestStatus = card['partial'] == true
-              ? 'Stopped — partial results kept below. '
-                  'Failure export is ready to send.'
+              ? (_selfTestStopRequested
+                  ? 'Stopped — partial results kept below. '
+                      'Failure export is ready to send.'
+                  : 'Ended early — partial results kept below. '
+                      'Failure export and log are ready to send.')
               : 'Done. Failure export is ready to send.';
         });
       }
     } catch (e) {
+      diag.log('self-test suite error: mode=$mode seed=$seed $e');
+      diag.flush();
       if (mounted) setState(() => _selfTestStatus = 'Self-test failed: $e');
     } finally {
       _stopProgressPolling();
@@ -3377,7 +3402,12 @@ class _HomePageState extends State<HomePage>
         if (_selfTestRunning) ...[
           const SizedBox(width: 8),
           ElevatedButton(
-            onPressed: () => RustBridge.cancel(),
+            onPressed: () {
+              _selfTestStopRequested = true;
+              diag.log('self-test stop requested by user');
+              diag.flush();
+              RustBridge.cancel();
+            },
             child: const Text('Stop'),
           ),
         ],
