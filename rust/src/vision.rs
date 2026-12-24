@@ -341,7 +341,11 @@ impl VisionClient {
         // Chunks no taller than ~1.8x their width so the
         // vision copy stays legible; 6% overlap so a paragraph
         // split across chunks is whole in at least one.
-        let chunk_h = ((rw as f32 * 1.8) as u32).max(200);
+        // Cap at 3 chunks per region: a full-width region
+        // otherwise re-asks the whole page in slices
+        // (self-test utility-bill took 90s for one page).
+        let chunk_h = ((rw as f32 * 1.8) as u32).max(200)
+            .max(rh.div_ceil(3));
         let step = (chunk_h as f32 * 0.94) as u32;
         let mut out: Vec<crate::layout::Block> = Vec::new();
         let mut y = 0u32;
@@ -453,9 +457,15 @@ impl VisionClient {
             crate::repair::merge_column_strips(&layout, columns, strips)
         } else {
             let mut regions: Vec<_> = before.coverage_regions.iter()
-                .copied().filter(|r| r.area() > 0.01).collect();
-            regions.sort_by(|a, b| b.area().total_cmp(&a.area()));
-            regions.truncate(6);
+                .copied().filter(|r| r.area() > 0.004).collect();
+            // Thin header/footer lines first (the owners-manual
+            // footer was filtered/truncated away), then largest.
+            regions.sort_by(|a, b| {
+                let thin = |r: &crate::layout::BBox| r.height() < 0.04;
+                thin(b).cmp(&thin(a))
+                    .then(b.area().total_cmp(&a.area()))
+            });
+            regions.truncate(5);
             if regions.is_empty() { return layout; }
             let mut blocks = Vec::new();
             for r in &regions {
@@ -475,11 +485,14 @@ impl VisionClient {
              native_chars={} image_only_area={:.1}% duplicate_text={:.0}% overlaps={}",
             after.native_chars, after.coverage_area * 100.0,
             after.duplicate_char_frac * 100.0, after.overlap_pairs));
-        if after.native_chars * 2 < before.native_chars {
+        if after.score() > before.score() + 4.0
+            || after.native_chars * 2 < before.native_chars {
             let mut layout = layout;
             layout.warnings.push(format!(
-                "recovery re-ask ({why}) returned far less text \
-                 ({} vs {} chars); whole-page layout kept",
+                "recovery re-ask ({why}) did not improve the page \
+                 (defect score {:.1} -> {:.1}, {} vs {} chars); \
+                 whole-page layout kept",
+                before.score(), after.score(),
                 after.native_chars, before.native_chars));
             return layout;
         }

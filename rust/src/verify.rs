@@ -203,7 +203,11 @@ impl PageVerification {
                 "{:.0}% of native text is duplicated",
                 self.duplicate_text_frac * 100.0));
         }
-        if self.overlaps.len() >= 2 {
+        // A couple of overlaps is a dedupe/repair matter, not
+        // worth a full-page vision re-run (self-test Quick
+        // learn: utility-bill 90s, receipt 65s, mostly
+        // recovery + auto-retry on pages already transcribed).
+        if self.overlaps.len() >= 6 {
             return Some(format!("{} text overlaps", self.overlaps.len()));
         }
         // Invented content on a sparse/blank page has low MAE

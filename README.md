@@ -146,7 +146,9 @@ pages, noisy low-contrast scan, stamp/handwriting page, and
 blank + mixed-orientation pages (17 documents, 19 pages).
 Each is degraded like a real scan (skew, noise, fading,
 rotation), converted through the normal pipeline, and scored
-by selectable-word coverage against ground truth. The
+by selectable-word coverage and duplicated-word excess
+against ground truth (a page with every line twice fails,
+even at full coverage). The
 scorecard is saved after every category, so stopping either
 run at any point keeps partial results (marked partial, with
 not-run categories listed), and the last run's scorecard is

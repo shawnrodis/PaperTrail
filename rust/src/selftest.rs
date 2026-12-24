@@ -21,6 +21,12 @@ pub struct CategoryResult {
     pub pages: usize,
     pub status: String, // pass | fail | error | not-run
     pub word_coverage: f32,
+    /// Excess output words beyond ground truth, as a
+    /// fraction of ground-truth words. Coverage alone
+    /// called duplicated/garbled pages "pass" (seed 6477:
+    /// utility-bill 100% coverage, every line twice).
+    #[serde(default)]
+    pub duplicate_word_frac: f32,
     pub ground_truth_words: usize,
     pub output_chars: usize,
     pub elapsed_ms: u64,
@@ -337,8 +343,17 @@ fn words(s: &str) -> Vec<String> {
 }
 
 fn coverage(truth: &str, output: &str) -> (f32, usize) {
+    let (cov, n, _) = coverage_and_duplicates(truth, output);
+    (cov, n)
+}
+
+/// (coverage, ground-truth words, duplicate excess frac):
+/// output words beyond the ground-truth multiset, over
+/// ground-truth words. Duplicated columns/lines score
+/// high here even at 100% coverage.
+fn coverage_and_duplicates(truth: &str, output: &str) -> (f32, usize, f32) {
     let exp = words(truth);
-    if exp.is_empty() { return (1.0, 0); }
+    if exp.is_empty() { return (1.0, 0, 0.0); }
     let mut have: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
     for t in words(output) { *have.entry(t).or_default() += 1; }
@@ -348,7 +363,9 @@ fn coverage(truth: &str, output: &str) -> (f32, usize) {
             if *n > 0 { *n -= 1; found += 1; }
         }
     }
-    (found as f32 / exp.len() as f32, exp.len())
+    let excess: usize = have.values().sum();
+    (found as f32 / exp.len() as f32, exp.len(),
+     excess as f32 / exp.len() as f32)
 }
 
 /// Run Quick/Deep learn. `convert` is lib's convert_preset.
@@ -405,15 +422,21 @@ where F: Fn(&str, &str) -> (bool, Option<String>) {
                     .unwrap_or_default());
                 text.push('\n');
             }
-            let (cov, nwords) = coverage(&truth, &text);
+            let (cov, nwords, dup) =
+                coverage_and_duplicates(&truth, &text);
             let blank_ok = nwords == 0 && text.trim().len() < 20;
+            let pass = (cov >= 0.85 && dup <= 0.35) || blank_ok;
             Ok(CategoryResult {
                 name: c.name.into(), pages: c.pages.len(),
-                status: if cov >= 0.85 || blank_ok { "pass" } else { "fail" }.into(),
-                word_coverage: cov, ground_truth_words: nwords,
+                status: if pass { "pass" } else { "fail" }.into(),
+                word_coverage: cov, duplicate_word_frac: dup,
+                ground_truth_words: nwords,
                 output_chars: text.chars().count(),
                 note: if cov < 0.85 {
                     "word coverage below 85% — see failure export".into()
+                } else if dup > 0.35 {
+                    format!("duplicated/garbled text ({:.0}% excess \
+                             words) — see failure export", dup * 100.0)
                 } else { String::new() },
                 ..Default::default()
             })
@@ -496,6 +519,10 @@ mod tests {
         assert_eq!(n, 4);
         assert!((cov - 0.75).abs() < 0.001);
         assert_eq!(coverage("", "anything"), (1.0, 0));
+        // Duplicated output: full coverage, high excess.
+        let (cov, _, dup) = coverage_and_duplicates(
+            "the quick brown fox", "the quick brown fox the quick brown fox");
+        assert!((cov - 1.0).abs() < 0.001 && dup > 0.9, "{cov} {dup}");
     }
 
     #[test]

@@ -125,6 +125,14 @@ pub fn estimate_skew_deg(img: &RgbImage) -> f32 {
 /// True when text lines run vertically (sideways page): rotating
 /// the projection by 90 degrees is much peakier than upright.
 pub fn is_sideways(img: &RgbImage) -> bool {
+    // A tall narrow page (thermal receipt) is upright by
+    // shape; its barcode's vertical bars otherwise dominate
+    // the projection and the page gets rotated into a strip
+    // (self-test thermal-receipt, seed 6477: 288x640pt came
+    // back 640x143pt). Sideways sheets are landscape.
+    if img.height() as f32 > img.width() as f32 * 1.35 {
+        return false;
+    }
     let step = (img.width().max(img.height()) / 700).max(1);
     let pts = ink_points(img, step);
     if pts.len() < 400 {
@@ -489,6 +497,32 @@ mod tests {
         let page = text_page(800, 1000);
         assert!(estimate_skew_deg(&page).abs() <= 0.15);
         assert!(!is_sideways(&page));
+    }
+
+    #[test]
+    fn tall_receipt_with_barcode_is_not_sideways() {
+        // Self-test seed 6477: 288x640pt receipt, barcode bars
+        // dominate projection; must not rotate into a strip.
+        let mut img = RgbImage::from_pixel(576, 1280, Rgb([255, 255, 255]));
+        let mut y = 60;
+        while y < 700 {
+            let mut x = 60;
+            while x < 480 {
+                for yy in y..y + 10 { for xx in x..x + 34 {
+                    img.put_pixel(xx, yy, Rgb([0, 0, 0]));
+                } }
+                x += 46;
+            }
+            y += 30;
+        }
+        let mut x = 120;
+        while x < 460 {
+            for yy in 800..1150 { for xx in x..x + 6 {
+                img.put_pixel(xx, yy, Rgb([0, 0, 0]));
+            } }
+            x += 14;
+        }
+        assert!(!is_sideways(&img));
     }
 
     #[test]

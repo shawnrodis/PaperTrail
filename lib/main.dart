@@ -3292,10 +3292,10 @@ class _HomePageState extends State<HomePage>
       _selfTestRunning = true;
       _selfTestStatus = mode == 'deep'
           ? 'Deep learn running (17 synthetic documents, roughly '
-              '5-10 minutes on a fast GPU). Stop any time — '
+              '10-15 minutes on a fast GPU). Stop any time — '
               'completed categories are kept.'
           : 'Quick learn running (6 synthetic documents, roughly '
-              '2-3 minutes on a fast GPU). Stop any time — '
+              'about 5 minutes on a fast GPU). Stop any time — '
               'completed categories are kept.';
     });
     _startProgressPolling();

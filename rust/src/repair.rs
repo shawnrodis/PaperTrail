@@ -269,6 +269,95 @@ fn dedupe_blocks(layout: &mut PageLayout, notes: &mut Vec<String>) {
             }
         }
     }
+    // Near-duplicate copies across kinds/scales (self-test
+    // seed 6477): recovery strips and whole-page asks both
+    // transcribe the same lines, leaving a truncated fragment
+    // ("1. Unpac") over the full step, a table's cells again
+    // as loose text, a miniature footer above the real one,
+    // "AP" over "APPLICATION FORM". Exact-text/overlap dedupe
+    // above misses all of those. A block whose tokens are
+    // >=85% contained in another block is the copy when it
+    // overlaps it, shares its line band, or is an exact copy
+    // at a wildly different scale; the fuller block survives.
+    {
+        let block_text = |b: &crate::layout::Block| -> String {
+            if b.kind == BlockKind::Table {
+                b.rows.iter().flatten().cloned()
+                    .collect::<Vec<_>>().join(" ")
+            } else { b.text.clone() }
+        };
+        let toks = |t: &str| -> Vec<String> {
+            norm_text(t).split(|c: char| !c.is_alphanumeric())
+                .filter(|w| w.len() > 1).map(|w| w.to_string())
+                .collect()
+        };
+        let texts: Vec<String> = layout.blocks.iter().map(&block_text).collect();
+        let token_sets: Vec<Vec<String>> = texts.iter().map(|t| toks(t)).collect();
+        for i in 0..layout.blocks.len() {
+            if drop[i] || layout.blocks[i].obscured { continue; }
+            let a = &layout.blocks[i];
+            if !matches!(a.kind, BlockKind::Text | BlockKind::SectionBar
+                | BlockKind::Badge | BlockKind::Table) { continue; }
+            if texts[i].trim().chars().count() < 10
+                || token_sets[i].len() < 2 { continue; }
+            for j in 0..layout.blocks.len() {
+                if i == j || drop[j] || layout.blocks[j].obscured { continue; }
+                let b = &layout.blocks[j];
+                if !matches!(b.kind, BlockKind::Text | BlockKind::SectionBar
+                    | BlockKind::Badge | BlockKind::Table) { continue; }
+                // Only the smaller (or equal, once) copy can drop.
+                if token_sets[i].len() > token_sets[j].len()
+                    || (token_sets[i].len() == token_sets[j].len() && i > j) {
+                    continue;
+                }
+                let mut pool: std::collections::HashMap<&str, usize> =
+                    std::collections::HashMap::new();
+                for t in &token_sets[j] { *pool.entry(t).or_default() += 1; }
+                let mut matched = 0usize;
+                for t in &token_sets[i] {
+                    if let Some(n) = pool.get_mut(t.as_str()) {
+                        if *n > 0 { *n -= 1; matched += 1; }
+                    }
+                }
+                if (matched as f32) < 0.85 * token_sets[i].len() as f32 {
+                    continue;
+                }
+                let inter = a.bbox.intersection_area(&b.bbox);
+                let smaller_area = a.bbox.area().min(b.bbox.area())
+                    .max(f32::EPSILON);
+                // Same line band AND same part of the page: a
+                // legit repeat in another column shares the
+                // band but sits far away horizontally.
+                let y_band = ((a.bbox.y0 + a.bbox.y1) / 2.0
+                    - (b.bbox.y0 + b.bbox.y1) / 2.0).abs() < 0.03
+                    && ((a.bbox.x0 + a.bbox.x1) / 2.0
+                    - (b.bbox.x0 + b.bbox.x1) / 2.0).abs() < 0.30;
+                let exact = norm_text(&texts[i]) == norm_text(&texts[j]);
+                let area_ratio = a.bbox.area().max(b.bbox.area())
+                    / smaller_area;
+                let font_ratio = match (a.font_size_pt, b.font_size_pt) {
+                    (Some(x), Some(y)) if x > 0.0 && y > 0.0 =>
+                        x.max(y) / x.min(y),
+                    _ => 1.0,
+                };
+                // A table's cells re-emitted as loose text:
+                // keep the table (grid + placement), drop copy.
+                let table_copy = b.kind == BlockKind::Table
+                    && a.kind != BlockKind::Table;
+                if inter > 0.10 * smaller_area || y_band || table_copy
+                    || (exact && (area_ratio > 2.5 || font_ratio > 1.8)) {
+                    drop[i] = true;
+                    notes.push(format!(
+                        "auto-repair: dropped near-duplicate {} block {i} \
+                         ({}% of its text already in block {j})",
+                        a.kind.as_str(),
+                        (matched as f32 / token_sets[i].len() as f32
+                            * 100.0) as u32));
+                    break;
+                }
+            }
+        }
+    }
     // Contained miniature duplicate: the model sometimes emits
     // the real paragraph blocks AND one extra block holding a
     // whole column's text again, which ink-snap squeezes into a
@@ -3456,6 +3545,16 @@ pub struct PageDefects {
 }
 
 impl PageDefects {
+    /// Weighted defect score for before/after recovery
+    /// comparison: recovery that makes the page worse
+    /// (more image-only, duplicated, or colliding) must
+    /// not replace the whole-page layout.
+    pub fn score(&self) -> f32 {
+        self.coverage_area * 60.0
+            + self.duplicate_char_frac * 40.0
+            + self.overlap_pairs as f32 * 2.0
+    }
+
     /// Recovery trigger: enough image-only / duplicated /
     /// colliding text that a targeted re-ask is worth its
     /// GPU time. Good pages (EONJOE) sit far below all three.
@@ -3465,11 +3564,11 @@ impl PageDefects {
             why.push(format!("{:.0}% of page image-only (coverage crops)",
                 self.coverage_area * 100.0));
         }
-        if self.duplicate_char_frac > 0.15 {
+        if self.duplicate_char_frac > 0.08 {
             why.push(format!("{:.0}% of native text duplicated",
                 self.duplicate_char_frac * 100.0));
         }
-        if self.overlap_pairs >= 20 {
+        if self.overlap_pairs >= 8 {
             why.push(format!("{} colliding text blocks", self.overlap_pairs));
         }
         if why.is_empty() { None } else { Some(why.join(", ")) }
@@ -3595,7 +3694,16 @@ pub fn merge_column_strips(original: &PageLayout,
                     }
                 }
             }
-            out.blocks.extend(strip);
+            // Only add the strip when nothing original was
+            // kept in this column; adding both duplicated
+            // every line (self-test seed 6477).
+            let kept_any = out.blocks.iter().any(|b| {
+                matches!(b.kind, BlockKind::Text | BlockKind::SectionBar
+                    | BlockKind::Table | BlockKind::Badge)
+                    && { let cx = (b.bbox.x0 + b.bbox.x1) / 2.0;
+                         cx >= col.x0 && cx < col.x1 }
+            });
+            if !kept_any { out.blocks.extend(strip); }
         }
     }
     out
@@ -3612,13 +3720,30 @@ pub fn merge_region_recovery(original: &PageLayout,
         blocks: Vec::new(),
         warnings: original.warnings.clone(),
     };
+    let recovered_tokens: std::collections::HashSet<String> = recovered.iter()
+        .flat_map(|b| norm_text(&b.text).split_whitespace()
+            .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_string())
+            .collect::<Vec<_>>())
+        .filter(|w| w.len() > 1).collect();
     for b in &original.blocks {
-        if matches!(b.kind, BlockKind::Text | BlockKind::SectionBar) {
+        if matches!(b.kind, BlockKind::Text | BlockKind::SectionBar
+            | BlockKind::Table | BlockKind::Badge) {
             let (cx, cy) = ((b.bbox.x0 + b.bbox.x1) / 2.0,
                             (b.bbox.y0 + b.bbox.y1) / 2.0);
             if regions.iter().any(|r| cx >= r.x0 && cx <= r.x1
                 && cy >= r.y0 && cy <= r.y1) {
                 continue;
+            }
+            // Original text the recovered strips already carry
+            // (wherever it was centred) is a duplicate copy.
+            let toks: Vec<String> = norm_text(&b.text).split_whitespace()
+                .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_string())
+                .filter(|w| w.len() > 1).collect();
+            if toks.len() >= 3 {
+                let hit = toks.iter()
+                    .filter(|t| recovered_tokens.contains(*t)).count();
+                if hit as f32 >= 0.85 * toks.len() as f32 { continue; }
             }
         }
         out.blocks.push(b.clone());
@@ -4448,5 +4573,63 @@ mod snap_real {
         assert!(d.needs_recovery().is_some());
         assert_eq!(d.columns.as_ref().map(|c| c.len()), Some(3),
             "three columns detected: {d:?}");
+    }
+
+    #[test]
+    fn near_duplicate_copies_dropped() {
+        // Self-test seed 6477 shapes: truncated fragment over
+        // full step, table cells as loose text, miniature
+        // footer above the real one.
+        let mut l = parse_layout(r##"{"blocks":[
+          {"kind":"text","bbox":[60,130,560,200],"text":"1. Unpack the widget and check all parts are present."},
+          {"kind":"text","bbox":[60,130,200,160],"text":"1. Unpack the widget"},
+          {"kind":"table","bbox":[60,520,940,720],"grid":true,"rows":[["Part","Qty","Description"],["A","1","Widget body"]]},
+          {"kind":"text","bbox":[650,560,900,600],"text":"Widget body description"},
+          {"kind":"text","bbox":[60,730,500,745],"text":"WE HAVE SOLUTIONS TO HELP YOU SLEEP BETTER","font_size_pt":5},
+          {"kind":"text","bbox":[60,850,940,900],"text":"WE HAVE SOLUTIONS TO HELP YOU SLEEP BETTER","font_size_pt":14}
+        ]}"##).unwrap();
+        let notes = repair_layout_page(&mut l, 792.0);
+        let texts: Vec<&str> = l.blocks.iter().map(|b| b.text.as_str()).collect();
+        assert_eq!(texts.iter().filter(|t| t.contains("Unpack")).count(), 1,
+            "fragment dropped: {texts:?} {notes:?}");
+        assert_eq!(texts.iter().filter(|t| t.contains("SLEEP BETTER")).count(), 1,
+            "miniature footer dropped: {texts:?}");
+        assert!(l.blocks.iter().any(|b| b.kind == BlockKind::Table));
+        assert!(!texts.iter().any(|t| *t == "Widget body description"),
+            "table cell copy dropped: {texts:?}");
+    }
+
+    #[test]
+    fn merge_region_recovery_drops_table_and_contained() {
+        let orig = parse_layout(r##"{"blocks":[
+          {"kind":"table","bbox":[60,520,940,720],"grid":true,"rows":[["Part","Qty"],["A","1"]]},
+          {"kind":"text","bbox":[60,100,500,160],"text":"unpack the widget and check all parts"},
+          {"kind":"diagram","bbox":[600,100,940,400]}
+        ]}"##).unwrap();
+        let regions = vec![BBox { x0: 0.05, y0: 0.5, x1: 0.95, y1: 0.75 }];
+        let recovered = parse_layout(r##"{"blocks":[
+          {"kind":"text","bbox":[60,100,500,160],"text":"unpack the widget and check all parts are present now"}
+        ]}"##).unwrap().blocks;
+        let merged = merge_region_recovery(&orig, &regions, recovered);
+        assert!(!merged.blocks.iter().any(|b| b.kind == BlockKind::Table),
+            "table centred in recovered region dropped");
+        assert_eq!(merged.blocks.iter()
+            .filter(|b| b.text.contains("unpack")).count(), 1);
+        assert!(merged.blocks.iter().any(|b| b.kind == BlockKind::Diagram));
+    }
+
+    #[test]
+    fn merge_column_strips_failed_strip_no_duplicate() {
+        let orig = parse_layout(r##"{"blocks":[
+          {"kind":"text","bbox":[40,150,300,400],"text":"original column text stays here"}
+        ]}"##).unwrap();
+        let cols = vec![BBox { x0: 0.0, y0: 0.0, x1: 0.33, y1: 1.0 }];
+        let strip = parse_layout(r##"{"blocks":[
+          {"kind":"text","bbox":[40,150,300,400],"text":"short strip"}
+        ]}"##).unwrap().blocks;
+        let merged = merge_column_strips(&orig, &cols, vec![strip]);
+        assert_eq!(merged.blocks.len(), 1,
+            "failed strip not added over kept original: {:?}",
+            merged.blocks.iter().map(|b| &b.text).collect::<Vec<_>>());
     }
 }
