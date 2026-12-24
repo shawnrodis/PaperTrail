@@ -1943,7 +1943,6 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
           manual: false,
           busy: _updateBusy,
           fullscreen: await _isFullscreen(),
-          nowUtc: DateTime.now().toUtc(),
         );
         if (decision.action != 'install') {
           _pendingInstallPath = dest.path;
