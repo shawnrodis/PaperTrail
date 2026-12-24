@@ -12,6 +12,15 @@ and photo crops — instead of a blurry page scan. Windows and Mac.
 
 ## What's new in v0.2.0
 
+Patched (2026-12-24): auto-update audit fixes — no Dismiss button
+blocks an update anymore (only the changelog note is
+dismissible), checks run every ~10 minutes while open, Check /
+Update now / Reinstall install right away (busy work still
+defers), the staged installer is re-verified before installing,
+and the Windows install backs up the old copy, proves the new
+build landed, and rolls back if it did not. Same v0.2.0, rebuilt
+in place; the in-app update check offers it as a patched build.
+
 Patched (2026-12-24): removed the staged-rollout delay — updates
 now download as soon as they are found, with no hour wait. Same
 v0.2.0, rebuilt in place; the in-app update check offers it as a
@@ -25,9 +34,9 @@ patched build.
   only the restart waits for a safe moment: not while
   converting, not over a fullscreen app, and not during work
   hours (Tue-Sat 12:30-21:00 ET). The verified installer is
-  staged and swapped in at that moment. **Update now** /
-  **Reinstall / patch** in Settings bypass the wait, dismissing
-  a build stops only that build, and a short changelog note
+  staged and swapped in at that moment. **Check for updates** /
+  **Update now** / **Reinstall / patch** in Settings bypass the
+  wait (busy work still defers), and a short changelog note
   shows after an update lands.
 - The update download streams to disk instead of loading the
   whole installer into memory, progress repaints once per

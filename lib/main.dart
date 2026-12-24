@@ -16,9 +16,10 @@
 //  - Updates check on opening and periodically while open, then
 //    download / verify / install / restart automatically with no
 //    press (same-version patch detection via the release asset
-//    fingerprint, per-asset dismiss, SHA-256-verified streaming
+//    fingerprint, SHA-256-verified streaming
 //    download, silent NSIS install + relaunch on Windows, bundle
-//    swap with rollback on macOS). The restart waits for a safe
+//    swap with rollback on macOS; no dismissal blocks an update,
+//    only the changelog note is dismissible). The restart waits for a safe
 //    moment: not while converting/batch/self-test/model setup is
 //    running, not over a fullscreen app, and not during work
 //    hours (Tue-Sat 12:30-21:00 ET). No staged-rollout delay:
@@ -26,7 +27,8 @@
 //    as an update is found (paced low-I/O, no window raise or
 //    prompt over a fullscreen game); only the restart waits,
 //    swapping the staged installer in at the safe moment.
-//    Update now / Reinstall in Settings bypass every deferral. A dismissible changelog
+//    Check / Update now / Reinstall in Settings bypass every
+//    deferral except busy work. A dismissible changelog
 //    note shows after an update lands. That check is the app's
 //    only network call
 //    besides local Ollama; no files or document contents are
@@ -179,8 +181,10 @@ Future<void> _initDiagnostics(Settings s) async {
 //  - installedFingerprint: fingerprint (name|size|updated_at|
 //    digest) of the release asset this install came from. Same
 //    version + different latest fingerprint = patched build.
-//  - dismissedFingerprint: the exact asset the user dismissed;
-//    that asset stays quiet, a re-uploaded one is offered again.
+//  - dismissedFingerprint: legacy (pre-patch per-asset dismiss).
+//    Parsed so old state files load, then cleared — it no longer
+//    blocks an automatic update.
+//  - etag: last GitHub release ETag, for 304 periodic checks.
 // The pending/installed marker files bridge the quit-and-relaunch
 // gap: before installing, the new fingerprint is written to the
 // pending marker; the Windows .bat / macOS helper promotes it to
@@ -192,6 +196,7 @@ Future<void> _initDiagnostics(Settings s) async {
 class UpdateState {
   String installedFingerprint;
   String dismissedFingerprint;
+  String etag;
   // Version whose post-update changelog note is pending, and
   // whether it was dismissed. Set when a self-update lands.
   String changelogVersion;
@@ -199,6 +204,7 @@ class UpdateState {
   UpdateState({
     this.installedFingerprint = '',
     this.dismissedFingerprint = '',
+    this.etag = '',
     this.changelogVersion = '',
     this.changelogDismissed = false,
   });
@@ -227,8 +233,10 @@ Future<UpdateState> loadUpdateState() async {
       final j = jsonDecode(await f.readAsString()) as Map<String, dynamic>;
       state.installedFingerprint =
           (j['installedFingerprint'] as String?) ?? '';
-      state.dismissedFingerprint =
-          (j['dismissedFingerprint'] as String?) ?? '';
+      // Legacy dismissal is cleared, never honored: updates
+      // install themselves now.
+      state.dismissedFingerprint = '';
+      state.etag = (j['etag'] as String?) ?? '';
       state.changelogVersion = (j['changelogVersion'] as String?) ?? '';
       state.changelogDismissed = j['changelogDismissed'] as bool? ?? false;
     }
@@ -238,16 +246,13 @@ Future<UpdateState> loadUpdateState() async {
     final pending = await _pendingMarkerFile();
     if (await marker.exists()) {
       // A self-update landed since last launch: record its asset
-      // fingerprint as installed and clear any dismiss of it.
+      // fingerprint as installed.
       final fp = (await marker.readAsString()).trim();
       if (fp.isNotEmpty) {
         state.installedFingerprint = fp;
         // Show the dismissible changelog note for this build.
         state.changelogVersion = appVersion;
         state.changelogDismissed = false;
-        if (state.dismissedFingerprint == fp) {
-          state.dismissedFingerprint = '';
-        }
       }
       await marker.delete();
       if (await pending.exists()) await pending.delete();
@@ -268,6 +273,7 @@ Future<void> saveUpdateState(UpdateState state) async {
     await f.writeAsString(jsonEncode({
       'installedFingerprint': state.installedFingerprint,
       'dismissedFingerprint': state.dismissedFingerprint,
+      'etag': state.etag,
       'changelogVersion': state.changelogVersion,
       'changelogDismissed': state.changelogDismissed,
     }));
@@ -631,6 +637,8 @@ class _HomePageState extends State<HomePage>
   Timer? _updateCheckTimer;
   Timer? _updateDeferTimer;
   int _updateFailures = 0;
+  bool _manualInstallPending = false;
+  Duration? _rateLimitWait;
   final Random _updateRandom = Random();
   UpdateState _updateState = UpdateState();
 
@@ -672,19 +680,9 @@ class _HomePageState extends State<HomePage>
   Map<String, dynamic>? _selfTestCard;
   String _selfTestStatus = '';
 
-  // The banner is silenced only for the exact asset the user
-  // dismissed (persisted per fingerprint); Settings still offers
-  // Update now for it, and a patched/re-uploaded asset re-offers.
-  bool get _updateBannerDismissed =>
-      updateFingerprint.isNotEmpty &&
-      updateFingerprint == _updateState.dismissedFingerprint;
-
-  bool get _updateBannerVisible =>
-      updateTag != null &&
-      (!_updateBannerDismissed ||
-          updateDownloading ||
-          updateStage != null ||
-          updateManualPath != null);
+  // No Dismiss on the update banner: a found update installs
+  // itself; only the post-update changelog note is dismissible.
+  bool get _updateBannerVisible => updateTag != null;
 
   bool _modelUnloaded = false;
 
@@ -721,13 +719,12 @@ class _HomePageState extends State<HomePage>
       });
       // On-opening update check (every app checks upon opening, no
       // throttle), after the persisted update state loads so the
-      // patch baseline and per-asset dismiss are known before
-      // deciding.
+      // patch baseline is known before deciding.
       await _loadBatchQueue();
       _updateState = await loadUpdateState();
       // Opening check now, then periodic checks while open
       // (backoff + jitter on failure, see _scheduleNextCheck).
-      _checkUpdates();
+      _checkUpdates(fresh: true);
       _scheduleNextCheck();
       // Ollama status on opening too, so Convert/Settings show
       // ready / not-ready without a manual check first.
@@ -1343,33 +1340,58 @@ class _HomePageState extends State<HomePage>
   //
   // Modeled on Homestead's updater: check GitHub's latest release
   // on opening (no throttle), compare versions numerically, detect
-  // same-version patched builds by asset fingerprint, dismiss per
-  // asset, verify the download (exact name/size + SHA-256 when
-  // GitHub reports a digest), then install automatically — silent
-  // NSIS + relaunch on Windows, bundle swap + quarantine strip +
-  // rollback on macOS — with manual reinstall as the fallback.
+  // same-version patched builds by asset fingerprint, verify the
+  // download (exact name/size + SHA-256, fail-closed), then
+  // install automatically — silent NSIS + relaunch on Windows,
+  // bundle swap + quarantine strip + rollback on macOS, rollback
+  // backup + version-marker proof on Windows — with manual
+  // reinstall as the fallback. No dismissal blocks an update.
   // This check is the app's only network call besides local
   // Ollama; no files or document contents are uploaded.
 
   /// Fetch the latest release and this platform's exact asset.
-  /// Throws a StateError with a user-readable message on failure.
+  /// Returns null on 304 (ETag unchanged, periodic checks only).
+  /// Throws a StateError with a user-readable message on failure;
+  /// rate limits carry their wait in _rateLimitWait.
   Future<
       ({
         String tag,
         Map<String, dynamic> asset,
         String expected,
         String body
-      })> _fetchLatestRelease() async {
-    final resp = await http.get(
-      Uri.parse(
-          'https://api.github.com/repos/shawnrodis/PaperTrail/releases/latest'),
-      headers: {
-        'User-Agent': 'PaperTrail',
-        'Accept': 'application/vnd.github+json'
-      },
-    ).timeout(const Duration(seconds: 15));
+      })?> _fetchLatestRelease({bool manual = false}) async {
+    final headers = {
+      'User-Agent': 'PaperTrail',
+      'Accept': 'application/vnd.github+json'
+    };
+    // Manual checks always fetch fresh; periodic checks reuse
+    // the ETag so an unchanged release costs a 304.
+    if (!manual && _updateState.etag.isNotEmpty) {
+      headers['If-None-Match'] = _updateState.etag;
+    }
+    final resp = await http
+        .get(
+          Uri.parse(
+              'https://api.github.com/repos/shawnrodis/PaperTrail/releases/latest'),
+          headers: headers,
+        )
+        .timeout(const Duration(seconds: 15));
+    if (resp.statusCode == 304) return null;
+    if (resp.statusCode == 403 || resp.statusCode == 429) {
+      _rateLimitWait = rateLimitDelay(
+        retryAfterSeconds: resp.headers['retry-after'],
+        resetEpochSeconds: resp.headers['x-ratelimit-reset'],
+        nowUtc: DateTime.now().toUtc(),
+      );
+      throw StateError('GitHub rate limit (HTTP ${resp.statusCode})');
+    }
     if (resp.statusCode != 200) {
       throw StateError('HTTP ${resp.statusCode}');
+    }
+    final etag = resp.headers['etag'] ?? '';
+    if (etag.isNotEmpty && etag != _updateState.etag) {
+      _updateState.etag = etag;
+      await saveUpdateState(_updateState);
     }
     final body = jsonDecode(resp.body) as Map<String, dynamic>;
     final tag =
@@ -1416,19 +1438,19 @@ class _HomePageState extends State<HomePage>
   }
 
   void _setUpdateDiag(String line) {
-    _updateDiagLine = 'Updater: $line';
+    _updateDiagLine =
+        'Updater: v$appVersion · ${machineRole(Platform.localHostname)} · $line';
     diag.log('updater: $line');
     diag.flush();
   }
 
-  /// Periodic checks while open: normal cadence after success,
-  /// exponential backoff after failure, +/-10% jitter either
-  /// way (policy in lib/updater.dart, unit-tested).
-  void _scheduleNextCheck() {
+  /// Periodic checks while open: ~10 min after success,
+  /// exponential backoff after failure, jitter either way
+  /// (policy in lib/updater.dart, unit-tested).
+  void _scheduleNextCheck([Duration? override]) {
     _updateCheckTimer?.cancel();
-    final delay = nextCheckDelay(
-        consecutiveFailures: _updateFailures,
-        jitter01: _updateRandom.nextDouble());
+    final delay = override ??
+        updateCheckDelay(_updateFailures, _updateRandom.nextDouble());
     _updateCheckTimer = Timer(delay, () {
       if (mounted) _checkUpdates();
     });
@@ -1493,8 +1515,8 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
     return false;
   }
 
-  /// Automatic update, no press. Busy work and a dismissed
-  /// build hold everything; otherwise the download/verify runs
+  /// Automatic update, no press. Busy work holds everything;
+  /// otherwise the download/verify runs
   /// right away in the background -- including over a
   /// fullscreen game or during work hours, paced low-I/O with
   /// no window raise or prompt -- and only the restart waits
@@ -1510,25 +1532,32 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
         updateManualPath != null) {
       return;
     }
+    // A manual install deferred by busy work keeps its bypass:
+    // once work finishes it installs immediately, quiet/fullscreen
+    // gates notwithstanding. A periodic check must not lose it.
+    if (_manualInstallPending) {
+      if (_updateBusy) {
+        _scheduleDeferRecheck();
+        return;
+      }
+      _manualInstallPending = false;
+      await _downloadAndInstallUpdate(manual: true);
+      return;
+    }
     final decision = autoUpdateDecision(
       manual: false,
-      dismissed: _updateBannerDismissed,
       busy: _updateBusy,
       fullscreen: await _isFullscreen(),
       nowUtc: DateTime.now().toUtc(),
     );
     if (!mounted || updateTag == null) return;
-    if (decision.action == 'dismissed') {
-      _setUpdateDiag('v$updateTag not auto-installing: ${decision.reason}');
-      return;
-    }
     final pendingPath = _pendingInstallPath;
     final hasPending =
         pendingPath != null && await File(pendingPath).exists();
     if (!mounted || updateTag == null) return;
     if (decision.action == 'install') {
       _setUpdateDiag('v$updateTag auto-installing (${decision.reason})');
-      if (hasPending) {
+      if (hasPending && await _verifyStagedFile(File(pendingPath!))) {
         _pendingInstallPath = null;
         setState(() {
           _updateDeferReason = '';
@@ -1536,7 +1565,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
           updateProgress = 1;
         });
         try {
-          await _installDownloaded(File(pendingPath!));
+          await _installDownloaded(File(pendingPath));
         } catch (e) {
           _setUpdateDiag('pending install failed: $e');
           if (mounted) {
@@ -1547,6 +1576,16 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
           }
         }
         return;
+      }
+      if (hasPending) {
+        // Staged file no longer verifies (tampered/truncated in
+        // temp): never install it; download fresh below.
+        _setUpdateDiag('staged installer failed re-verification; '
+            'downloading fresh');
+        _pendingInstallPath = null;
+        try {
+          await File(pendingPath!).delete();
+        } catch (_) {}
       }
       setState(() {
         _updateDeferReason = '';
@@ -1582,7 +1621,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
     _scheduleDeferRecheck();
   }
 
-  Future<void> _checkUpdates() async {
+  Future<void> _checkUpdates({bool manual = false, bool fresh = false}) async {
     if (!mounted) return;
     if (updateChecking || updateDownloading) {
       _scheduleNextCheck();
@@ -1594,7 +1633,25 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
     });
     var available = false;
     try {
-      final latest = await _fetchLatestRelease();
+      // Opening check fetches fresh: a 304 there would strand an
+      // update found (and deferred) in a previous session.
+      final latest = await _fetchLatestRelease(manual: manual || fresh);
+      if (latest == null) {
+        // 304: release unchanged since the last check. A deferred
+        // install keeps its defer timer; nothing to redo.
+        _updateFailures = 0;
+        _setUpdateDiag('checked, release unchanged (ETag)');
+        if (mounted) {
+          setState(() {
+            updateChecking = false;
+            if (updateTag == null) {
+              updateStatus = 'Up to date (v$appVersion).';
+            }
+          });
+        }
+        _scheduleNextCheck();
+        return;
+      }
       final tag = latest.tag;
       final fingerprint = fingerprintFromAsset(latest.asset);
       // First check with patch detection on this version: the
@@ -1612,27 +1669,20 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
         latestVersion: tag,
         currentVersion: appVersion,
         installedFingerprint: _updateState.installedFingerprint,
-        dismissedFingerprint: _updateState.dismissedFingerprint,
         latestFingerprint: fingerprint,
       );
-      // A dismissed patch still records the asset so Settings can
-      // offer Update now; only the banner/auto-install stays quiet.
-      final dismissedPatch = updateVersionSame(tag, appVersion) &&
-          _updateState.installedFingerprint.isNotEmpty &&
-          fingerprint != _updateState.installedFingerprint &&
-          fingerprint == _updateState.dismissedFingerprint;
       _updateFailures = 0;
       _setUpdateDiag('checked ${DateTime.now().toIso8601String()}, '
           'latest v$tag, running v$appVersion, '
-          '${newer ? 'newer version available' : patched ? 'patched build available' : dismissedPatch ? 'patched build available (dismissed)' : 'up to date'}');
+          '${newer ? 'newer version available' : patched ? 'patched build available' : 'up to date'}');
       if (!mounted) return;
       setState(() {
         // Keep the release notes for the changelog note/banner.
         updateReleaseBody = latest.body;
         updateReleaseBodyTag = tag;
-        if (newer || patched || dismissedPatch) {
+        if (newer || patched) {
           _recordLatestAsset(tag, latest.asset, latest.expected);
-          updateIsPatch = patched || dismissedPatch;
+          updateIsPatch = patched;
           updateStatus = updateIsPatch
               ? 'Patched build available — v$tag was rebuilt since you installed it.'
               : 'Update available: v$tag (you have v$appVersion).';
@@ -1650,23 +1700,21 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
       if (mounted) {
         setState(() => updateStatus = 'Could not check for updates ($msg).');
       }
+      if (mounted) setState(() => updateChecking = false);
+      _scheduleNextCheck(_rateLimitWait);
+      _rateLimitWait = null;
+      return;
     }
     if (mounted) setState(() => updateChecking = false);
     _scheduleNextCheck();
-    // No press needed: install now, or defer to a safe moment.
-    if (available) await _maybeAutoInstall();
-  }
-
-  Future<void> _dismissUpdate() async {
-    if (updateFingerprint.isEmpty) return;
-    _updateDeferTimer?.cancel();
-    _setUpdateDiag('v$updateTag dismissed; auto-install off for this build');
-    _updateState.dismissedFingerprint = updateFingerprint;
-    await saveUpdateState(_updateState);
-    if (!mounted) return;
-    setState(() => updateStatus =
-        'Dismissed — this exact build will not be offered again. '
-        'Update now in Settings still works, and a newer or patched build will be offered.');
+    if (!available) return;
+    // Manual Check installs right away (busy work still defers,
+    // keeping the bypass); automatic installs at a safe moment.
+    if (manual) {
+      await _downloadAndInstallUpdate(manual: true);
+    } else {
+      await _maybeAutoInstall();
+    }
   }
 
   Future<void> _dismissChangelog() async {
@@ -1687,7 +1735,8 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
       _clearLatestAsset();
     });
     try {
-      final latest = await _fetchLatestRelease();
+      final latest = await _fetchLatestRelease(manual: true);
+      if (latest == null) throw StateError('no release data');
       final tag = latest.tag;
       if (updateVersionNewer(appVersion, tag)) {
         diag.log('reinstall skipped: latest v$tag is older than '
@@ -1723,9 +1772,35 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
     if (mounted) setState(() => updateChecking = false);
   }
 
+  /// Re-verify a staged download from disk (exact size + SHA-256,
+  /// fail-closed) before it is installed at the safe moment: the
+  /// temp file sat unverified since download, so it must prove
+  /// itself again.
+  Future<bool> _verifyStagedFile(File f) async {
+    try {
+      if (updateAssetSize <= 0 || await f.length() != updateAssetSize) {
+        return false;
+      }
+      crypto.Digest? digest;
+      final hashSink = crypto.sha256.startChunkedConversion(
+          ChunkedConversionSink<crypto.Digest>.withCallback(
+              (digests) => digest = digests.single));
+      await for (final chunk in f.openRead()) {
+        hashSink.add(chunk);
+      }
+      hashSink.close();
+      return sha256Matches(updateAssetDigest, digest?.toString() ?? '');
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Download, verify, and install the recorded asset. Manual
-  /// calls (Update now / Reinstall) bypass every deferral; the
-  /// automatic path reaches here only at a safe moment.
+  /// calls (Check / Update now / Reinstall) bypass the
+  /// fullscreen/quiet deferrals; busy work defers even manual
+  /// installs (keeping the bypass) so a conversion is never
+  /// quit mid-run. The automatic path reaches here only at a
+  /// safe moment or to stage the download in the background.
   ///
   /// The download streams to disk with an incremental SHA-256:
   /// the installer is ~100 MB, and accumulating it in a
@@ -1733,27 +1808,50 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
   /// several times over before writing it out.
   Future<void> _downloadAndInstallUpdate({bool manual = false}) async {
     if (updateDownloading) return;
+    if (_updateBusy) {
+      // Busy always defers, manual included; the manual bypass
+      // is remembered and honored when work finishes.
+      if (manual) _manualInstallPending = true;
+      if (mounted) {
+        setState(() {
+          _updateDeferReason = 'waiting until work finishes';
+          updateStatus = 'Update v$updateTag ready — waiting until '
+              'work finishes, then it installs automatically.';
+        });
+      }
+      _scheduleDeferRecheck();
+      return;
+    }
     if (manual && _pendingInstallPath != null) {
       final pendingPath = _pendingInstallPath!;
-      _pendingInstallPath = null;
-      _updateDeferTimer?.cancel();
-      setState(() {
-        updateDownloading = true;
-        updateProgress = 1;
-        _updateDeferReason = '';
-      });
-      try {
-        await _installDownloaded(File(pendingPath));
-      } catch (e) {
-        _setUpdateDiag('pending install failed: $e');
-        if (mounted) {
-          setState(() {
-            updateDownloading = false;
-            updateStatus = 'Update failed ($e) — try Update now again.';
-          });
+      if (await _verifyStagedFile(File(pendingPath))) {
+        _pendingInstallPath = null;
+        _updateDeferTimer?.cancel();
+        setState(() {
+          updateDownloading = true;
+          updateProgress = 1;
+          _updateDeferReason = '';
+        });
+        try {
+          await _installDownloaded(File(pendingPath));
+        } catch (e) {
+          _setUpdateDiag('pending install failed: $e');
+          if (mounted) {
+            setState(() {
+              updateDownloading = false;
+              updateStatus = 'Update failed ($e) — try Update now again.';
+            });
+          }
         }
+        return;
       }
-      return;
+      // Staged file no longer verifies: never install it.
+      _setUpdateDiag('staged installer failed re-verification; '
+          'downloading fresh');
+      _pendingInstallPath = null;
+      try {
+        await File(pendingPath).delete();
+      } catch (_) {}
     }
     if (updateAssetUrl.isEmpty || updateAssetName.isEmpty) return;
     _updateDeferTimer?.cancel();
@@ -1844,7 +1942,6 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
         // not download again.
         final decision = autoUpdateDecision(
           manual: false,
-          dismissed: _updateBannerDismissed,
           busy: _updateBusy,
           fullscreen: await _isFullscreen(),
           nowUtc: DateTime.now().toUtc(),
@@ -1914,7 +2011,9 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
 
   /// Windows: silent NSIS install into the current install folder
   /// + relaunch, via a .bat that waits for this process to exit
-  /// (the installer cannot replace the running exe). Falls back to
+  /// (the installer cannot replace the running exe), backs up the
+  /// install, proves the new build landed via its version marker,
+  /// and rolls back on failure. Falls back to
   /// launching the installer GUI when a path cannot be embedded
   /// safely in a batch file, or the .bat cannot be spawned — the
   /// manual path, never a silent dead end.
@@ -1923,12 +2022,15 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
     final installDir = p.dirname(exePath);
     final pending = await _pendingMarkerFile();
     final marker = await _installedMarkerFile();
+    final backupDir =
+        p.join(Directory.systemTemp.path, 'PaperTrail-rollback');
     final paths = [
       installer.path,
       installDir,
       exePath,
       pending.path,
-      marker.path
+      marker.path,
+      backupDir
     ];
     if (paths.every(windowsPathSafeForBat)) {
       try {
@@ -1941,6 +2043,8 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
           exePath: exePath,
           pendingMarker: pending.path,
           installedMarker: marker.path,
+          backupDir: backupDir,
+          expectedVersion: updateTag ?? '',
         ));
         if (!mounted) return;
         setState(() {
@@ -2503,15 +2607,10 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
                         style: const TextStyle(fontWeight: FontWeight.bold),
                       ),
                     ),
-                    if (!updateDownloading && updateStage == null) ...[
+                    if (!updateDownloading && updateStage == null)
                       ElevatedButton(
                           onPressed: () => _downloadAndInstallUpdate(manual: true),
                           child: const Text('Update now')),
-                      const SizedBox(width: 8),
-                      TextButton(
-                          onPressed: _dismissUpdate,
-                          child: const Text('Dismiss')),
-                    ],
                   ]),
                   if (_updateDeferReason.isNotEmpty &&
                       !updateDownloading) ...[
@@ -3911,7 +4010,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
             child: ElevatedButton(
               onPressed: (updateChecking || updateDownloading)
                   ? null
-                  : _checkUpdates,
+                  : () => _checkUpdates(manual: true),
               child: const Text('Check for updates'),
             ),
           ),
@@ -3945,25 +4044,12 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
             'install, or as the manual fallback if an automatic '
             'update fails.'),
         if (updateTag != null)
-          Row(children: [
-            Expanded(
-              child: ElevatedButton(
-                onPressed: (updateDownloading || updateStage != null)
-                    ? null
-                    : () => _downloadAndInstallUpdate(manual: true),
-                child: const Text('Update now'),
-              ),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: TextButton(
-                onPressed: (updateDownloading || updateStage != null)
-                    ? null
-                    : _dismissUpdate,
-                child: const Text('Dismiss this build'),
-              ),
-            ),
-          ]),
+          ElevatedButton(
+            onPressed: (updateDownloading || updateStage != null)
+                ? null
+                : () => _downloadAndInstallUpdate(manual: true),
+            child: const Text('Update now'),
+          ),
         if (updateManualPath != null)
           Wrap(spacing: 8, children: [
             ElevatedButton(

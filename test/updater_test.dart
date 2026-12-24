@@ -31,7 +31,7 @@ void main() {
       expect(selectUpdateAsset(assets, 'PaperTrail-v0.2.0.dmg'), isNull);
     });
 
-    test('same-version patch detection and dismiss', () {
+    test('same-version patch detection, no dismissal', () {
       const installed = 'a|1|t1|sha256:x';
       const patched = 'a|2|t2|sha256:y';
       expect(
@@ -39,7 +39,6 @@ void main() {
               latestVersion: '0.2.0',
               currentVersion: '0.2.0',
               installedFingerprint: installed,
-              dismissedFingerprint: '',
               latestFingerprint: patched),
           isTrue);
       // No baseline yet: never a patch, caller records baseline.
@@ -48,26 +47,24 @@ void main() {
               latestVersion: '0.2.0',
               currentVersion: '0.2.0',
               installedFingerprint: '',
-              dismissedFingerprint: '',
               latestFingerprint: patched),
           isFalse);
-      // Dismissed exact asset stays quiet; a re-upload re-offers.
+      // Newer version and same-version patch both install;
+      // nothing dismisses them.
       expect(
           shouldOfferUpdate(
               latestVersion: '0.3.0',
               currentVersion: '0.2.0',
               installedFingerprint: installed,
-              dismissedFingerprint: patched,
               latestFingerprint: patched),
-          isFalse);
-      expect(
-          shouldOfferUpdate(
-              latestVersion: '0.3.0',
-              currentVersion: '0.2.0',
-              installedFingerprint: installed,
-              dismissedFingerprint: patched,
-              latestFingerprint: 'a|3|t3|sha256:z'),
           isTrue);
+      expect(
+          shouldOfferUpdate(
+              latestVersion: '0.2.0',
+              currentVersion: '0.2.0',
+              installedFingerprint: installed,
+              latestFingerprint: installed),
+          isFalse);
     });
   });
 
@@ -91,7 +88,8 @@ void main() {
       expect(macBundleFromExe('/usr/local/bin/x'), isNull);
     });
 
-    test('windows bat waits, installs silent, relaunches', () {
+    test('windows bat waits, backs up, installs silent, proves, rolls back',
+        () {
       final bat = windowsUpdateBatScript(
         pid: 42,
         installerPath: r'C:\Temp\PaperTrail-Setup-v0.2.0.exe',
@@ -99,9 +97,18 @@ void main() {
         exePath: r'C:\Users\x\AppData\Local\PaperTrail\papertrail_flutter.exe',
         pendingMarker: r'C:\p.txt',
         installedMarker: r'C:\i.txt',
+        backupDir: r'C:\Temp\PaperTrail-rollback',
+        expectedVersion: '0.2.0',
       );
+      expect(bat, contains('start /wait'));
       expect(bat, contains('/S /D='));
       expect(bat, contains('Wait-Process'));
+      // Backup before install, marker proof, rollback on failure.
+      expect(bat, contains('robocopy "%PT_INSTDIR%" "%PT_BACKUP%"'));
+      expect(bat, contains('version.txt'));
+      expect(bat, contains('if not "%PT_NEWVER%"=="%PT_VERSION%" goto failed'));
+      expect(bat, contains(':failed'));
+      expect(bat, contains('robocopy "%PT_BACKUP%" "%PT_INSTDIR%" /MIR'));
       expect(windowsPathSafeForBat(r'C:\ok\path'), isTrue);
       expect(windowsPathSafeForBat(r'C:\bad%PATH%\x'), isFalse);
       expect(windowsPathSafeForBat(''), isFalse);
@@ -109,19 +116,28 @@ void main() {
   });
 
   group('periodic check backoff and jitter', () {
-    test('success cadence, failure backoff capped', () {
-      expect(nextCheckDelay(consecutiveFailures: 0).inMinutes, 240);
-      expect(nextCheckDelay(consecutiveFailures: 1).inMinutes, 15);
-      expect(nextCheckDelay(consecutiveFailures: 2).inMinutes, 30);
-      expect(nextCheckDelay(consecutiveFailures: 3).inMinutes, 60);
-      expect(nextCheckDelay(consecutiveFailures: 9).inMinutes, 240);
-      expect(nextCheckDelay(consecutiveFailures: 100).inMinutes, 240);
+    test('fleet cadence ~10 min, failure backoff capped at 60', () {
+      expect(updateCheckDelay(0, 0.5), const Duration(minutes: 10));
+      expect(updateCheckDelay(1, 0.5), const Duration(minutes: 10));
+      expect(updateCheckDelay(2, 0.5), const Duration(minutes: 20));
+      expect(updateCheckDelay(3, 0.5), const Duration(minutes: 40));
+      expect(updateCheckDelay(9, 0.5), const Duration(minutes: 60));
     });
-    test('jitter stays within +/-10%', () {
-      final low = nextCheckDelay(consecutiveFailures: 0, jitter01: 0);
-      final high = nextCheckDelay(consecutiveFailures: 0, jitter01: 1);
-      expect(low.inMinutes, 216);
-      expect(high.inMinutes, 264);
+    test('jitter stays within +/-20%', () {
+      expect(updateCheckDelay(0, 0).inMinutes, 8);
+      expect(updateCheckDelay(0, 1).inMinutes, 12);
+    });
+    test('rate-limit wait from headers, capped', () {
+      final now = DateTime.utc(2026, 12, 24, 18);
+      expect(
+          rateLimitDelay(retryAfterSeconds: '120', nowUtc: now),
+          const Duration(minutes: 2));
+      expect(
+          rateLimitDelay(retryAfterSeconds: '999999', nowUtc: now),
+          const Duration(hours: 2));
+      expect(rateLimitDelay(nowUtc: now), isNull);
+      expect(machineRole('SERVER-SHAWNR'), 'server');
+      expect(machineRole('DESKTOP-SHAWNR'), 'client');
     });
   });
 
@@ -151,39 +167,31 @@ void main() {
     test('safe moment installs with no press, as soon as found', () {
       final d = autoUpdateDecision(
           manual: false,
-          dismissed: false,
           busy: false,
           fullscreen: false,
           nowUtc: now);
       expect(d.action, 'install');
     });
 
-    test('only busy, fullscreen, quiet, dismissed defer the restart', () {
-      String action(
-              {bool busy = false,
-              bool fs = false,
-              bool dis = false,
-              DateTime? at}) =>
+    test('only busy, fullscreen, quiet defer the restart', () {
+      String action({bool busy = false, bool fs = false, DateTime? at}) =>
           autoUpdateDecision(
                   manual: false,
-                  dismissed: dis,
                   busy: busy,
                   fullscreen: fs,
                   nowUtc: at ?? now)
               .action;
       expect(action(busy: true), 'defer');
       expect(action(fs: true), 'defer');
-      expect(action(dis: true), 'dismissed');
       // Thu work hours.
       expect(action(at: DateTime.utc(2026, 12, 24, 18)), 'defer');
       expect(action(), 'install');
     });
 
-    test('manual bypasses every deferral and dismiss', () {
+    test('manual bypasses fullscreen and quiet', () {
       final d = autoUpdateDecision(
           manual: true,
-          dismissed: true,
-          busy: true,
+          busy: false,
           fullscreen: true,
           nowUtc: DateTime.utc(2026, 12, 24, 18));
       expect(d.action, 'install');

@@ -98,46 +98,36 @@ String fingerprintFromAsset(Map<String, dynamic> asset) => assetFingerprint(
 /// Same-version patched build available? Mirrors Homestead's
 /// patch_available: the latest release is the SAME version as the
 /// installed app, a baseline fingerprint was recorded for the
-/// installed build, the latest asset's fingerprint differs from
-/// that baseline, and the user has not dismissed this exact asset.
-/// An empty baseline (first run with patch detection) is never a
-/// patch — the caller records the current asset as the baseline.
+/// installed build, and the latest asset's fingerprint differs
+/// from that baseline. There is no dismissal: a found update
+/// installs itself, and only the post-update changelog note is
+/// dismissible. An empty baseline (first run with patch
+/// detection) is never a patch — the caller records the current
+/// asset as the baseline.
 bool patchAvailable({
   required String latestVersion,
   required String currentVersion,
   required String installedFingerprint,
-  required String dismissedFingerprint,
   required String latestFingerprint,
 }) {
   return updateVersionSame(latestVersion, currentVersion) &&
       installedFingerprint.isNotEmpty &&
-      latestFingerprint != installedFingerprint &&
-      latestFingerprint != dismissedFingerprint;
+      latestFingerprint != installedFingerprint;
 }
 
-/// Should the banner offer this asset? A newer version, or a
-/// same-version patch — unless the user dismissed this exact asset
-/// (dismiss is per asset fingerprint, so a re-uploaded/patched
-/// asset is offered again, while the dismissed one stays quiet).
-/// Settings still offers "Update now" for a dismissed asset; only
-/// the banner is silenced.
+/// Should this asset be installed? A newer version, or a
+/// same-version patch. No dismissal blocks it.
 bool shouldOfferUpdate({
   required String latestVersion,
   required String currentVersion,
   required String installedFingerprint,
-  required String dismissedFingerprint,
   required String latestFingerprint,
 }) {
-  if (latestFingerprint == dismissedFingerprint &&
-      dismissedFingerprint.isNotEmpty) {
-    return false;
-  }
   return updateVersionNewer(latestVersion, currentVersion) ||
       patchAvailable(
         latestVersion: latestVersion,
         currentVersion: currentVersion,
         installedFingerprint: installedFingerprint,
-        dismissedFingerprint: dismissedFingerprint,
         latestFingerprint: latestFingerprint,
       );
 }
@@ -263,13 +253,16 @@ bool windowsPathSafeForBat(String path) =>
     !path.contains('\r');
 
 /// The Windows update batch file: wait for this app process to
-/// exit (so the installer can replace the running exe), run the
-/// NSIS installer silently (/S) into the current install folder
-/// (/D= must be the last argument and is intentionally unquoted —
-/// NSIS takes the rest of the command line, spaces included),
-/// promote the pending-update marker on success, then relaunch
-/// the app either way (new build on success, old build if the
-/// installer failed) and delete itself.
+/// exit (so the installer can replace the running exe), back up
+/// the current install folder, run the NSIS installer silently
+/// (/S) into the current install folder (/D= must be the last
+/// argument and is intentionally unquoted — NSIS takes the rest
+/// of the command line, spaces included), prove the new build
+/// landed (installer exit code, exe present, version.txt marker
+/// at the expected version and changed from the old marker when
+/// one existed), roll back to the backup when proof fails, and
+/// relaunch either way. The pending marker is promoted only on
+/// proof, so a rolled-back update is offered again.
 ///
 /// All paths must pass [windowsPathSafeForBat] first; the caller
 /// checks and falls back to the manual installer if not.
@@ -280,6 +273,8 @@ String windowsUpdateBatScript({
   required String exePath,
   required String pendingMarker,
   required String installedMarker,
+  required String backupDir,
+  required String expectedVersion,
 }) {
   return '@echo off\r\n'
       'setlocal\r\n'
@@ -289,15 +284,30 @@ String windowsUpdateBatScript({
       'set "PT_EXE=$exePath"\r\n'
       'set "PT_PENDING=$pendingMarker"\r\n'
       'set "PT_MARKER=$installedMarker"\r\n'
+      'set "PT_BACKUP=$backupDir"\r\n'
+      'set "PT_VERSION=$expectedVersion"\r\n'
       'powershell -NoProfile -Command "try { Wait-Process -Id %PT_PID% -Timeout 60 -ErrorAction Stop } catch {}" >nul 2>&1\r\n'
       'timeout /t 1 /nobreak >nul\r\n'
+      'set "PT_OLDMARK="\r\n'
+      'if exist "%PT_INSTDIR%\\version.txt" set /p PT_OLDMARK=<"%PT_INSTDIR%\\version.txt"\r\n'
+      'if exist "%PT_BACKUP%" rmdir /s /q "%PT_BACKUP%" >nul 2>&1\r\n'
+      'robocopy "%PT_INSTDIR%" "%PT_BACKUP%" /E /NFL /NDL /NJH /NJS /NP >nul 2>&1\r\n'
       'start /wait "" "%PT_INSTALLER%" /S /D=%PT_INSTDIR%\r\n'
-      'if errorlevel 1 goto failed\r\n'
+      'set PT_RC=%ERRORLEVEL%\r\n'
+      'if not "%PT_RC%"=="0" goto failed\r\n'
+      'if not exist "%PT_EXE%" goto failed\r\n'
+      'set "PT_NEWMARK="\r\n'
+      'if exist "%PT_INSTDIR%\\version.txt" set /p PT_NEWMARK=<"%PT_INSTDIR%\\version.txt"\r\n'
+      'set "PT_NEWVER="\r\n'
+      'for /f "tokens=1" %%V in ("%PT_NEWMARK%") do set "PT_NEWVER=%%V"\r\n'
+      'if not "%PT_NEWVER%"=="%PT_VERSION%" goto failed\r\n'
+      'if not "%PT_OLDMARK%"=="" if "%PT_NEWMARK%"=="%PT_OLDMARK%" goto failed\r\n'
       'move /Y "%PT_PENDING%" "%PT_MARKER%" >nul 2>&1\r\n'
       'del "%PT_INSTALLER%" >nul 2>&1\r\n'
       'goto relaunch\r\n'
       ':failed\r\n'
       'del "%PT_PENDING%" >nul 2>&1\r\n'
+      'if exist "%PT_BACKUP%\\papertrail_flutter.exe" robocopy "%PT_BACKUP%" "%PT_INSTDIR%" /MIR /NFL /NDL /NJH /NJS /NP >nul 2>&1\r\n'
       ':relaunch\r\n'
       'start "" "%PT_EXE%"\r\n'
       'del "%~f0"\r\n';
@@ -322,31 +332,49 @@ String windowsUpdateBatScript({
 // only its automatic install. All of this is pure so the policy
 // is unit-tested without Flutter or the network.
 
-/// Periodic check cadence while the app stays open.
-const int periodicCheckMinutes = 240;
-
 /// Re-check a deferred restart this often (busy/quiet/fullscreen).
 const int deferRecheckMinutes = 5;
 
-/// Delay before the next periodic check. Success: the normal
-/// cadence. Failure: exponential backoff 15m, 30m, 1h, 2h,
-/// capped at the normal cadence, so a GitHub outage or a dead
-/// network never turns into a hammer. [jitter01] is a caller-
-/// supplied 0..1 random value applying +/-10% jitter so a fleet
-/// of installs does not check in lockstep.
-Duration nextCheckDelay({required int consecutiveFailures, double jitter01 = 0.5}) {
-  int minutes;
-  if (consecutiveFailures <= 0) {
-    minutes = periodicCheckMinutes;
-  } else if (consecutiveFailures >= 5) {
-    minutes = periodicCheckMinutes;
-  } else {
-    minutes = 15 << (consecutiveFailures - 1);
-  }
-  final j = jitter01.clamp(0.0, 1.0);
-  final factor = 0.9 + 0.2 * j;
-  return Duration(milliseconds: (minutes * 60 * 1000 * factor).round());
+/// Next periodic check: ~10 min after success (fleet cadence),
+/// exponential backoff 10/20/40/60 min after failures, ±20%
+/// jitter either way so a fleet of installs never checks in
+/// lockstep. Periodic checks reuse the release ETag, so an
+/// unchanged release costs a 304.
+Duration updateCheckDelay(int failures, double jitter01) {
+  final baseMin = failures <= 0 ? 10 : (10 << (failures - 1)).clamp(10, 60);
+  final factor = 0.8 + 0.4 * jitter01.clamp(0.0, 1.0);
+  return Duration(seconds: (baseMin * 60 * factor).round());
 }
+
+/// How long to wait before the next check when GitHub rate
+/// limits us: Retry-After wins, else wait for the rate-limit
+/// reset, capped at 2h so a bogus header cannot park updates
+/// forever. Null when neither header is usable.
+Duration? rateLimitDelay({
+  String? retryAfterSeconds,
+  String? resetEpochSeconds,
+  required DateTime nowUtc,
+}) {
+  const cap = Duration(hours: 2);
+  final retry = int.tryParse((retryAfterSeconds ?? '').trim());
+  if (retry != null && retry > 0) {
+    final d = Duration(seconds: retry);
+    return d > cap ? cap : d;
+  }
+  final reset = int.tryParse((resetEpochSeconds ?? '').trim());
+  if (reset != null && reset > 0) {
+    final at = DateTime.fromMillisecondsSinceEpoch(reset * 1000, isUtc: true);
+    final d = at.difference(nowUtc.toUtc()) + const Duration(seconds: 5);
+    if (d <= Duration.zero) return const Duration(minutes: 1);
+    return d > cap ? cap : d;
+  }
+  return null;
+}
+
+/// Machine role for the diagnostics line: a hostname
+/// containing SERVER is the server copy.
+String machineRole(String hostname) =>
+    hostname.toUpperCase().contains('SERVER') ? 'server' : 'client';
 
 int _nthSundayDay(int year, int month, int n) {
   final firstWeekday = DateTime.utc(year, month, 1).weekday; // Mon=1..Sun=7
@@ -377,18 +405,17 @@ bool inQuietWorkHours(DateTime utc) {
 }
 
 /// Decide whether an available update may auto-install now.
-/// Returns (action, reason): action is 'install', 'defer', or
-/// 'dismissed'; reason is a short human string for the status
-/// line and diagnostics log. Manual installs bypass everything.
+/// Returns (action, reason): action is 'install' or 'defer';
+/// reason is a short human string for the status line and
+/// diagnostics log. Manual installs bypass fullscreen/quiet
+/// (the caller still defers manual installs while busy).
 ({String action, String reason}) autoUpdateDecision({
   required bool manual,
-  required bool dismissed,
   required bool busy,
   required bool fullscreen,
   required DateTime nowUtc,
 }) {
   if (manual) return (action: 'install', reason: 'manual');
-  if (dismissed) return (action: 'dismissed', reason: 'dismissed by you');
   if (busy) return (action: 'defer', reason: 'waiting until work finishes');
   if (fullscreen) {
     return (action: 'defer', reason: 'waiting until fullscreen ends');

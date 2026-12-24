@@ -65,6 +65,11 @@ Section "PaperTrail" SecApp
   Delete "$INSTDIR\flutter_windows.dll.old"
   Delete "$INSTDIR\data\app.so.old"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
+  ; Build marker the updater uses to prove a new build landed
+  ; (version + compile date/time; a same-version patch changes it).
+  FileOpen $0 "$INSTDIR\version.txt" w
+  FileWrite $0 "${APP_VERSION} ${__DATE__} ${__TIME__}"
+  FileClose $0
 
   ; Add/Remove Programs entry (per-user).
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PaperTrail" "DisplayName" "${APP_NAME}"
@@ -110,6 +115,7 @@ Section "Uninstall"
   Delete "$INSTDIR\flutter_windows.dll"
   Delete "$INSTDIR\*.dll"
   Delete "$INSTDIR\Uninstall.exe"
+  Delete "$INSTDIR\version.txt"
   RMDir /r "$INSTDIR\data"
   RMDir /r "$INSTDIR\fonts"
   RMDir "$INSTDIR"
