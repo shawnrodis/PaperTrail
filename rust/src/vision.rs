@@ -17,10 +17,14 @@ use crate::layout::{parse_layout_aspect, vision_prompt_preset, PageLayout, Prese
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use std::time::Duration;
 
-/// How long Ollama keeps the vision model loaded after each page.
-/// Refreshed by every request, so it stays resident for the whole
-/// conversion and unloads itself shortly after.
-pub const KEEP_ALIVE: &str = "10m";
+/// How long Ollama keeps the vision model loaded after each
+/// request. Refreshed by every page/strip, so it stays
+/// resident across a conversion, batch queue, and self-test
+/// categories (gaps are seconds), then frees its ~7 GB of
+/// VRAM a minute after work ends. Was 10m: closing the app
+/// left llama-server holding 81% VRAM (Shawn, 2026-12-24).
+/// App close also unloads explicitly (pt_unload_model).
+pub const KEEP_ALIVE: &str = "60s";
 
 /// Recovery-strip generation caps. A strip reply is a few
 /// paragraph blocks; 1536 predict tokens is generous and
@@ -47,6 +51,29 @@ pub fn strip_timeout(remaining: Duration) -> Option<Duration> {
         STRIP_TIMEOUT_SECS
     };
     Some(remaining.min(Duration::from_secs(cap)))
+}
+
+/// Unload the model from Ollama now (keep_alive 0), freeing
+/// VRAM. Best-effort and short-timeout: used on app close
+/// and after cancel/CUDA faults. `settle` waits for the
+/// runner to release VRAM before a retry reloads it; app
+/// close does not wait.
+pub fn unload_model_at(url: &str, model: &str, settle: bool) {
+    let Ok(client) = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(10))
+        .build() else { return };
+    let body = serde_json::json!({"model": model, "keep_alive": 0});
+    let _ = client
+        .post(format!("{}/api/generate",
+                      url.trim_end_matches('/')))
+        .json(&body)
+        .send();
+    crate::progress::log_line(format!(
+        "vision: unload requested for {model} (keep_alive 0)"));
+    if settle {
+        std::thread::sleep(Duration::from_secs(2));
+    }
 }
 
 pub struct VisionClient {
@@ -157,14 +184,7 @@ impl VisionClient {
     /// Best-effort — after a CUDA fault the runner may already be
     /// gone, which is the state we want anyway.
     fn unload_model(&self) {
-        let body = serde_json::json!({"model": self.model, "keep_alive": 0});
-        let _ = self.client
-            .post(format!("{}/api/generate", self.url))
-            .json(&body)
-            .timeout(Duration::from_secs(30))
-            .send();
-        // Give the runner a moment to actually release VRAM.
-        std::thread::sleep(Duration::from_secs(2));
+        unload_model_at(&self.url, &self.model, true);
     }
 
     /// Chat with the recovery ladder for transient Ollama/GPU
@@ -806,6 +826,8 @@ mod tests {
                    Some(Duration::from_secs(STRIP_TIMEOUT_SECS)));
         // Strip generation caps stay far below whole-page.
         assert!(STRIP_PREDICT <= 2048 && STRIP_CTX <= 8192);
+        // Model frees VRAM shortly after work ends, not 10m.
+        assert_eq!(KEEP_ALIVE, "60s");
         // Tier budgets: Quick strict, Deep thorough.
         crate::progress::set_recovery_budget_secs(45);
         assert_eq!(crate::progress::recovery_budget_secs(), 45);

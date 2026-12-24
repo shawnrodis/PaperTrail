@@ -956,6 +956,18 @@ pub extern "C" fn pt_ollama_check(url: *const c_char, model: *const c_char) -> *
 #[no_mangle]
 pub extern "C" fn pt_cancel() { progress::request_cancel(); }
 
+/// Unload the vision model from Ollama (keep_alive 0) so
+/// its VRAM frees when the app closes instead of sitting
+/// resident. Best-effort, short timeout, never panics.
+#[no_mangle]
+pub extern "C" fn pt_unload_model(url: *const c_char, model: *const c_char) {
+    let _ = std::panic::catch_unwind(|| {
+        let url = norm_url(cstr_to_string(url));
+        let model = norm_model(cstr_to_string(model));
+        vision::unload_model_at(&url, &model, false);
+    });
+}
+
 /// Live conversion progress JSON (stage/page/fraction/elapsed/
 /// eta/pages_per_min), polled by the UI while pt_convert runs
 /// on its background isolate.

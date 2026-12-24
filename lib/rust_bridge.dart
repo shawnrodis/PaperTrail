@@ -171,6 +171,26 @@ class RustBridge {
     } catch (_) {}
   }
 
+  /// Unload the vision model from Ollama so its VRAM frees
+  /// on app close instead of staying resident. Best-effort.
+  static void unloadModel(String ollamaUrl, String model) {
+    try {
+      final lib = _open();
+      final fn = lib.lookupFunction<
+          ffi.Void Function(ffi.Pointer<Utf8>, ffi.Pointer<Utf8>),
+          void Function(ffi.Pointer<Utf8>, ffi.Pointer<Utf8>)>(
+          'pt_unload_model');
+      final urlPtr = ollamaUrl.toNativeUtf8();
+      final modelPtr = model.toNativeUtf8();
+      try {
+        fn(urlPtr, modelPtr);
+      } finally {
+        calloc.free(urlPtr);
+        calloc.free(modelPtr);
+      }
+    } catch (_) {}
+  }
+
   /// Convert one scanned PDF to a rebuilt native-looking PDF via
   /// the Rust core (pt_convert). Returns the decoded JSON result;
   /// a conversion failure reported by the core comes back as

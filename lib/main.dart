@@ -405,7 +405,7 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   Settings settings = Settings();
   bool _settingsLoaded = false;
   int _settingsVersion = 0;
@@ -619,9 +619,26 @@ class _HomePageState extends State<HomePage>
           updateStage != null ||
           updateManualPath != null);
 
+  bool _modelUnloaded = false;
+
+  /// Free the vision model's VRAM when the app closes —
+  /// Ollama otherwise keeps it resident (llama-server held
+  /// ~7 GB after close). Idle unload is keep_alive in core.
+  void _unloadModel() {
+    if (_modelUnloaded) return;
+    _modelUnloaded = true;
+    RustBridge.unloadModel(settings.ollamaUrl, settings.model);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.detached) _unloadModel();
+  }
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _tabs = TabController(length: 3, vsync: this);
     coreVersion = RustBridge.tryVersion();
     loadSettings().then((s) async {
@@ -655,6 +672,8 @@ class _HomePageState extends State<HomePage>
 
   @override
   void dispose() {
+    _unloadModel();
+    WidgetsBinding.instance.removeObserver(this);
     _tabs.dispose();
     _outputController.dispose();
     _logScroll.dispose();
