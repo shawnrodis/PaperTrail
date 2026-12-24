@@ -12,6 +12,14 @@ and photo crops — instead of a blurry page scan. Windows and Mac.
 
 ## What's new in v0.2.0
 
+Patched (2026-12-24): crash-on-first-launch rollback — the
+backup of the old build is now kept until the new build
+proves its first launch; if it crashes before that, the next
+launch restores the old build automatically and that exact
+build is not auto-installed again (Reinstall / patch forces
+it). Same v0.2.0, rebuilt in place; the in-app update check
+offers it as a patched build.
+
 Patched (2026-12-24): update timing simplified — an update
 installs and restarts as soon as it is found, deferring only
 while converting or over a fullscreen app. Same v0.2.0, rebuilt in

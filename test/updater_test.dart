@@ -115,6 +115,41 @@ void main() {
     });
   });
 
+  group('crash-on-first-launch guard', () {
+    test('first start proceeds, second without proof rolls back', () {
+      expect(firstLaunchDecision(0), FirstLaunchDecision.proceed);
+      expect(firstLaunchDecision(1), FirstLaunchDecision.rollback);
+      expect(firstLaunchDecision(2), FirstLaunchDecision.rollback);
+    });
+
+    test('mac helper keeps the backup until first-launch proof', () {
+      // Install-failure rollback still restores it...
+      expect(macUpdateHelperScript, contains('mv "\$BACKUP" "\$TARGET"'));
+      // ...but a successful install no longer deletes it; the
+      // app deletes it once the new build proves itself.
+      expect(macUpdateHelperScript.contains('rm -rf "\$BACKUP"\nrm -f'),
+          isFalse);
+      expect(macUpdateHelperScript, contains('kept until'));
+    });
+
+    test('rollback helpers restore the backup and relaunch', () {
+      expect(macRollbackHelperScript.contains(r'\$'), isFalse);
+      expect(macRollbackHelperScript, contains('mv "\$BACKUP" "\$TARGET"'));
+      expect(macRollbackHelperScript, contains('open "\$TARGET"'));
+      final bat = windowsRollbackBatScript(
+        pid: 42,
+        installDir: r'C:\Users\x\AppData\Local\PaperTrail',
+        exePath: r'C:\Users\x\AppData\Local\PaperTrail\papertrail_flutter.exe',
+        backupDir: r'C:\Temp\PaperTrail-rollback',
+      );
+      expect(bat, contains('Wait-Process'));
+      expect(bat,
+          contains('robocopy "%PT_BACKUP%" "%PT_INSTDIR%" /MIR'));
+      expect(bat, contains('papertrail_flutter.exe'));
+      expect(bat, contains('start "" "%PT_EXE%"'));
+    });
+  });
+
   group('periodic check backoff and jitter', () {
     test('fleet cadence ~10 min, failure backoff capped at 60', () {
       expect(updateCheckDelay(0, 0.5), const Duration(minutes: 10));

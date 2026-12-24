@@ -236,7 +236,8 @@ if ! open "$TARGET"; then
   exit 1
 fi
 echo "helper: update installed and relaunched"
-rm -rf "$BACKUP"
+# Backup bundle is kept until the new build proves its first
+# launch (crash-on-first-launch guard in the app deletes it).
 rm -f "$DMG"
 exit 0
 ''';
@@ -261,8 +262,11 @@ bool windowsPathSafeForBat(String path) =>
 /// landed (installer exit code, exe present, version.txt marker
 /// at the expected version and changed from the old marker when
 /// one existed), roll back to the backup when proof fails, and
-/// relaunch either way. The pending marker is promoted only on
-/// proof, so a rolled-back update is offered again.
+/// relaunch either way. The backup is kept after a proven
+/// install until the new build's first launch succeeds
+/// (crash-on-first-launch guard in the app deletes it); the
+/// pending marker is promoted only on proof, so a
+/// rolled-back update is offered again.
 ///
 /// All paths must pass [windowsPathSafeForBat] first; the caller
 /// checks and falls back to the manual installer if not.
@@ -312,6 +316,65 @@ String windowsUpdateBatScript({
       'start "" "%PT_EXE%"\r\n'
       'del "%~f0"\r\n';
 }
+
+/// Crash-on-first-launch rollback (Windows): the new build
+/// started, never proved itself, and was relaunched — restore
+/// the backed-up install folder over it and relaunch the old
+/// build. Spawned by the crashing build itself on its second
+/// start; waits for that process to exit first.
+String windowsRollbackBatScript({
+  required int pid,
+  required String installDir,
+  required String exePath,
+  required String backupDir,
+}) {
+  return '@echo off\r\n'
+      'setlocal\r\n'
+      'set "PT_PID=$pid"\r\n'
+      'set "PT_INSTDIR=$installDir"\r\n'
+      'set "PT_EXE=$exePath"\r\n'
+      'set "PT_BACKUP=$backupDir"\r\n'
+      'powershell -NoProfile -Command "try { Wait-Process -Id %PT_PID% -Timeout 60 -ErrorAction Stop } catch {}" >nul 2>&1\r\n'
+      'timeout /t 1 /nobreak >nul\r\n'
+      'if exist "%PT_BACKUP%\\papertrail_flutter.exe" robocopy "%PT_BACKUP%" "%PT_INSTDIR%" /MIR /NFL /NDL /NJH /NJS /NP >nul 2>&1\r\n'
+      'start "" "%PT_EXE%"\r\n'
+      'del "%~f0"\r\n';
+}
+
+/// Crash-on-first-launch rollback (macOS): swap the kept backup
+/// bundle back in and relaunch it. RAW string, argv paths only:
+///   argv: pid target_app backup_app log_file
+const String macRollbackHelperScript = r'''#!/bin/sh
+# PaperTrail macOS crash-on-first-launch rollback.
+# argv: pid target backup log
+PID="$1"; TARGET="$2"; BACKUP="$3"; LOG="$4"
+exec >>"$LOG" 2>&1
+echo "rollback: waiting for pid $PID"
+i=0
+while kill -0 "$PID" 2>/dev/null; do
+  i=$((i+1))
+  if [ "$i" -gt 600 ]; then echo "rollback: app did not quit in 60s, aborting"; exit 1; fi
+  sleep 0.1
+done
+if [ ! -e "$BACKUP" ]; then echo "rollback: no backup bundle"; open "$TARGET"; exit 1; fi
+rm -rf "$TARGET"
+mv "$BACKUP" "$TARGET"
+xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null
+open "$TARGET"
+echo "rollback: old build restored and relaunched"
+exit 0
+''';
+
+/// First-launch guard decision for a pending update that has
+/// landed (marker promoted / version proven): attempts counts
+/// starts of the new build that never reached proof. The first
+/// start proceeds (and proofs itself once the window is up); a
+/// second start with no proof means the first crashed, so roll
+/// back instead of running the bad build again.
+enum FirstLaunchDecision { proceed, rollback }
+
+FirstLaunchDecision firstLaunchDecision(int attempts) =>
+    attempts >= 1 ? FirstLaunchDecision.rollback : FirstLaunchDecision.proceed;
 
 // -------------------------------------------------- auto-update policy
 //

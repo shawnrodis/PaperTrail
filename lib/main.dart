@@ -185,18 +185,28 @@ Future<void> _initDiagnostics(Settings s) async {
 //    Parsed so old state files load, then cleared — it no longer
 //    blocks an automatic update.
 //  - etag: last GitHub release ETag, for 304 periodic checks.
-// The pending/installed marker files bridge the quit-and-relaunch
-// gap: before installing, the new fingerprint is written to the
-// pending marker; the Windows .bat / macOS helper promotes it to
-// the installed marker only after a successful install, and
-// deletes it on failure/rollback — so the next launch records
-// exactly what actually landed, and a rolled-back update is
-// offered again instead of being silently swallowed.
+//  - failedFingerprint/failedCount: builds that failed to land
+//    or crashed on first launch, auto-blocked after two
+//    failures (manual Check/Reinstall still works).
+// The pending record + marker files bridge the quit-and-relaunch
+// gap: before installing, the pending update (fingerprint,
+// version, backup path, first-launch attempts) is written; the
+// Windows .bat / macOS helper promotes the pending marker only
+// after a proven install and deletes it on failure/rollback,
+// keeping the backup of the old build either way. On the next
+// start the app reconciles: landed + first start = proof once
+// the window is up (changelog armed, backup deleted); landed +
+// second start with no proof = the new build crashed on first
+// launch, so roll back to the kept backup and block that
+// build; not landed = count the failure and offer again
+// (auto-blocked after two).
 
 class UpdateState {
   String installedFingerprint;
   String dismissedFingerprint;
   String etag;
+  String failedFingerprint;
+  int failedCount;
   // Version whose post-update changelog note is pending, and
   // whether it was dismissed. Set when a self-update lands.
   String changelogVersion;
@@ -205,9 +215,36 @@ class UpdateState {
     this.installedFingerprint = '',
     this.dismissedFingerprint = '',
     this.etag = '',
+    this.failedFingerprint = '',
+    this.failedCount = 0,
     this.changelogVersion = '',
     this.changelogDismissed = false,
   });
+}
+
+class PendingUpdate {
+  String fingerprint;
+  String version;
+  int attempts;
+  String backupPath;
+  PendingUpdate({
+    this.fingerprint = '',
+    this.version = '',
+    this.attempts = 0,
+    this.backupPath = '',
+  });
+  Map<String, dynamic> toJson() => {
+        'fingerprint': fingerprint,
+        'version': version,
+        'attempts': attempts,
+        'backupPath': backupPath,
+      };
+  static PendingUpdate fromJson(Map<String, dynamic> j) => PendingUpdate(
+        fingerprint: (j['fingerprint'] as String?) ?? '',
+        version: (j['version'] as String?) ?? '',
+        attempts: (j['attempts'] as int?) ?? 0,
+        backupPath: (j['backupPath'] as String?) ?? '',
+      );
 }
 
 Future<Directory> _updateStateDir() async {
@@ -225,6 +262,41 @@ Future<File> _pendingMarkerFile() async => File(
 Future<File> _installedMarkerFile() async => File(
     p.join((await _updateStateDir()).path, 'papertrail_update_installed.txt'));
 
+Future<File> _pendingUpdateFile() async => File(
+    p.join((await _updateStateDir()).path, 'papertrail_update_pending.json'));
+
+Future<PendingUpdate?> loadPendingUpdate() async {
+  try {
+    final f = await _pendingUpdateFile();
+    if (await f.exists()) {
+      return PendingUpdate.fromJson(
+          jsonDecode(await f.readAsString()) as Map<String, dynamic>);
+    }
+  } catch (_) {}
+  return null;
+}
+
+Future<void> savePendingUpdate(PendingUpdate pending) async {
+  try {
+    final f = await _pendingUpdateFile();
+    await f.writeAsString(jsonEncode(pending.toJson()));
+  } catch (_) {}
+}
+
+Future<void> clearPendingUpdate() async {
+  try {
+    final f = await _pendingUpdateFile();
+    if (await f.exists()) await f.delete();
+  } catch (_) {}
+  try {
+    final marker = await _pendingMarkerFile();
+    if (await marker.exists()) await marker.delete();
+  } catch (_) {}
+}
+
+/// Persisted state only. The pending/installed markers are
+/// reconciled by _reconcilePendingUpdate, which needs to see
+/// them before anything consumes them.
 Future<UpdateState> loadUpdateState() async {
   final state = UpdateState();
   try {
@@ -237,31 +309,11 @@ Future<UpdateState> loadUpdateState() async {
       // install themselves now.
       state.dismissedFingerprint = '';
       state.etag = (j['etag'] as String?) ?? '';
+      state.failedFingerprint =
+          (j['failedFingerprint'] as String?) ?? '';
+      state.failedCount = (j['failedCount'] as int?) ?? 0;
       state.changelogVersion = (j['changelogVersion'] as String?) ?? '';
       state.changelogDismissed = j['changelogDismissed'] as bool? ?? false;
-    }
-  } catch (_) {}
-  try {
-    final marker = await _installedMarkerFile();
-    final pending = await _pendingMarkerFile();
-    if (await marker.exists()) {
-      // A self-update landed since last launch: record its asset
-      // fingerprint as installed.
-      final fp = (await marker.readAsString()).trim();
-      if (fp.isNotEmpty) {
-        state.installedFingerprint = fp;
-        // Show the dismissible changelog note for this build.
-        state.changelogVersion = appVersion;
-        state.changelogDismissed = false;
-      }
-      await marker.delete();
-      if (await pending.exists()) await pending.delete();
-      await saveUpdateState(state);
-    } else if (await pending.exists()) {
-      // A pending marker with no promotion means the install
-      // failed or rolled back (or never ran): drop it so the
-      // update is offered again on this launch's check.
-      await pending.delete();
     }
   } catch (_) {}
   return state;
@@ -274,6 +326,8 @@ Future<void> saveUpdateState(UpdateState state) async {
       'installedFingerprint': state.installedFingerprint,
       'dismissedFingerprint': state.dismissedFingerprint,
       'etag': state.etag,
+      'failedFingerprint': state.failedFingerprint,
+      'failedCount': state.failedCount,
       'changelogVersion': state.changelogVersion,
       'changelogDismissed': state.changelogDismissed,
     }));
@@ -641,6 +695,9 @@ class _HomePageState extends State<HomePage>
   Duration? _rateLimitWait;
   final Random _updateRandom = Random();
   UpdateState _updateState = UpdateState();
+  // Pending update awaiting first-launch proof (see
+  // _reconcilePendingUpdate / _proveFirstLaunch).
+  PendingUpdate? _pendingProof;
 
   /// Work an automatic restart must never interrupt.
   bool get _updateBusy =>
@@ -722,10 +779,21 @@ class _HomePageState extends State<HomePage>
       // patch baseline is known before deciding.
       await _loadBatchQueue();
       _updateState = await loadUpdateState();
+      // Reconcile any pending update first (landed / crashed /
+      // failed — may roll back and exit), then the on-opening
+      // check; periodic checks follow while open.
+      await _reconcilePendingUpdate();
+      if (!mounted) return;
       // Opening check now, then periodic checks while open
       // (backoff + jitter on failure, see _scheduleNextCheck).
       _checkUpdates(fresh: true);
       _scheduleNextCheck();
+      // First-launch proof: the window is up and settings
+      // loaded, so this build works. Arm the changelog note,
+      // drop the rollback backup, clear the pending record.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _proveFirstLaunch();
+      });
       // Ollama status on opening too, so Convert/Settings show
       // ready / not-ready without a manual check first.
       _checkOllama();
@@ -1620,6 +1688,184 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
     _scheduleDeferRecheck();
   }
 
+  /// Reconcile a pending update against the build actually
+  /// running. Landed = helper promoted the marker, or (manual
+  /// installer) the pending version is the running version.
+  /// Landed + no prior attempt: count the attempt and proof in
+  /// _proveFirstLaunch. Landed + attempt already counted: the
+  /// new build crashed before proof — roll back to the kept
+  /// backup, block that build from auto-reinstalling, exit.
+  /// Not landed: count the failure (auto-blocked after two).
+  Future<void> _reconcilePendingUpdate() async {
+    final pending = await loadPendingUpdate();
+    if (pending == null || pending.fingerprint.isEmpty) {
+      // No pending record: an installed marker left by a build
+      // from before the guard existed still records what
+      // landed, exactly as loadUpdateState used to.
+      try {
+        final marker = await _installedMarkerFile();
+        if (await marker.exists()) {
+          final fp = (await marker.readAsString()).trim();
+          if (fp.isNotEmpty) {
+            _updateState.installedFingerprint = fp;
+            _updateState.changelogVersion = appVersion;
+            _updateState.changelogDismissed = false;
+            await saveUpdateState(_updateState);
+          }
+          await marker.delete();
+        }
+        final pendingMarker = await _pendingMarkerFile();
+        if (await pendingMarker.exists()) await pendingMarker.delete();
+      } catch (_) {}
+      return;
+    }
+    var markerFp = '';
+    try {
+      final marker = await _installedMarkerFile();
+      if (await marker.exists()) {
+        markerFp = (await marker.readAsString()).trim();
+      }
+    } catch (_) {}
+    final landed = markerFp == pending.fingerprint ||
+        (markerFp.isEmpty &&
+            updateVersionSame(pending.version, appVersion) &&
+            pending.fingerprint.startsWith(
+                '${expectedUpdateAssetName(appVersion, Platform.isMacOS)}|') &&
+            _updateState.installedFingerprint != pending.fingerprint &&
+            pending.attempts > 0);
+    // A manual-installer landing has attempts == 0 and no
+    // marker; version equality alone cannot tell it from a
+    // same-version patch that never landed, so only the
+    // marker (or a counted attempt) proves a patch. A newer
+    // version running proves itself.
+    final landedNewer = markerFp.isEmpty &&
+        pending.attempts == 0 &&
+        updateVersionSame(pending.version, appVersion) &&
+        _updateState.installedFingerprint.isNotEmpty &&
+        !_updateState.installedFingerprint.startsWith(
+            '${expectedUpdateAssetName(appVersion, Platform.isMacOS)}|');
+    if (landed || landedNewer) {
+      if (firstLaunchDecision(pending.attempts) ==
+          FirstLaunchDecision.rollback) {
+        diag.log('update: v${pending.version} crashed on first '
+            'launch; rolling back');
+        diag.flush();
+        _updateState.failedFingerprint = pending.fingerprint;
+        _updateState.failedCount = 2;
+        await saveUpdateState(_updateState);
+        await clearPendingUpdate();
+        try {
+          final marker = await _installedMarkerFile();
+          if (await marker.exists()) await marker.delete();
+        } catch (_) {}
+        await _rollbackPending(pending);
+        return; // _rollbackPending exits on success
+      }
+      pending.attempts++;
+      await savePendingUpdate(pending);
+      _pendingProof = pending;
+      diag.log('update: first launch of v${pending.version} '
+          'after update; proof pending');
+      diag.flush();
+      return;
+    }
+    // Not landed: install failed / rolled back / never ran.
+    diag.log('update: v${pending.version} did not land; '
+        'counting the failure');
+    diag.flush();
+    if (_updateState.failedFingerprint == pending.fingerprint) {
+      _updateState.failedCount++;
+    } else {
+      _updateState.failedFingerprint = pending.fingerprint;
+      _updateState.failedCount = 1;
+    }
+    await saveUpdateState(_updateState);
+    await clearPendingUpdate();
+    try {
+      final marker = await _installedMarkerFile();
+      if (await marker.exists()) await marker.delete();
+    } catch (_) {}
+  }
+
+  Future<void> _proveFirstLaunch() async {
+    final pending = _pendingProof;
+    if (pending == null) return;
+    _pendingProof = null;
+    _updateState.installedFingerprint = pending.fingerprint;
+    if (_updateState.failedFingerprint == pending.fingerprint) {
+      _updateState.failedFingerprint = '';
+      _updateState.failedCount = 0;
+    }
+    _updateState.changelogVersion = appVersion;
+    _updateState.changelogDismissed = false;
+    await saveUpdateState(_updateState);
+    await clearPendingUpdate();
+    try {
+      final marker = await _installedMarkerFile();
+      if (await marker.exists()) await marker.delete();
+    } catch (_) {}
+    // Proven: the rollback backup has done its job.
+    try {
+      if (pending.backupPath.isNotEmpty) {
+        final backup = Directory(pending.backupPath);
+        if (await backup.exists()) await backup.delete(recursive: true);
+      }
+    } catch (_) {}
+    diag.log('update: v${pending.version} proven on first launch');
+    diag.flush();
+    if (mounted) setState(() {});
+  }
+
+  /// Spawn the rollback helper for a crashed first launch and
+  /// exit; the helper restores the backup and relaunches the
+  /// old build. If the helper cannot spawn, keep running the
+  /// new build rather than stranding the user with nothing.
+  Future<void> _rollbackPending(PendingUpdate pending) async {
+    try {
+      if (Platform.isMacOS) {
+        final bundle = macBundleFromExe(Platform.resolvedExecutable);
+        if (bundle == null || pending.backupPath.isEmpty) return;
+        final helper = File(p.join(Directory.systemTemp.path,
+            'papertrail-rollback-helper.sh'));
+        await helper.writeAsString(macRollbackHelperScript);
+        try {
+          await Process.run('chmod', ['755', helper.path]);
+        } catch (_) {}
+        await Process.start(
+          '/bin/sh',
+          [
+            helper.path,
+            '$pid',
+            bundle,
+            pending.backupPath,
+            p.join(Directory.systemTemp.path, 'papertrail-rollback.log'),
+          ],
+          mode: ProcessStartMode.detached,
+        );
+        exit(0);
+      } else {
+        final exePath = Platform.resolvedExecutable;
+        final installDir = p.dirname(exePath);
+        final paths = [installDir, exePath, pending.backupPath];
+        if (!paths.every(windowsPathSafeForBat)) return;
+        final bat = File(
+            p.join(Directory.systemTemp.path, 'PaperTrail-rollback.bat'));
+        await bat.writeAsString(windowsRollbackBatScript(
+          pid: pid,
+          installDir: installDir,
+          exePath: exePath,
+          backupDir: pending.backupPath,
+        ));
+        await Process.start('cmd', ['/C', bat.path],
+            mode: ProcessStartMode.detached);
+        exit(0);
+      }
+    } catch (e) {
+      diag.log('update rollback failed to spawn: $e');
+      diag.flush();
+    }
+  }
+
   Future<void> _checkUpdates({bool manual = false, bool fresh = false}) async {
     if (!mounted) return;
     if (updateChecking || updateDownloading) {
@@ -1631,6 +1877,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
       updateStatus = 'Checking…';
     });
     var available = false;
+    var blocked = false;
     try {
       // Opening check fetches fresh: a 304 there would strand an
       // update found (and deferred) in a previous session.
@@ -1670,10 +1917,17 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
         installedFingerprint: _updateState.installedFingerprint,
         latestFingerprint: fingerprint,
       );
+      // A build that failed to land / crashed on first launch
+      // is not auto-retried; manual Check/Reinstall still
+      // installs it.
+      blocked = !manual &&
+          _updateState.failedFingerprint == fingerprint &&
+          _updateState.failedCount >= 2;
       _updateFailures = 0;
       _setUpdateDiag('checked ${DateTime.now().toIso8601String()}, '
           'latest v$tag, running v$appVersion, '
-          '${newer ? 'newer version available' : patched ? 'patched build available' : 'up to date'}');
+          '${newer ? 'newer version available' : patched ? 'patched build available' : 'up to date'}'
+          '${blocked ? ' (auto blocked after failures)' : ''}');
       if (!mounted) return;
       setState(() {
         // Keep the release notes for the changelog note/banner.
@@ -1682,9 +1936,11 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
         if (newer || patched) {
           _recordLatestAsset(tag, latest.asset, latest.expected);
           updateIsPatch = patched;
-          updateStatus = updateIsPatch
-              ? 'Patched build available — v$tag was rebuilt since you installed it.'
-              : 'Update available: v$tag (you have v$appVersion).';
+          updateStatus = blocked
+              ? 'Update v$tag failed before, so it will not auto-retry. Use Reinstall / patch to try again.'
+              : updateIsPatch
+                  ? 'Patched build available — v$tag was rebuilt since you installed it.'
+                  : 'Update available: v$tag (you have v$appVersion).';
           available = true;
         } else {
           _clearLatestAsset();
@@ -1706,7 +1962,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
     }
     if (mounted) setState(() => updateChecking = false);
     _scheduleNextCheck();
-    if (!available) return;
+    if (!available || blocked) return;
     // Manual Check installs right away (busy work still defers,
     // keeping the bypass); automatic installs at a safe moment.
     if (manual) {
@@ -1990,16 +2246,36 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
     }
   }
 
-  /// Hand a verified download to the platform installer,
-  /// recording the pending fingerprint marker first (promoted
-  /// only on success; see loadUpdateState).
-  Future<void> _installDownloaded(File dest) async {
+  /// Record the pending update (fingerprint, version, backup
+  /// path, attempts) plus the pending marker the helper
+  /// promotes on a proven install. The backup path must match
+  /// where the platform helper keeps the old build.
+  Future<void> _recordPendingUpdate() async {
+    final pending = PendingUpdate(
+      fingerprint: updateFingerprint,
+      version: updateTag ?? '',
+      attempts: 0,
+      backupPath: Platform.isMacOS
+          ? p.join(
+              p.dirname(
+                  macBundleFromExe(Platform.resolvedExecutable) ?? ''),
+              '.PaperTrail.app.update-backup')
+          : p.join(Directory.systemTemp.path, 'PaperTrail-rollback'),
+    );
+    await savePendingUpdate(pending);
     try {
-      final pending = await _pendingMarkerFile();
-      final marker = await _installedMarkerFile();
-      if (await marker.exists()) await marker.delete();
-      await pending.writeAsString(updateFingerprint);
+      final markerFile = await _pendingMarkerFile();
+      final installed = await _installedMarkerFile();
+      if (await installed.exists()) await installed.delete();
+      await markerFile.writeAsString(updateFingerprint);
     } catch (_) {}
+  }
+
+  /// Hand a verified download to the platform installer,
+  /// recording the pending update first (see
+  /// _reconcilePendingUpdate).
+  Future<void> _installDownloaded(File dest) async {
+    await _recordPendingUpdate();
     if (Platform.isMacOS) {
       await _installMacUpdate(dest);
     } else {
@@ -2221,12 +2497,9 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
       diag.log('update install failed (macOS staging): $msg');
       diag.flush();
       // Manual fallback: keep the downloaded .dmg, drop the
-      // pending marker so the update is offered again if the
+      // pending record so the update is offered again if the
       // manual install does not happen, and keep running.
-      try {
-        final pending = await _pendingMarkerFile();
-        if (await pending.exists()) await pending.delete();
-      } catch (_) {}
+      await clearPendingUpdate();
       if (!mounted) return;
       setState(() {
         updateDownloading = false;
