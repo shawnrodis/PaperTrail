@@ -22,6 +22,30 @@ use std::time::Duration;
 /// conversion and unloads itself shortly after.
 pub const KEEP_ALIVE: &str = "10m";
 
+/// Recovery-strip generation caps. A strip reply is a few
+/// paragraph blocks; 1536 predict tokens is generous and
+/// bounds a rambling reply to well under a minute.
+pub const STRIP_CTX: u32 = 6144;
+pub const STRIP_PREDICT: u32 = 1536;
+/// Hard per-strip timeout and total recovery budget per page.
+/// Recovery is a quality bonus on top of a usable whole-page
+/// layout; it must never grind for minutes (Quick learn
+/// owners-manual recovery alone took 291s + 200s).
+pub const STRIP_TIMEOUT_SECS: u64 = 60;
+
+/// Timeout for the next strip given the page budget left.
+/// None = budget exhausted, skip remaining recovery.
+pub fn strip_timeout(remaining: Duration) -> Option<Duration> {
+    if remaining < Duration::from_secs(5) { return None; }
+    // Deep learn (budget >90s) may spend longer per strip.
+    let cap = if crate::progress::recovery_budget_secs() > 90 {
+        90
+    } else {
+        STRIP_TIMEOUT_SECS
+    };
+    Some(remaining.min(Duration::from_secs(cap)))
+}
+
 pub struct VisionClient {
     client: reqwest::blocking::Client,
     url: String,
@@ -48,6 +72,13 @@ impl VisionClient {
     /// at the token limit (done_reason=length), so the layout
     /// is missing whatever came after the cut.
     fn chat_with(&self, prompt: &str, png: &[u8], num_ctx: u32, num_predict: u32)
+        -> Result<(String, bool), String> {
+        self.chat_with_timeout(prompt, png, num_ctx, num_predict,
+                               Duration::from_secs(240))
+    }
+
+    fn chat_with_timeout(&self, prompt: &str, png: &[u8], num_ctx: u32,
+                         num_predict: u32, timeout: Duration)
         -> Result<(String, bool), String> {
         let body = serde_json::json!({
             "model": self.model,
@@ -76,7 +107,7 @@ impl VisionClient {
             let client = self.client.clone();
             let url = format!("{}/api/chat", self.url);
             std::thread::spawn(move || {
-                let r = client.post(url).json(&body).send()
+                let r = client.post(url).json(&body).timeout(timeout).send()
                     .map_err(|e| format!("Ollama vision request failed: {e}"));
                 let _ = tx.send(r);
             });
@@ -325,6 +356,26 @@ impl VisionClient {
         Ok(layout)
     }
 
+    /// One recovery-strip ask. Strips previously went through
+    /// chat_resilient: ctx 16384, predict 6144, grid overlay,
+    /// 240s timeout, ladder retries — a strip where the model
+    /// rambled per-line generated thousands of tokens and one
+    /// owners-manual recovery stage ran 291s (Quick learn
+    /// 2026-12-24, GPU pinned 99%). A strip needs a fraction
+    /// of that: small ctx/predict, hard timeout, no ladder —
+    /// a failed strip just keeps the whole-page text.
+    fn chat_strip(&self, page: u32, prompt: &str, png: &[u8],
+                  timeout: Duration) -> Result<String, String> {
+        let t = std::time::Instant::now();
+        let (reply, truncated) = self.chat_with_timeout(
+            prompt, png, STRIP_CTX, STRIP_PREDICT, timeout)?;
+        crate::progress::log_line(format!(
+            "page {page} recovery strip: {}ms, reply {} bytes{}",
+            t.elapsed().as_millis(), reply.len(),
+            if truncated { " (truncated at predict cap)" } else { "" }));
+        Ok(reply)
+    }
+
     /// Transcribe one page region (a column strip or a
     /// coverage-crop area) in chunks, returning blocks with
     /// page-normalized bboxes. Bundle 59c18572: the whole-page
@@ -333,7 +384,8 @@ impl VisionClient {
     /// column at a time is a task the model actually finishes.
     fn transcribe_region(&self, page: u32, image: &image::RgbImage,
                          region: crate::layout::BBox,
-                         page_w_pt: f32, page_h_pt: f32)
+                         page_w_pt: f32, page_h_pt: f32,
+                         deadline: std::time::Instant)
         -> Result<Vec<crate::layout::Block>, String> {
         use crate::layout::BlockKind;
         let (iw, ih) = (image.width(), image.height());
@@ -371,14 +423,24 @@ impl VisionClient {
             // Upscale thin/small strips: a 9pt footer line in
             // a short strip is illegible at native size and
             // the model returns nothing for it.
-            let crop = if crop.width() < 1400 || crop.height() < 320 {
-                let scale = (1400.0 / crop.width() as f32)
-                    .max(320.0 / crop.height() as f32).min(3.0);
-                image::imageops::resize(&crop,
-                    (crop.width() as f32 * scale) as u32,
-                    (crop.height() as f32 * scale) as u32,
-                    image::imageops::FilterType::Triangle)
-            } else { crop };
+            // Cap strip size: full-width regions arrived at
+            // native ~2550px wide, inflating vision tokens.
+            // Upscale only thin strips, never past the cap.
+            let crop = {
+                let mut scale = 1.0f32;
+                if crop.width() > 1400 {
+                    scale = 1400.0 / crop.width() as f32;
+                } else if crop.height() < 320 {
+                    scale = (320.0 / crop.height() as f32).min(3.0)
+                        .min(1600.0 / crop.width() as f32);
+                }
+                if (scale - 1.0).abs() > 0.01 {
+                    image::imageops::resize(&crop,
+                        ((crop.width() as f32 * scale) as u32).max(1),
+                        ((crop.height() as f32 * scale) as u32).max(1),
+                        image::imageops::FilterType::Triangle)
+                } else { crop }
+            };
             let mut png = std::io::Cursor::new(Vec::new());
             image::DynamicImage::ImageRgb8(crop)
                 .write_to(&mut png, image::ImageFormat::Png)
@@ -397,7 +459,14 @@ impl VisionClient {
                 printed here; if a word is cut off at the strip edge, \
                 OMIT that word entirely — never transcribe a partial \
                 word fragment.";
-            let (reply, _notes) = self.chat_resilient(page, prompt, &png.into_inner())?;
+            let Some(timeout) = strip_timeout(
+                deadline.saturating_duration_since(std::time::Instant::now()))
+            else {
+                crate::progress::log_line(format!(
+                    "page {page} recovery budget exhausted,                      skipping remaining strip chunks"));
+                break;
+            };
+            let reply = self.chat_strip(page, prompt, &png.into_inner(), timeout)?;
             let aspect = Some((rw as f32 * page_w_pt / iw as f32)
                 / (h as f32 * page_h_pt / ih as f32).max(1.0));
             let layout = parse_layout_aspect(&reply, aspect)
@@ -463,11 +532,15 @@ impl VisionClient {
         crate::progress::log_line(format!(
             "page {page} recovery re-ask: {why}"));
         crate::progress::stage("recovering untranscribed regions");
+        let budget_secs = crate::progress::recovery_budget_secs();
+        let deadline = std::time::Instant::now()
+            + Duration::from_secs(budget_secs);
+        let recovery_start = std::time::Instant::now();
         let recovered = if let Some(columns) = &before.columns {
             let mut strips = Vec::new();
             for (ci, col) in columns.iter().enumerate() {
                 match self.transcribe_region(
-                    page, image, *col, page_w_pt, page_h_pt) {
+                    page, image, *col, page_w_pt, page_h_pt, deadline) {
                     Ok(blocks) => {
                         let chars: usize = blocks.iter()
                             .map(|b| b.text.chars().count()).sum();
@@ -497,7 +570,7 @@ impl VisionClient {
                 let mut per_region = Vec::new();
                 for r in &wide {
                     match self.transcribe_region(
-                        page, image, *r, page_w_pt, page_h_pt) {
+                        page, image, *r, page_w_pt, page_h_pt, deadline) {
                         Ok(b) => per_region.push((*r, b)),
                         Err(e) => crate::progress::log_line(format!(
                             "page {page} wide-band strip failed: {e}")),
@@ -540,7 +613,7 @@ impl VisionClient {
             let mut per_region = Vec::new();
             for r in &regions {
                 match self.transcribe_region(
-                    page, image, *r, page_w_pt, page_h_pt) {
+                    page, image, *r, page_w_pt, page_h_pt, deadline) {
                     Ok(b) => per_region.push((*r, b)),
                     Err(e) => crate::progress::log_line(format!(
                         "page {page} region strip failed: {e}")),
@@ -554,6 +627,9 @@ impl VisionClient {
         // actually transcribed the missing lines.
         let mut recovered = recovered;
         crate::repair::repair_layout_page(&mut recovered, page_h_pt);
+        crate::progress::log_line(format!(
+            "page {page} recovery total: {}ms (budget {}s)",
+            recovery_start.elapsed().as_millis(), budget_secs));
         let after = crate::repair::assess_page(
             &recovered, image, page_w_pt, page_h_pt);
         crate::progress::log_line(format!(
@@ -695,6 +771,29 @@ mod tests {
         // Context-size 400 recovers on the smaller-image rung.
         assert!(is_transient(
             "Ollama vision request failed: HTTP 400 Bad Request: request (9448 tokens) exceeds the available context size (8192 tokens)"));
+    }
+
+    #[test]
+    fn strip_budget_caps() {
+        // Exhausted / nearly exhausted budget skips recovery.
+        assert_eq!(strip_timeout(Duration::from_secs(0)), None);
+        assert_eq!(strip_timeout(Duration::from_secs(4)), None);
+        // Remaining budget bounds the strip timeout.
+        assert_eq!(strip_timeout(Duration::from_secs(30)),
+                   Some(Duration::from_secs(30)));
+        // Hard cap even with budget to spare.
+        assert_eq!(strip_timeout(Duration::from_secs(600)),
+                   Some(Duration::from_secs(STRIP_TIMEOUT_SECS)));
+        // Strip generation caps stay far below whole-page.
+        assert!(STRIP_PREDICT <= 2048 && STRIP_CTX <= 8192);
+        // Tier budgets: Quick strict, Deep thorough.
+        crate::progress::set_recovery_budget_secs(45);
+        assert_eq!(crate::progress::recovery_budget_secs(), 45);
+        crate::progress::set_recovery_budget_secs(180);
+        assert_eq!(strip_timeout(Duration::from_secs(600)),
+                   Some(Duration::from_secs(90)));
+        crate::progress::set_recovery_budget_secs(
+            crate::progress::RECOVERY_BUDGET_DEFAULT_SECS);
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! the first page completes: a rate guessed from the render
 //! burst was wildly optimistic (26 s shown at 10% / 45 s in).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -63,6 +63,20 @@ pub fn request_cancel() { CANCEL.store(true, Ordering::SeqCst);
     with(|s| { s.detail = "cancel requested".into(); tick(s); }); }
 pub fn cancelled() -> bool { CANCEL.load(Ordering::SeqCst) }
 pub fn clear_cancel() { CANCEL.store(false, Ordering::SeqCst); }
+
+/// Recovery time budget per page, tier-aware (Shawn:
+/// "long runs should be reserved for deep learn"). Quick
+/// learn strict, Deep learn thorough, real conversions in
+/// between. Set by the self-test runner; reset after.
+pub const RECOVERY_BUDGET_DEFAULT_SECS: u64 = 90;
+static RECOVERY_BUDGET_SECS: AtomicU64 =
+    AtomicU64::new(RECOVERY_BUDGET_DEFAULT_SECS);
+pub fn set_recovery_budget_secs(secs: u64) {
+    RECOVERY_BUDGET_SECS.store(secs, Ordering::SeqCst);
+}
+pub fn recovery_budget_secs() -> u64 {
+    RECOVERY_BUDGET_SECS.load(Ordering::SeqCst)
+}
 /// Stage entry/exit + heartbeat lines, drained into the report log.
 pub fn log_line(line: String) { with(|s| {
     s.heartbeat.push(format!("[{:?}] {line}", std::thread::current().id()));

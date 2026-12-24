@@ -27,6 +27,15 @@ pub struct CategoryResult {
     /// utility-bill 100% coverage, every line twice).
     #[serde(default)]
     pub duplicate_word_frac: f32,
+    /// Rendered output/source ink ratio and 16x16 grid ink
+    /// MAE. Word presence alone passed scrambled pages:
+    /// duplicates were image crops over native text, so
+    /// extracted text was clean while ink doubled
+    /// (seed 31264 receipt 100% cov, ink ratio 3.5).
+    #[serde(default)]
+    pub ink_ratio: f32,
+    #[serde(default)]
+    pub grid_mae: f32,
     pub ground_truth_words: usize,
     pub output_chars: usize,
     pub elapsed_ms: u64,
@@ -374,6 +383,56 @@ fn coverage_and_duplicates(truth: &str, output: &str) -> (f32, usize, f32) {
      excess as f32 / exp.len() as f32)
 }
 
+/// Grid ink MAE between two masks (16x16 cells, sampled
+/// in normalized coords so page-size changes still score).
+pub fn grid_ink_mae(a: &crate::render::InkMask,
+                    b: &crate::render::InkMask) -> f32 {
+    let cell = |m: &crate::render::InkMask, gx: u32, gy: u32| -> f32 {
+        let (mut ink, mut n) = (0u32, 0u32);
+        for sy in 0..8u32 {
+            for sx in 0..8u32 {
+                let x = ((gx * 8 + sx) as f32 / 128.0
+                    * m.width as f32) as u32;
+                let y = ((gy * 8 + sy) as f32 / 128.0
+                    * m.height as f32) as u32;
+                if m.ink_at(x.min(m.width.saturating_sub(1)),
+                            y.min(m.height.saturating_sub(1))) {
+                    ink += 1;
+                }
+                n += 1;
+            }
+        }
+        ink as f32 / n as f32
+    };
+    let mut sum = 0.0f32;
+    for gy in 0..16 {
+        for gx in 0..16 {
+            sum += (cell(a, gx, gy) - cell(b, gx, gy)).abs();
+        }
+    }
+    sum / 256.0
+}
+
+/// Render source+output pages and compare ink. None when
+/// rendering unavailable (score then rests on words only,
+/// and the log says so).
+fn ink_metrics(src: &Path, out: &Path, w_pt: f32, h_pt: f32,
+               pages: usize) -> Option<(f32, f32)> {
+    let (mut ratio_sum, mut mae_sum, mut n) = (0.0f32, 0.0f32, 0usize);
+    for i in 0..pages {
+        let a = crate::render::render_page(src, i, w_pt, h_pt, 100.0).ok()?;
+        let b = crate::render::render_page(out, i, w_pt, h_pt, 100.0).ok()?;
+        let (ma, mb) = (crate::render::ink_mask(&a),
+                        crate::render::ink_mask(&b));
+        if ma.ink_fraction < 0.001 { continue; }
+        ratio_sum += mb.ink_fraction / ma.ink_fraction;
+        mae_sum += grid_ink_mae(&ma, &mb);
+        n += 1;
+    }
+    if n == 0 { return None; }
+    Some((ratio_sum / n as f32, mae_sum / n as f32))
+}
+
 /// A scorecard is partial whenever any category never
 /// finished (not-run or left running by a stop/kill).
 fn mark_partial(card: &mut Scorecard) {
@@ -480,6 +539,10 @@ where F: Fn(&str, &str) -> (bool, Option<String>, Vec<String>) {
     };
     save(&card);
     crate::progress::selftest_start(cats.len());
+    // Tier-aware recovery budget: Quick strict (~5 min
+    // suite), Deep thorough (long runs live there).
+    crate::progress::set_recovery_budget_secs(
+        if mode == "deep" { 180 } else { 45 });
     slog!("self-test suite start: mode={mode} seed={seed} \
            categories={} core={} cancelled={}",
         cats.len(), core_build(), crate::progress::cancelled());
@@ -542,15 +605,27 @@ where F: Fn(&str, &str) -> (bool, Option<String>, Vec<String>) {
             let (cov, nwords, dup) =
                 coverage_and_duplicates(&truth, &text);
             let blank_ok = nwords == 0 && text.trim().len() < 20;
-            let pass = (cov >= 0.85 && dup <= 0.35) || blank_ok;
+            // Visual honesty gate: scrambled/duplicated
+            // pages fail even at 100% word coverage.
+            let (ink_ratio, grid_mae) = ink_metrics(
+                &src, &out, c.width_pt, c.height_pt, c.pages.len())
+                .unwrap_or((0.0, 0.0));
+            let visual_ok = blank_ok || ink_ratio == 0.0
+                || (grid_mae <= 0.04
+                    && (0.45..=1.7).contains(&ink_ratio));
+            let pass = ((cov >= 0.85 && dup <= 0.35) || blank_ok)
+                && visual_ok;
             Ok(CategoryResult {
                 name: c.name.into(), pages: c.pages.len(),
                 status: if pass { "pass" } else { "fail" }.into(),
                 word_coverage: cov, duplicate_word_frac: dup,
+                ink_ratio, grid_mae,
                 ground_truth_words: nwords,
                 output_chars: text.chars().count(),
                 note: if cov < 0.85 {
                     "word coverage below 85% — see failure export".into()
+                } else if !visual_ok {
+                    format!("visually scrambled/duplicated                              (ink ratio {ink_ratio:.2}, grid MAE                              {grid_mae:.3}) — see failure export")
                 } else if dup > 0.35 {
                     format!("duplicated/garbled text ({:.0}% excess \
                              words) — see failure export", dup * 100.0)
@@ -564,9 +639,9 @@ where F: Fn(&str, &str) -> (bool, Option<String>, Vec<String>) {
             status: "error".into(), note: e, ..Default::default()
         });
         r.elapsed_ms = ct.elapsed().as_millis() as u64;
-        slog!("self-test {}: {} coverage {:.0}% dup {:.0}% ({} words) in {}s",
+        slog!("self-test {}: {} coverage {:.0}% dup {:.0}% ink_ratio {:.2} grid_mae {:.3} ({} words) in {}s",
             r.name, r.status, r.word_coverage * 100.0,
-            r.duplicate_word_frac * 100.0,
+            r.duplicate_word_frac * 100.0, r.ink_ratio, r.grid_mae,
             r.ground_truth_words, r.elapsed_ms / 1000);
         // Core pipeline lines for this category into the
         // exported log (they were drained into a conversion
@@ -598,6 +673,8 @@ where F: Fn(&str, &str) -> (bool, Option<String>, Vec<String>) {
             break;
         }
     }
+    crate::progress::set_recovery_budget_secs(
+        crate::progress::RECOVERY_BUDGET_DEFAULT_SECS);
     card.elapsed_ms = t0.elapsed().as_millis() as u64;
     mark_partial(&mut card);
     if card.partial && card.error.is_none() {
@@ -716,6 +793,34 @@ mod tests {
         let (cov, _, dup) = coverage_and_duplicates(
             "the quick brown fox", "the quick brown fox the quick brown fox");
         assert!((cov - 1.0).abs() < 0.001 && dup > 0.9, "{cov} {dup}");
+    }
+
+    #[test]
+    fn grid_mae_catches_scrambled_ink() {
+        // Seed 31264 receipt: 100% word coverage, ink
+        // ratio 3.5, grid MAE 0.049 — must fail visual gate.
+        let mask = |fill: &dyn Fn(u32, u32) -> bool| {
+            let (w, h) = (128u32, 128u32);
+            let mut bits = vec![0u8; (w * h / 8) as usize];
+            let mut ink = 0usize;
+            for y in 0..h { for x in 0..w {
+                if fill(x, y) {
+                    bits[((y * w + x) / 8) as usize] |= 1 << ((y * w + x) % 8);
+                    ink += 1;
+                }
+            }}
+            crate::render::InkMask { width: w, height: h, bits,
+                ink_fraction: ink as f32 / (w * h) as f32,
+                edge_ink_fraction: 0.0 }
+        };
+        let src = mask(&|x, y| y < 16 && x % 4 == 0);
+        let same = mask(&|x, y| y < 16 && x % 4 == 0);
+        assert!(grid_ink_mae(&src, &same) < 0.001);
+        // Duplicated/scrambled: ink everywhere.
+        let scrambled = mask(&|x, y| (x + y) % 3 == 0);
+        assert!(grid_ink_mae(&src, &scrambled) > 0.04,
+            "mae {}", grid_ink_mae(&src, &scrambled));
+        assert!(scrambled.ink_fraction / src.ink_fraction > 1.7);
     }
 
     #[test]
