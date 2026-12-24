@@ -20,10 +20,13 @@
 //    download, silent NSIS install + relaunch on Windows, bundle
 //    swap with rollback on macOS). The restart waits for a safe
 //    moment: not while converting/batch/self-test/model setup is
-//    running, not over a fullscreen app, not during work hours
-//    (Tue-Sat 12:30-21:00 ET), and not until the release asset
-//    is an hour old (staged rollout). Update now / Reinstall in
-//    Settings bypass every deferral. A dismissible changelog
+//    running, not over a fullscreen app, and not during work
+//    hours (Tue-Sat 12:30-21:00 ET). No staged-rollout delay:
+//    the download/verify runs silently in the background as soon
+//    as an update is found (paced low-I/O, no window raise or
+//    prompt over a fullscreen game); only the restart waits,
+//    swapping the staged installer in at the safe moment.
+//    Update now / Reinstall in Settings bypass every deferral. A dismissible changelog
 //    note shows after an update lands. That check is the app's
 //    only network call
 //    besides local Ollama; no files or document contents are
@@ -618,7 +621,6 @@ class _HomePageState extends State<HomePage>
   double updateProgress = 0;
   String? updateStage;
   String? updateManualPath;
-  String updateAssetUpdatedAt = '';
   String updateReleaseBody = '';
   String updateReleaseBodyTag = '';
   // Verified download waiting for a safe moment to install.
@@ -1398,7 +1400,6 @@ class _HomePageState extends State<HomePage>
     updateAssetSize = (asset['size'] as int?) ?? 0;
     updateAssetDigest = (asset['digest'] as String?) ?? '';
     updateFingerprint = fingerprintFromAsset(asset);
-    updateAssetUpdatedAt = (asset['updated_at'] as String?) ?? '';
   }
 
   void _clearLatestAsset() {
@@ -1411,7 +1412,6 @@ class _HomePageState extends State<HomePage>
     updateIsPatch = false;
     updateManualPath = null;
     updateStage = null;
-    updateAssetUpdatedAt = '';
     _updateDeferReason = '';
   }
 
@@ -1493,10 +1493,15 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
     return false;
   }
 
-  /// Automatic install at a safe moment, no press. Deferred
-  /// updates re-evaluate every few minutes against the cached
-  /// asset (no network) until the moment is safe; the periodic
-  /// check keeps the asset itself fresh.
+  /// Automatic update, no press. Busy work and a dismissed
+  /// build hold everything; otherwise the download/verify runs
+  /// right away in the background -- including over a
+  /// fullscreen game or during work hours, paced low-I/O with
+  /// no window raise or prompt -- and only the restart waits
+  /// for a safe moment, swapping the staged verified installer
+  /// in then. A deferred restart re-evaluates every few minutes
+  /// against the cached asset (no network, no re-download);
+  /// the periodic check keeps the asset itself fresh.
   Future<void> _maybeAutoInstall() async {
     if (!mounted ||
         updateTag == null ||
@@ -1511,13 +1516,19 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
       busy: _updateBusy,
       fullscreen: await _isFullscreen(),
       nowUtc: DateTime.now().toUtc(),
-      assetUpdatedAt: updateAssetUpdatedAt,
     );
+    if (!mounted || updateTag == null) return;
+    if (decision.action == 'dismissed') {
+      _setUpdateDiag('v$updateTag not auto-installing: ${decision.reason}');
+      return;
+    }
+    final pendingPath = _pendingInstallPath;
+    final hasPending =
+        pendingPath != null && await File(pendingPath).exists();
     if (!mounted || updateTag == null) return;
     if (decision.action == 'install') {
       _setUpdateDiag('v$updateTag auto-installing (${decision.reason})');
-      final pendingPath = _pendingInstallPath;
-      if (pendingPath != null && await File(pendingPath).exists()) {
+      if (hasPending) {
         _pendingInstallPath = null;
         setState(() {
           _updateDeferReason = '';
@@ -1525,7 +1536,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
           updateProgress = 1;
         });
         try {
-          await _installDownloaded(File(pendingPath));
+          await _installDownloaded(File(pendingPath!));
         } catch (e) {
           _setUpdateDiag('pending install failed: $e');
           if (mounted) {
@@ -1543,19 +1554,32 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
             'Update v$updateTag found — downloading and installing automatically…';
       });
       await _downloadAndInstallUpdate(manual: false);
-    } else if (decision.action == 'defer') {
-      if (_updateDeferReason != decision.reason) {
-        _setUpdateDiag('v$updateTag deferred: ${decision.reason}');
-      }
+      return;
+    }
+    // Deferred restart. Busy work also holds the download; a
+    // fullscreen app or work hours do not -- download/verify
+    // silently in the background now (the post-download check
+    // in _downloadAndInstallUpdate stages the verified file and
+    // defers the restart), unless it is already staged.
+    if (!_updateBusy && !hasPending) {
       setState(() {
         _updateDeferReason = decision.reason;
-        updateStatus = 'Update v$updateTag ready — ${decision.reason}. '
+        updateStatus = 'Update v$updateTag found — downloading in '
+            'the background; restart ${decision.reason}. '
             'Update now in Settings installs immediately.';
       });
-      _scheduleDeferRecheck();
-    } else {
-      _setUpdateDiag('v$updateTag not auto-installing: ${decision.reason}');
+      await _downloadAndInstallUpdate(manual: false);
+      return;
     }
+    if (_updateDeferReason != decision.reason) {
+      _setUpdateDiag('v$updateTag deferred: ${decision.reason}');
+    }
+    setState(() {
+      _updateDeferReason = decision.reason;
+      updateStatus = 'Update v$updateTag ready — ${decision.reason}. '
+          'Update now in Settings installs immediately.';
+    });
+    _scheduleDeferRecheck();
   }
 
   Future<void> _checkUpdates() async {
@@ -1757,6 +1781,10 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
               (digests) => digest = digests.single));
       var got = 0;
       var firstBytes = <int>[];
+      // Automatic downloads are paced low-I/O so background
+      // download/verify never disturbs a fullscreen game;
+      // manual Update now / Reinstall runs at full speed.
+      final pacing = Stopwatch()..start();
       try {
         await for (final chunk in req.stream) {
           if (firstBytes.length < 2) {
@@ -1770,6 +1798,11 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
             if (progressShouldReport(updateProgress, fraction)) {
               setState(() => updateProgress = fraction);
             }
+          }
+          if (!manual) {
+            final wait = backgroundPacingDelay(
+                bytesSoFar: got, elapsed: pacing.elapsed);
+            if (wait > Duration.zero) await Future.delayed(wait);
           }
         }
       } finally {
@@ -1815,7 +1848,6 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
           busy: _updateBusy,
           fullscreen: await _isFullscreen(),
           nowUtc: DateTime.now().toUtc(),
-          assetUpdatedAt: updateAssetUpdatedAt,
         );
         if (decision.action != 'install') {
           _pendingInstallPath = dest.path;
@@ -3897,10 +3929,12 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
             "You're running v$appVersion. The app checks GitHub for "
             'updates when it opens and periodically while open, then '
             'downloads, verifies, installs, and relaunches '
-            'automatically — waiting for a safe moment (not while '
-            'converting, not over a fullscreen app, not during work '
-            'hours Tue-Sat 12:30-21:00 ET, and an hour after the '
-            'release asset appears). Update now and Reinstall / '
+            'automatically. The download runs silently in the '
+            'background at a reduced rate, even over a fullscreen '
+            'game — no prompts, no focus steal; only the restart '
+            'waits for a safe moment (not while converting, not '
+            'over a fullscreen app, not during work hours '
+            'Tue-Sat 12:30-21:00 ET). Update now and Reinstall / '
             'patch bypass the wait. That check is its only network '
             'call besides local Ollama; no files or document '
             'contents are uploaded. '

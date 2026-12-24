@@ -12,15 +12,23 @@ and photo crops — instead of a blurry page scan. Windows and Mac.
 
 ## What's new in v0.2.0
 
+Patched (2026-12-24): removed the staged-rollout delay — updates
+now download as soon as they are found, with no hour wait. Same
+v0.2.0, rebuilt in place; the in-app update check offers it as a
+patched build.
+
 - Updates now install themselves: PaperTrail checks on opening
   and periodically while open, then downloads, verifies
   (SHA-256), installs, and relaunches with no button press. The
-  restart waits for a safe moment — not while converting, not
-  over a fullscreen app, not during work hours (Tue-Sat
-  12:30-21:00 ET), and an hour after a release appears.
-  **Update now** / **Reinstall / patch** in Settings bypass the
-  wait, dismissing a build stops only that build, and a short
-  changelog note shows after an update lands.
+  download runs silently in the background at a reduced rate,
+  even over a fullscreen game — no prompts, no focus steal;
+  only the restart waits for a safe moment: not while
+  converting, not over a fullscreen app, and not during work
+  hours (Tue-Sat 12:30-21:00 ET). The verified installer is
+  staged and swapped in at that moment. **Update now** /
+  **Reinstall / patch** in Settings bypass the wait, dismissing
+  a build stops only that build, and a short changelog note
+  shows after an update lands.
 - The update download streams to disk instead of loading the
   whole installer into memory, progress repaints once per
   percent, and the conversion log appends in batches with a cap.

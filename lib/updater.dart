@@ -310,21 +310,22 @@ String windowsUpdateBatScript({
 // The restart is deferred to a safe moment: not while the app is
 // busy (converting, batch, self-test, model setup), not over a
 // fullscreen app, and not during work hours (Tue-Sat
-// 12:30-21:00 America/New_York). A staged-rollout delay holds
-// auto-install until the release asset is an hour old, so a bad
-// asset can be replaced before it auto-installs everywhere.
-// The manual Update now / Reinstall buttons bypass every
-// deferral (and a per-asset dismiss); dismissing an asset stops
+// 12:30-21:00 America/New_York). There is no staged-rollout
+// delay: an update downloads and verifies in the background as
+// soon as it is found -- including while a fullscreen app is in
+// front, paced to a low rate (see [backgroundPacingDelay]) so a
+// game is not disturbed, with no window raise or prompt -- and
+// only the restart (quit, swap the staged installer in,
+// relaunch) waits for the safe moment. The manual Update now /
+// Reinstall buttons bypass every deferral (and a per-asset
+// dismiss); dismissing an asset stops
 // only its automatic install. All of this is pure so the policy
 // is unit-tested without Flutter or the network.
-
-/// How long a release asset must exist before it auto-installs.
-const int stagedRolloutMinutes = 60;
 
 /// Periodic check cadence while the app stays open.
 const int periodicCheckMinutes = 240;
 
-/// Re-check a deferred update this often (busy/quiet/staged).
+/// Re-check a deferred restart this often (busy/quiet/fullscreen).
 const int deferRecheckMinutes = 5;
 
 /// Delay before the next periodic check. Success: the normal
@@ -375,18 +376,6 @@ bool inQuietWorkHours(DateTime utc) {
   return minutes >= 12 * 60 + 30 && minutes < 21 * 60;
 }
 
-/// Minutes until [assetUpdatedAt] (GitHub ISO-8601) is old
-/// enough to auto-install; 0 when already eligible or the
-/// timestamp is missing/unparseable (GitHub always sends one;
-/// a parse failure must not wedge updates forever).
-int stagedMinutesRemaining(String assetUpdatedAt, DateTime nowUtc) {
-  final updated = DateTime.tryParse(assetUpdatedAt);
-  if (updated == null) return 0;
-  final ageMinutes = nowUtc.toUtc().difference(updated.toUtc()).inMinutes;
-  final remaining = stagedRolloutMinutes - ageMinutes;
-  return remaining > 0 ? remaining : 0;
-}
-
 /// Decide whether an available update may auto-install now.
 /// Returns (action, reason): action is 'install', 'defer', or
 /// 'dismissed'; reason is a short human string for the status
@@ -397,7 +386,6 @@ int stagedMinutesRemaining(String assetUpdatedAt, DateTime nowUtc) {
   required bool busy,
   required bool fullscreen,
   required DateTime nowUtc,
-  required String assetUpdatedAt,
 }) {
   if (manual) return (action: 'install', reason: 'manual');
   if (dismissed) return (action: 'dismissed', reason: 'dismissed by you');
@@ -408,14 +396,27 @@ int stagedMinutesRemaining(String assetUpdatedAt, DateTime nowUtc) {
   if (inQuietWorkHours(nowUtc)) {
     return (action: 'defer', reason: 'waiting until after work hours');
   }
-  final staged = stagedMinutesRemaining(assetUpdatedAt, nowUtc);
-  if (staged > 0) {
-    return (
-      action: 'defer',
-      reason: 'staged rollout, auto-installs in about $staged min'
-    );
-  }
   return (action: 'install', reason: 'safe moment');
+}
+
+/// Automatic downloads are paced to this rate so background
+/// download/verify stays low-I/O and never disturbs a
+/// fullscreen game; manual Update now / Reinstall downloads
+/// are not paced.
+const int autoDownloadBytesPerSecond = 4 * 1024 * 1024;
+
+/// How long to pause after receiving [bytesSoFar] in [elapsed]
+/// to hold the automatic download at
+/// [autoDownloadBytesPerSecond]. Zero when already at or below
+/// the rate (a slow network paces itself).
+Duration backgroundPacingDelay({
+  required int bytesSoFar,
+  required Duration elapsed,
+}) {
+  if (bytesSoFar <= 0) return Duration.zero;
+  final targetMs = bytesSoFar * 1000 ~/ autoDownloadBytesPerSecond;
+  final waitMs = targetMs - elapsed.inMilliseconds;
+  return waitMs > 0 ? Duration(milliseconds: waitMs) : Duration.zero;
 }
 
 /// Short plain-text excerpt of a release body for the changelog

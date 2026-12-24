@@ -144,51 +144,39 @@ void main() {
     });
   });
 
-  group('staged rollout and auto decision', () {
+  group('auto decision (no staged-rollout delay)', () {
     // Sunday 2026-12-27 18:00 UTC: outside quiet hours.
     final now = DateTime.utc(2026, 12, 27, 18);
-    String ago(int minutes) =>
-        now.subtract(Duration(minutes: minutes)).toIso8601String();
 
-    test('asset younger than an hour is staged', () {
-      expect(stagedMinutesRemaining(ago(10), now), 50);
-      expect(stagedMinutesRemaining(ago(61), now), 0);
-      expect(stagedMinutesRemaining('', now), 0);
-      expect(stagedMinutesRemaining('garbage', now), 0);
-    });
-
-    test('safe moment installs with no press', () {
+    test('safe moment installs with no press, as soon as found', () {
       final d = autoUpdateDecision(
           manual: false,
           dismissed: false,
           busy: false,
           fullscreen: false,
-          nowUtc: now,
-          assetUpdatedAt: ago(120));
+          nowUtc: now);
       expect(d.action, 'install');
     });
 
-    test('busy, fullscreen, quiet, staged, dismissed defer', () {
+    test('only busy, fullscreen, quiet, dismissed defer the restart', () {
       String action(
               {bool busy = false,
               bool fs = false,
               bool dis = false,
-              DateTime? at,
-              String? asset}) =>
+              DateTime? at}) =>
           autoUpdateDecision(
                   manual: false,
                   dismissed: dis,
                   busy: busy,
                   fullscreen: fs,
-                  nowUtc: at ?? now,
-                  assetUpdatedAt: asset ?? ago(120))
+                  nowUtc: at ?? now)
               .action;
       expect(action(busy: true), 'defer');
       expect(action(fs: true), 'defer');
       expect(action(dis: true), 'dismissed');
-      expect(action(asset: ago(5)), 'defer');
       // Thu work hours.
       expect(action(at: DateTime.utc(2026, 12, 24, 18)), 'defer');
+      expect(action(), 'install');
     });
 
     test('manual bypasses every deferral and dismiss', () {
@@ -197,9 +185,30 @@ void main() {
           dismissed: true,
           busy: true,
           fullscreen: true,
-          nowUtc: DateTime.utc(2026, 12, 24, 18),
-          assetUpdatedAt: ago(1));
+          nowUtc: DateTime.utc(2026, 12, 24, 18));
       expect(d.action, 'install');
+    });
+
+    test('background download pacing holds the low-I/O rate', () {
+      // 8 MiB in 1s at a 4 MiB/s cap: wait ~1s more.
+      expect(
+          backgroundPacingDelay(
+              bytesSoFar: 8 * 1024 * 1024,
+              elapsed: const Duration(seconds: 1)),
+          const Duration(seconds: 1));
+      // At or below the rate: no wait.
+      expect(
+          backgroundPacingDelay(
+              bytesSoFar: 4 * 1024 * 1024,
+              elapsed: const Duration(seconds: 1)),
+          Duration.zero);
+      expect(
+          backgroundPacingDelay(
+              bytesSoFar: 1024, elapsed: const Duration(minutes: 1)),
+          Duration.zero);
+      expect(
+          backgroundPacingDelay(bytesSoFar: 0, elapsed: Duration.zero),
+          Duration.zero);
     });
   });
 
