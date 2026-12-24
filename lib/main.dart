@@ -599,6 +599,9 @@ class _HomePageState extends State<HomePage>
   bool _capturing = false;
   String _shotStatus = '';
   String _diagStatus = '';
+  bool _selfTestRunning = false;
+  Map<String, dynamic>? _selfTestCard;
+  String _selfTestStatus = '';
 
   // The banner is silenced only for the exact asset the user
   // dismissed (persisted per fingerprint); Settings still offers
@@ -640,6 +643,11 @@ class _HomePageState extends State<HomePage>
       // Ollama status on opening too, so Convert/Settings show
       // ready / not-ready without a manual check first.
       _checkOllama();
+      RustBridge.selfTestLast(_screenshotDir().path).then((card) {
+        if (mounted && (card['categories'] as List?)?.isNotEmpty == true) {
+          setState(() => _selfTestCard = card);
+        }
+      }).catchError((_) {});
     });
   }
 
@@ -3277,6 +3285,104 @@ class _HomePageState extends State<HomePage>
     ]);
   }
 
+
+  Future<void> _runSelfTest(String mode) async {
+    if (_selfTestRunning || converting) return;
+    setState(() {
+      _selfTestRunning = true;
+      _selfTestStatus = mode == 'deep'
+          ? 'Deep learn running (17 synthetic documents, roughly '
+              '5-10 minutes on a fast GPU). Stop any time — '
+              'completed categories are kept.'
+          : 'Quick learn running (6 synthetic documents, roughly '
+              '2-3 minutes on a fast GPU). Stop any time — '
+              'completed categories are kept.';
+    });
+    _startProgressPolling();
+    try {
+      final card = await RustBridge.selfTest(
+        mode: mode,
+        ollamaUrl: settings.ollamaUrl,
+        model: settings.model,
+        outDir: _screenshotDir().path,
+        seed: DateTime.now().millisecondsSinceEpoch % 100000,
+      );
+      if (mounted) {
+        setState(() {
+          _selfTestCard = card;
+          _selfTestStatus = card['partial'] == true
+              ? 'Stopped — partial results kept below. '
+                  'Failure export is ready to send.'
+              : 'Done. Failure export is ready to send.';
+        });
+      }
+    } catch (e) {
+      if (mounted) setState(() => _selfTestStatus = 'Self-test failed: $e');
+    } finally {
+      _stopProgressPolling();
+      if (mounted) setState(() => _selfTestRunning = false);
+    }
+  }
+
+  Widget _selfTestCardWidget() {
+    final card = _selfTestCard;
+    final cats = (card?['categories'] as List?) ?? const [];
+    return _sectionCard('Self-test', Icons.school_outlined, [
+      const Text(
+          'Generates synthetic scanned documents with known text '
+          '(bills, receipts, manuals, warranty columns, forms, '
+          'rotated pages and more), converts them, and scores how '
+          'much printed text came back selectable. Nothing to feed '
+          'in; results and a small failure export (capped at 8 MB) '
+          'land in Downloads/papertrail-selftest.'),
+      Row(children: [
+        Expanded(
+          child: ElevatedButton(
+            onPressed: (_selfTestRunning || converting)
+                ? null
+                : () => _runSelfTest('quick'),
+            child: const Text('Quick learn'),
+          ),
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: ElevatedButton(
+            onPressed: (_selfTestRunning || converting)
+                ? null
+                : () => _runSelfTest('deep'),
+            child: const Text('Deep learn'),
+          ),
+        ),
+        if (_selfTestRunning) ...[
+          const SizedBox(width: 8),
+          ElevatedButton(
+            onPressed: () => RustBridge.cancel(),
+            child: const Text('Stop'),
+          ),
+        ],
+      ]),
+      if (_selfTestStatus.isNotEmpty) Text(_selfTestStatus),
+      if (card != null) ...[
+        Text('${card['mode'] == 'deep' ? 'Deep' : 'Quick'} learn'
+            '${card['partial'] == true ? ' (partial)' : ''} — '
+            '${cats.where((c) => c['status'] == 'pass').length} pass, '
+            '${cats.where((c) => c['status'] == 'fail' || c['status'] == 'error').length} fail, '
+            '${cats.where((c) => c['status'] == 'not-run').length} not run, '
+            '${((card['elapsed_ms'] as num? ?? 0) / 1000).round()}s'),
+        for (final c in cats)
+          Text('${c['status'] == 'pass' ? 'PASS' : c['status'] == 'not-run' ? '----' : 'FAIL'}  '
+              '${c['name']}  '
+              '${c['status'] == 'not-run' ? '' : '${(((c['word_coverage'] as num?) ?? 0) * 100).round()}% words'}'),
+        if (card['export_path'] != null)
+          Text('Failure export: ${card['export_path']} '
+              '(${(((card['export_bytes'] as num?) ?? 0) / 1024).round()} KB)'),
+        if ((card['export_omitted'] as List?)?.isNotEmpty == true)
+          Text('Omitted from export to stay under the cap: '
+              '${(card['export_omitted'] as List).join(', ')}'),
+      ],
+    ]);
+  }
+
   Widget _buildSettingsTab() {
     return _tabPage(1, [
       _ollamaSetupCard(),
@@ -3349,6 +3455,7 @@ class _HomePageState extends State<HomePage>
         ],
         if (updateStage != null && !updateDownloading) Text(updateStage!),
       ]),
+      _selfTestCardWidget(),
       _sectionCard('Diagnostics', Icons.description_outlined, [
         SwitchListTile(
           title: const Text('Enable diagnostics logging'),

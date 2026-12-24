@@ -52,6 +52,7 @@ mod pipeline;
 mod progress;
 mod rebuild;
 mod repair;
+mod selftest;
 mod training;
 mod render;
 mod verify;
@@ -1375,6 +1376,60 @@ pub extern "C" fn pt_undo_page(output: *const c_char, page: i32) -> *mut c_char 
     }))
 }
 
+
+/// In-app synthetic self-test (Quick learn / Deep learn):
+/// generates known-ground-truth scanned documents locally,
+/// converts them through the real pipeline, scores word
+/// coverage, persists scorecard + capped failure export
+/// under <out_dir>/papertrail-selftest/. Stoppable via
+/// pt_cancel; partial scorecard is kept and marked partial.
+#[no_mangle]
+pub extern "C" fn pt_self_test(
+    mode: *const c_char,
+    url: *const c_char,
+    model: *const c_char,
+    out_dir: *const c_char,
+    seed: i64,
+) -> *mut c_char {
+    let result = std::panic::catch_unwind(|| {
+        let mode = cstr_to_string(mode).unwrap_or_else(|| "quick".into());
+        let out_dir = cstr_to_string(out_dir)
+            .unwrap_or_else(|| ".".into());
+        let url = norm_url(cstr_to_string(url));
+        let model = norm_model(cstr_to_string(model));
+        progress::clear_cancel();
+        let card = selftest::run(
+            if mode == "deep" { "deep" } else { "quick" },
+            if seed > 0 { seed as u64 } else { 1 },
+            Path::new(&out_dir),
+            |input, output| {
+                let r = convert_preset(input, output, &url, &model,
+                    layout::Preset::Manual);
+                (r.ok, r.error)
+            });
+        json_string(&card)
+    });
+    to_c_string(result.unwrap_or_else(|_| {
+        "{\"ok\":false,\"error\":\"internal panic in pt_self_test\"}".to_string()
+    }))
+}
+
+/// Last persisted self-test scorecard (survives stop/restart).
+#[no_mangle]
+pub extern "C" fn pt_self_test_last(out_dir: *const c_char) -> *mut c_char {
+    let result = std::panic::catch_unwind(|| {
+        let out_dir = cstr_to_string(out_dir).unwrap_or_else(|| ".".into());
+        let path = Path::new(&out_dir)
+            .join("papertrail-selftest").join("scorecard.json");
+        match std::fs::read_to_string(&path) {
+            Ok(json) => json,
+            Err(_) => "{\"categories\":[]}".to_string(),
+        }
+    });
+    to_c_string(result.unwrap_or_else(|_| {
+        "{\"categories\":[]}".to_string()
+    }))
+}
 
 #[cfg(test)]
 mod tests {

@@ -256,6 +256,25 @@ class RustBridge {
     return _decode(json);
   }
 
+  /// In-app synthetic self-test (Quick/Deep learn).
+  static Future<Map<String, dynamic>> selfTest({
+    required String mode,
+    required String ollamaUrl,
+    required String model,
+    required String outDir,
+    int seed = 1,
+  }) async {
+    final json = await Isolate.run(
+        () => _selfTestIsolate((mode, ollamaUrl, model, outDir, seed)));
+    return _decode(json);
+  }
+
+  /// Last persisted self-test scorecard (partial runs included).
+  static Future<Map<String, dynamic>> selfTestLast(String outDir) async {
+    final json = await Isolate.run(() => _selfTestLastIsolate(outDir));
+    return _decode(json);
+  }
+
   static Future<Map<String, dynamic>> ollamaCheck({
     required String ollamaUrl,
     required String model,
@@ -395,6 +414,38 @@ String _undoIsolate((String, int) args) {
   final ptr = output.toNativeUtf8();
   try {
     return RustBridge._readAndFree(lib, fn2(ptr, page));
+  } finally {
+    malloc.free(ptr);
+  }
+}
+
+String _selfTestIsolate((String, String, String, String, int) args) {
+  final (mode, url, model, outDir, seed) = args;
+  final lib = RustBridge._open();
+  final fn = lib.lookupFunction<
+      ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>, ffi.Pointer<Utf8>,
+          ffi.Pointer<Utf8>, ffi.Pointer<Utf8>, ffi.Int64),
+      ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>, ffi.Pointer<Utf8>,
+          ffi.Pointer<Utf8>, ffi.Pointer<Utf8>, int)>('pt_self_test');
+  final ptrs = [mode, url, model, outDir].map((s) => s.toNativeUtf8()).toList();
+  try {
+    return RustBridge._readAndFree(
+        lib, fn(ptrs[0], ptrs[1], ptrs[2], ptrs[3], seed));
+  } finally {
+    for (final ptr in ptrs) {
+      malloc.free(ptr);
+    }
+  }
+}
+
+String _selfTestLastIsolate(String outDir) {
+  final lib = RustBridge._open();
+  final fn = lib.lookupFunction<
+      ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>),
+      ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>)>('pt_self_test_last');
+  final ptr = outDir.toNativeUtf8();
+  try {
+    return RustBridge._readAndFree(lib, fn(ptr));
   } finally {
     malloc.free(ptr);
   }

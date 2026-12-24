@@ -134,6 +134,28 @@ There is deliberately no text-only fallback: silently reflowing
 extracted text would lose the layout, the diagrams, and every
 scanned page.
 
+## Self-test (Quick learn / Deep learn)
+
+Settings has a built-in self-test: it generates synthetic
+scanned documents with known ground-truth text — utility
+bill, thermal receipt, owner's manual page, multi-column
+warranty card, form, sideways page (Quick learn, 6 documents);
+Deep learn adds invoice, letter, shipping label, book page,
+newsletter, certificate, upside-down page, out-of-order
+pages, noisy low-contrast scan, stamp/handwriting page, and
+blank + mixed-orientation pages (17 documents, 19 pages).
+Each is degraded like a real scan (skew, noise, fading,
+rotation), converted through the normal pipeline, and scored
+by selectable-word coverage against ground truth. The
+scorecard is saved after every category, so stopping either
+run at any point keeps partial results (marked partial, with
+not-run categories listed), and the last run's scorecard is
+still there after restarting the app. A failure export
+(scorecard plus failing source/output PDFs, hard-capped at
+8 MB with omissions named) is written to
+`Downloads/papertrail-selftest/` for sending as a training
+bundle.
+
 ## Known limitations
 
 - A cryptographic signature cannot survive a rebuild (its
