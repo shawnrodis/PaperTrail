@@ -22,7 +22,8 @@ and photo crops — instead of a blurry page scan. Windows and Mac.
   wait, dismissing a build stops only that build, and a short
   changelog note shows after an update lands.
 - The update download streams to disk instead of loading the
-  whole installer into memory.
+  whole installer into memory, progress repaints once per
+  percent, and the conversion log appends in batches with a cap.
 
 ## Screenshots
 
@@ -212,7 +213,7 @@ for sending as a training bundle.
 
 ## Download
 
-Builds will be on the
+Builds are on the
 [Releases](https://github.com/shawnrodis/PaperTrail/releases) page:
 
 - **Windows:** `PaperTrail-Setup-vX.Y.Z.exe`. Per-user install, no
