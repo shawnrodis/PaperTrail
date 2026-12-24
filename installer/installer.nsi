@@ -18,6 +18,9 @@ OutFile "PaperTrail-Setup-v${APP_VERSION}.exe"
 InstallDir "$LOCALAPPDATA\PaperTrail"
 RequestExecutionLevel user
 ShowInstDetails show
+; Solid LZMA: one compressed stream for the whole payload
+; (fonts + pdfium compress far better than default zlib).
+SetCompressor /SOLID lzma
 
 !include "MUI2.nsh"
 !include "LogicLib.nsh"

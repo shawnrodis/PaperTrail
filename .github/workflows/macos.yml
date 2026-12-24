@@ -215,6 +215,8 @@ jobs:
           mkdir dmgroot
           cp -R dist/PaperTrail.app dmgroot/
           ln -s /Applications dmgroot/Applications
-          hdiutil create -volname "PaperTrail" -srcfolder dmgroot -ov -format UDZO "$DMG"
+          # ULMO (LZFSE, macOS 10.11+) instead of UDZO (zlib):
+          # smaller DMG and faster mount/decompress.
+          hdiutil create -volname "PaperTrail" -srcfolder dmgroot -ov -format ULMO "$DMG"
           ls -la "$DMG"
           gh release upload "$TAG" "$DMG" --clobber

@@ -12,6 +12,11 @@ and photo crops — instead of a blurry page scan. Windows and Mac.
 
 ## What's new in v0.2.0
 
+Patched (2026-12-24): smaller downloads — the Windows
+installer now uses solid LZMA compression and the Mac DMG
+uses ULMO (LZFSE) instead of zlib. Same v0.2.0, rebuilt in
+place; the in-app update check offers it as a patched build.
+
 Patched (2026-12-24): auto-update audit fixes — no Dismiss button
 blocks an update anymore (only the changelog note is
 dismissible), checks run every ~10 minutes while open, Check /
