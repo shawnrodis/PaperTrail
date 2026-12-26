@@ -37,6 +37,18 @@ pub const STRIP_PREDICT: u32 = 1536;
 /// owners-manual recovery alone took 291s + 200s).
 pub const STRIP_TIMEOUT_SECS: u64 = 60;
 
+/// Quick-tier whole-page caps. Recovery was already budgeted
+/// at 20s, but the whole-page ask was not: num_predict 6144
+/// at a 240s timeout, plus a compact re-ask on truncation,
+/// let one utility-bill page run 120s in Quick (bundle
+/// 7249c106; every other category 20-30s). Quick must be
+/// genuinely quick: one capped ask, smaller image, hard
+/// timeout, truncated replies salvaged as-is. Deep/default
+/// keep the full ladder.
+pub const QUICK_PREDICT: u32 = 2816;
+pub const QUICK_TIMEOUT_SECS: u64 = 60;
+pub const QUICK_IMAGE_MAX: u32 = 1400;
+
 /// Timeout for the next strip given the page budget left.
 /// None = budget exhausted, skip remaining recovery.
 pub fn strip_timeout(remaining: Duration) -> Option<Duration> {
@@ -47,6 +59,8 @@ pub fn strip_timeout(remaining: Duration) -> Option<Duration> {
         240
     } else if crate::progress::recovery_budget_secs() > 90 {
         90
+    } else if crate::progress::quick_tier() {
+        25
     } else {
         STRIP_TIMEOUT_SECS
     };
@@ -204,9 +218,15 @@ impl VisionClient {
             (Some(1536), 16384, 6144),
             (Some(1152), 16384, 4096),
         ];
+        // Quick: a single capped rung (see QUICK_PREDICT).
+        const QUICK_LADDER: &[(Option<u32>, u32, u32)] = &[
+            (Some(QUICK_IMAGE_MAX), 16384, QUICK_PREDICT),
+        ];
+        let quick = crate::progress::quick_tier();
+        let ladder = if quick { QUICK_LADDER } else { LADDER };
         let mut notes = Vec::new();
         let mut last_err = String::new();
-        for (attempt, &(max_dim, ctx, predict)) in LADDER.iter().enumerate() {
+        for (attempt, &(max_dim, ctx, predict)) in ladder.iter().enumerate() {
             if crate::progress::cancelled() { return Err("cancelled by user".into()); }
             crate::progress::log_line(format!(
                 "vision page {page} attempt {} ctx={ctx} predict={predict}", attempt + 1));
@@ -230,14 +250,29 @@ impl VisionClient {
                 },
                 None => std::borrow::Cow::Borrowed(png),
             };
-            match self.chat_with(prompt, &image, ctx, predict) {
+            let ask_start = std::time::Instant::now();
+            let timeout = if quick {
+                Duration::from_secs(QUICK_TIMEOUT_SECS)
+            } else {
+                Duration::from_secs(240)
+            };
+            match self.chat_with_timeout(prompt, &image, ctx, predict, timeout) {
                 Ok((reply, truncated)) => {
                     // Truncated reply = later columns/sections
                     // never transcribed (Soft-Tex p3: 60 line
                     // blocks hit the cap, Spanish/French lost).
                     // One compact re-ask with more room; keep
                     // whichever reply is longer.
-                    let reply = if truncated {
+                    crate::progress::log_line(format!(
+                        "vision page {page} attempt {}: {}ms, reply {} bytes{}",
+                        attempt + 1, ask_start.elapsed().as_millis(),
+                        reply.len(),
+                        if truncated { " (truncated)" } else { "" }));
+                    // Quick never re-asks: a truncated reply's
+                    // complete blocks are salvaged by the
+                    // parser; the compact re-ask is exactly
+                    // the second full ask that blew the budget.
+                    let reply = if truncated && !quick {
                         let compact = format!(
                             "{prompt}\n\nIMPORTANT: your previous reply was cut off at the token limit. Reply COMPACTLY: one block per paragraph/section (NEVER one block per line), only kind, bbox and text per block, omit every optional field. Cover EVERY column/section of the page.");
                         let small = downscale_png(png, 1400)
@@ -344,6 +379,14 @@ impl VisionClient {
                 recovery_notes.extend(notes);
                 match parse_layout_aspect(&second, aspect) {
                     Ok(layout) => layout,
+                    Err(second_err) if crate::progress::quick_tier() => {
+                        // Quick: two capped asks is the budget;
+                        // salvage rather than a third full ask.
+                        salvage_page_layout(
+                            page, &first_err, &second_err,
+                            "quick tier: no third ask",
+                            &mut recovery_notes)
+                    }
                     Err(second_err) => {
                         // Third attempt, radically simpler ask:
                         // dense pages (Soft-Tex p3) return prose
@@ -433,8 +476,9 @@ impl VisionClient {
         // Cap at 3 chunks per region: a full-width region
         // otherwise re-asks the whole page in slices
         // (self-test utility-bill took 90s for one page).
+        let max_chunks = if crate::progress::quick_tier() { 2 } else { 3 };
         let chunk_h = ((rw as f32 * 1.8) as u32).max(200)
-            .max(rh.div_ceil(3));
+            .max(rh.div_ceil(max_chunks));
         let step = (chunk_h as f32 * 0.94) as u32;
         let mut out: Vec<crate::layout::Block> = Vec::new();
         let mut y = 0u32;
@@ -699,7 +743,18 @@ impl VisionClient {
 /// was kept on score, doubling the table by eye.
 fn recovery_merge_keep(cur: &crate::repair::PageDefects,
                        after: &crate::repair::PageDefects) -> bool {
-    after.score() <= cur.score() + 2.0
+    // A merge must earn its place: measurably more native
+    // text, less image-only area, or less unclaimed ink,
+    // without making the page worse. Merges kept on a
+    // slightly-worse score with no gain (owners-manual,
+    // form, sideways in bundle 7249c106) only churned the
+    // layout; the warranty merge kept at score +1.5 added
+    // duplicate column tails.
+    let gain = after.native_chars >= cur.native_chars + 8
+        || after.coverage_area <= cur.coverage_area - 0.01
+        || after.unclaimed_ink_frac <= cur.unclaimed_ink_frac - 0.02;
+    gain
+        && after.score() <= cur.score() + 0.5
         && after.native_chars + 10 >= cur.native_chars
         && after.overlap_pairs <= cur.overlap_pairs + 2
         && after.duplicate_char_frac <= cur.duplicate_char_frac + 0.02
@@ -849,10 +904,26 @@ mod tests {
             overlap_pairs: 41, native_chars: 659,
             ..Default::default() };
         assert!(!recovery_merge_keep(&cur, &worse));
-        let better = crate::repair::PageDefects {
-            overlap_pairs: 18, native_chars: 500,
+        // Real gain (more native text, less image-only)
+        // at no worse score: kept.
+        let cur2 = crate::repair::PageDefects {
+            overlap_pairs: 2, native_chars: 400,
+            coverage_area: 0.20, unclaimed_ink_frac: 0.30,
             ..Default::default() };
-        assert!(recovery_merge_keep(&cur, &better));
+        let better = crate::repair::PageDefects {
+            overlap_pairs: 2, native_chars: 460,
+            coverage_area: 0.10, unclaimed_ink_frac: 0.15,
+            ..Default::default() };
+        assert!(recovery_merge_keep(&cur2, &better));
+        // Bundle 7249c106: merges kept with zero char gain
+        // and a slightly worse score only churned layout.
+        let no_gain = crate::repair::PageDefects {
+            overlap_pairs: 2, native_chars: 400,
+            coverage_area: 0.20, unclaimed_ink_frac: 0.30,
+            ..Default::default() };
+        assert!(!recovery_merge_keep(&cur2, &no_gain));
+        // Quick caps stay strict.
+        assert!(QUICK_PREDICT <= 3072 && QUICK_TIMEOUT_SECS <= 60);
         // Quick tier is the strict budget only.
         crate::progress::set_recovery_budget_secs(
             crate::progress::RECOVERY_BUDGET_QUICK_SECS);

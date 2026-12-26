@@ -27,11 +27,35 @@ fn norm_text(s: &str) -> String {
 fn token_matches(a: &str, b: &str) -> bool {
     if a == b { return true; }
     let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    (short.len() >= 3 && long.starts_with(short))
+    if (short.len() >= 3 && long.starts_with(short))
         // Left-edge truncation keeps the suffix: "UP GUIDE"
         // from "SETUP GUIDE" (seed 58138).
         || (short.len() >= 2 && long.ends_with(short))
         || (short.len() >= 4 && long.contains(short))
+    {
+        return true;
+    }
+    // One-edit typo in a longer word: a recovery strip read
+    // the sideways title as "SIDWAYS" and the duplicate
+    // title survived dedupe on that one letter (7249c106).
+    // Only ever used inside overlap/band-guarded dedupe.
+    if short.len() >= 5 && long.len() - short.len() <= 1 {
+        let (a, b): (Vec<char>, Vec<char>) =
+            (short.chars().collect(), long.chars().collect());
+        let mut edits = 0usize;
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < a.len() && j < b.len() {
+            if a[i] == b[j] { i += 1; j += 1; }
+            else {
+                edits += 1;
+                if edits > 1 { return false; }
+                if a.len() == b.len() { i += 1; j += 1; }
+                else { j += 1; }
+            }
+        }
+        return edits + (b.len() - j) <= 1;
+    }
+    false
 }
 
 fn word_tokens(s: &str) -> Vec<String> {
@@ -113,7 +137,18 @@ fn flatten_panel_tables(layout: &mut PageLayout, notes: &mut Vec<String>) {
                 || (contains_artwork && c.chars().count() <= 40)
         });
         let prose = longest > 60;
-        let genuine_data = rows >= 8 && longest <= 40 && cols >= 2 && !contains_artwork;
+        // A short-cell grid is a data table even when it is
+        // large or artwork sits inside its (oversized) bbox:
+        // the utility-bill and owners-manual tables (5x3 and
+        // 4x3, longest cell 13 chars) were flattened into
+        // panel boxes, their cells re-placed by panel snap
+        // in scrambled order at panel-pitch font size, and
+        // the real grid then coverage-cropped underneath
+        // (bundle 7249c106). Only prose/caption cells flatten.
+        let caption_exact = nonempty.iter()
+            .any(|c| crop_texts.contains(&norm_text(c)));
+        let genuine_data = rows >= 3 && cols >= 2 && longest <= 40
+            && empty_frac <= 0.34 && !caption_exact;
         let panel = !genuine_data && (prose || caption_cell
             || (area > 0.20 && (rows <= 6 || empty_frac > 0.25 || contains_artwork)));
         if nonempty.is_empty() {
@@ -379,10 +414,15 @@ fn dedupe_blocks(layout: &mut PageLayout, notes: &mut Vec<String>) {
                 if !matches!(b.kind, BlockKind::Text | BlockKind::SectionBar
                     | BlockKind::Badge | BlockKind::Table) { continue; }
                 // Only the smaller (or equal, once) copy can drop.
+                let same_band_exact_pre = norm_text(&texts[i])
+                        == norm_text(&texts[j])
+                    && ((a.bbox.y0 + a.bbox.y1) / 2.0
+                        - (b.bbox.y0 + b.bbox.y1) / 2.0).abs() < 0.03;
                 if token_sets[i].len() > token_sets[j].len()
                     || (token_sets[i].len() == token_sets[j].len() && i > j
                         && !(a.kind == BlockKind::SectionBar
-                             && b.kind == BlockKind::Text)) {
+                             && b.kind == BlockKind::Text)
+                        && !same_band_exact_pre) {
                     continue;
                 }
                 // Equal copies: a section-bar slab over a text
@@ -428,12 +468,42 @@ fn dedupe_blocks(layout: &mut PageLayout, notes: &mut Vec<String>) {
                 // same x span, y centres within a few lines.
                 let x_overlap = (a.bbox.x1.min(b.bbox.x1)
                     - a.bbox.x0.max(b.bbox.x0)).max(0.0);
-                let near_band = ((a.bbox.y0 + a.bbox.y1) / 2.0
-                    - (b.bbox.y0 + b.bbox.y1) / 2.0).abs() < 0.06
+                let y_diff = ((a.bbox.y0 + a.bbox.y1) / 2.0
+                    - (b.bbox.y0 + b.bbox.y1) / 2.0).abs();
+                let near_band = y_diff < 0.085
                     && x_overlap > 0.30
                         * a.bbox.width().min(b.bbox.width());
+                // Equal copies: keep the wider one (the full
+                // title span), drop the narrower fragment when
+                // its turn comes.
+                if token_sets[i].len() == token_sets[j].len()
+                    && a.kind == b.kind
+                    && a.bbox.width() > b.bbox.width() * 1.35 {
+                    continue;
+                }
+                // Exact copies on the same line band at
+                // different scales (warranty slogan drawn
+                // three times side by side, 7249c106): the
+                // x-centre guard in y_band let the outer
+                // copies survive.
+                let same_band_exact = exact
+                    && texts[i].trim().chars().count() >= 16
+                    && y_diff < 0.03
+                    && (font_ratio > 1.3 || area_ratio > 1.5
+                        || x_overlap > 0.0);
+                // Column tail: a recovery fragment repeating
+                // the last lines of the column above it, in
+                // the same column, a few lines below where
+                // near_band reaches (warranty columns).
+                let y_gap = (a.bbox.y0 - b.bbox.y1)
+                    .max(b.bbox.y0 - a.bbox.y1);
+                let column_tail = token_sets[i].len() < token_sets[j].len()
+                    && y_gap < 0.08
+                    && x_overlap > 0.5
+                        * a.bbox.width().min(b.bbox.width())
+                    && a.bbox.height() <= b.bbox.height();
                 if inter > 0.10 * smaller_area || y_band || near_band
-                    || table_copy
+                    || table_copy || same_band_exact || column_tail
                     || (exact && texts[i].trim().chars().count() >= 12
                         && (area_ratio > 1.8 || font_ratio > 1.6)) {
                     drop[i] = true;
@@ -621,6 +691,58 @@ pub fn repair_layout_page(layout: &mut PageLayout, page_h_pt: f32) -> Vec<String
         notes.push(format!(
             "auto-repair: dropped {} empty/placeholder-only text block(s)",
             before - layout.blocks.len()));
+    }
+
+    // 0b. Form-field underscores transcribed into the label
+    //     ("Full name: _") while the printed line itself is
+    //     also emitted as a rule block: the underscore draws
+    //     as a stray mark before the rule (bundle 7249c106
+    //     form). Strip a trailing underscore run only when a
+    //     rule actually covers that block, and never a
+    //     segmented date field ("____ / ____ / ________").
+    {
+        let rule_boxes: Vec<crate::layout::BBox> = layout.blocks.iter()
+            .filter(|b| b.kind == BlockKind::Rule).map(|b| b.bbox).collect();
+        if !rule_boxes.is_empty() {
+            for block in layout.blocks.iter_mut() {
+                if block.kind != BlockKind::Text { continue; }
+                let covered = rule_boxes.iter().any(|r| {
+                    let cy = (r.y0 + r.y1) / 2.0;
+                    cy >= block.bbox.y0 - 0.01 && cy <= block.bbox.y1 + 0.01
+                        && r.x1 > block.bbox.x0 && r.x0 < block.bbox.x1
+                });
+                if !covered { continue; }
+                let mut changed = false;
+                let lines: Vec<String> = block.text.lines().map(|line| {
+                    // Single-underscore token after a label,
+                    // mid-line ("Signature: _  Date: _").
+                    let mut line = line.to_string();
+                    for pat in [": _ ", ": __ "] {
+                        if line.contains(pat) {
+                            line = line.replace(pat, ": ");
+                            changed = true;
+                        }
+                    }
+                    let line = line.as_str();
+                    let t = line.trim_end();
+                    let run = t.chars().rev()
+                        .take_while(|c| *c == '_').count();
+                    if run == 0 { return line.to_string(); }
+                    let head = t[..t.len() - run].trim_end();
+                    if head.is_empty() || !head.contains(':')
+                        || head.contains('/') {
+                        return line.to_string();
+                    }
+                    changed = true;
+                    head.to_string()
+                }).collect();
+                if changed {
+                    block.text = lines.join("\n");
+                    notes.push(
+                        "auto-repair: stripped transcribed form-field underscores (the rule block draws the line)".into());
+                }
+            }
+        }
     }
 
     // 1. Oversized / wordy badges: a badge is a SMALL marker.
@@ -1413,6 +1535,47 @@ fn sample_border_colour(img: &RgbImage, bbox: BBox) -> Option<(f32, f32, f32)> {
     ))
 }
 
+/// Fraction of a bbox interior (border inset excluded) that
+/// is actually filled — not paper-white. A real section bar
+/// / filled panel is mostly fill with glyph holes; an
+/// invented slab over printed text on white is mostly paper
+/// with glyph ink. This is the ground truth the model's
+/// fill claim is checked against (bundle 7249c106: black
+/// slab invented behind the form title, red slab under the
+/// sideways title, navy fill inside the white amount-due
+/// box — while the real black owners-manual title bar was
+/// demoted for being wide).
+fn filled_fraction(img: &RgbImage, bbox: BBox) -> f32 {
+    let inset_x = bbox.width() * 0.06;
+    let inset_y = bbox.height() * 0.10;
+    let inner = BBox {
+        x0: bbox.x0 + inset_x, x1: bbox.x1 - inset_x,
+        y0: bbox.y0 + inset_y, y1: bbox.y1 - inset_y,
+    };
+    if inner.width() <= 0.0 || inner.height() <= 0.0 { return 0.0; }
+    let (x, y, w, h) = inner.to_pixels(img.width(), img.height());
+    let (mut filled, mut total) = (0u64, 0u64);
+    let mut yy = y;
+    while yy < y + h {
+        let mut xx = x;
+        while xx < x + w {
+            let p = img.get_pixel(xx, yy).0;
+            total += 1;
+            let sat = *p.iter().max().unwrap() as i32
+                - *p.iter().min().unwrap() as i32;
+            if lum(p) < 215 || sat > 40 { filled += 1; }
+            xx += 2;
+        }
+        yy += 2;
+    }
+    if total == 0 { 0.0 } else { filled as f32 / total as f32 }
+}
+
+fn fill_is_light(f: Option<(f32, f32, f32)>) -> bool {
+    f.map(|c| c.0 * 0.299 + c.1 * 0.587 + c.2 * 0.114 > 0.85)
+        .unwrap_or(false)
+}
+
 /// Ink fraction inside a bbox (bold-density estimate).
 fn ink_density(img: &RgbImage, bbox: BBox) -> f32 {
     let (x, y, w, h) = bbox.to_pixels(img.width(), img.height());
@@ -2118,7 +2281,25 @@ fn coverage_completion(layout: &mut PageLayout, img: &RgbImage,
     let existing_boxes: Vec<BBox> = layout.blocks.iter()
         .filter(|b| b.kind != BlockKind::Box)
         .map(|b| b.bbox).collect();
+    let native_structure: Vec<BBox> = layout.blocks.iter()
+        .filter(|b| matches!(b.kind,
+            BlockKind::Table | BlockKind::SectionBar))
+        .map(|b| b.bbox).collect();
     for (count, bbox) in additions.into_iter().take(14) {
+        // Ink inside a native table/bar is redrawn by it
+        // (grid, cells, fill, title); cropping it doubles
+        // the table/bar as scanned image under/over the
+        // native copy (7249c106 owners-manual table crop
+        // over the native slab). Masking cannot save this
+        // when the native bbox sits a few percent off.
+        if native_structure.iter().any(|s| {
+            bbox.intersection_area(s) > 0.5 * bbox.area().max(f32::EPSILON)
+        }) {
+            notes.push(format!(
+                "ink-snap: coverage crop [{:.3},{:.3},{:.3},{:.3}] skipped (inside a native table/bar)",
+                bbox.x0, bbox.y0, bbox.x1, bbox.y1));
+            continue;
+        }
         // A coverage bbox mostly covered by existing blocks
         // would duplicate content already drawn (miniature
         // duplicate text columns); the unclaimed ink inside
@@ -2316,7 +2497,17 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
             }
             clusters.retain(|(a, b)| b - a > 0.03
                 && !((*a < 0.01 || *b > 0.99) && b - a < 0.06));
-            if clusters.len() < 2 {
+            // Split only into real column titles: every
+            // cluster wide, gaps wide. One centred title's
+            // WORDS are clusters too ("CITY POWER AND
+            // WATER") — splitting at word gaps matched the
+            // bar to one word segment and left the rest of
+            // the band to a coverage crop (7249c106).
+            let column_titles = clusters.len() >= 2
+                && clusters.iter().all(|(a, b)| b - a >= 0.10)
+                && clusters.windows(2)
+                    .all(|w| w[1].0 - w[0].1 >= 0.04);
+            if !column_titles {
                 split_bands.push(band);
                 continue;
             }
@@ -2330,6 +2521,88 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
         }
         bar_bands = split_bands;
     }
+    // Fill claims checked against the source ink before
+    // anything draws them: an invented slab/fill over white
+    // paper demotes/clears, a real filled band (black title
+    // bar included) stays. See filled_fraction.
+    for (bi, block) in layout.blocks.iter_mut().enumerate() {
+        match block.kind {
+            BlockKind::SectionBar if !fill_is_light(block.fill) => {
+                let frac = filled_fraction(img, block.bbox);
+                // A template bar whose oversized bbox mostly
+                // misses the real band still matches that
+                // band in alignment below; only slabs with
+                // no real band anywhere near them demote here.
+                let band_backed = bar_bands.iter().any(|b| {
+                    let band = BBox { x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 };
+                    let near = BBox {
+                        x0: block.bbox.x0, x1: block.bbox.x1,
+                        y0: (block.bbox.y0 - 0.03).max(0.0),
+                        y1: (block.bbox.y1 + 0.03).min(1.0),
+                    };
+                    band.intersection_area(&near)
+                        > 0.15 * band.area().max(f32::EPSILON)
+                });
+                if frac < 0.45 && !band_backed {
+                    block.kind = BlockKind::Text;
+                    block.fill = None;
+                    block.fill2 = None;
+                    block.gradient_stops = Vec::new();
+                    block.shape = None;
+                    block.font_size_pt = None;
+                    if is_near_white(block.color) { block.color = None; }
+                    notes.push(format!(
+                        "ink-snap: section_bar {bi} demoted to text (only {:.0}% of its box is filled in the source; invented slab)",
+                        frac * 100.0));
+                }
+            }
+            BlockKind::Box if block.fill.is_some()
+                && !fill_is_light(block.fill) => {
+                let frac = filled_fraction(img, block.bbox);
+                if frac < 0.35 {
+                    block.fill = None;
+                    block.fill2 = None;
+                    block.gradient_stops = Vec::new();
+                    notes.push(format!(
+                        "ink-snap: box {bi} fill cleared (only {:.0}% filled in the source; white interior)",
+                        frac * 100.0));
+                }
+            }
+            BlockKind::Table if block.fill.is_some()
+                && !fill_is_light(block.fill) && !block.rows.is_empty() => {
+                // Table fill paints the header row only.
+                let header = BBox {
+                    x0: block.bbox.x0, x1: block.bbox.x1,
+                    y0: block.bbox.y0,
+                    y1: block.bbox.y0
+                        + block.bbox.height() / block.rows.len() as f32,
+                };
+                let frac = filled_fraction(img, header);
+                if frac < 0.35 {
+                    block.fill = None;
+                    block.fill2 = None;
+                    block.gradient_stops = Vec::new();
+                    notes.push(format!(
+                        "ink-snap: table {bi} header fill cleared (only {:.0}% filled in the source)",
+                        frac * 100.0));
+                }
+            }
+            BlockKind::Badge if !fill_is_light(block.fill) => {
+                let frac = filled_fraction(img, block.bbox);
+                if frac < 0.30 {
+                    block.kind = BlockKind::Text;
+                    block.fill = None;
+                    block.shape = None;
+                    if is_near_white(block.color) { block.color = None; }
+                    notes.push(format!(
+                        "ink-snap: badge {bi} demoted to text (only {:.0}% filled in the source)",
+                        frac * 100.0));
+                }
+            }
+            _ => {}
+        }
+    }
+
     let bar_idx: Vec<usize> = layout.blocks.iter().enumerate()
         .filter(|(_, b)| b.kind == BlockKind::SectionBar)
         .map(|(i, _)| i).collect();
@@ -2456,10 +2729,14 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
         bar_pairs.iter().map(|(bi, _)| *bi).collect();
     for &bi in &bar_candidates {
         if matched.contains(&bi) { continue; }
+        // No coloured band matched — but a black/grey bar is
+        // still a bar when the source actually fills its
+        // box. The old width/bands heuristic demoted the
+        // real full-width black owners-manual title bar
+        // (7249c106). Fill fraction already demoted the
+        // invented slabs above; anything left is backed.
         let c = layout.blocks[bi].bbox;
-        let invented = c.width() > 0.9 || c.height() > 0.14
-            || !bar_bands.is_empty();
-        if invented {
+        if filled_fraction(img, c) < 0.45 && !fill_is_light(layout.blocks[bi].fill) {
             demote_bar(layout, &mut notes, bi,
                        "no filled band in source backs it");
         }
@@ -3364,6 +3641,21 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
                     y0: (first.y0 - pitch * 0.15).max(0.0),
                     y1: (last.y1 + pitch * 0.25).min(1.0),
                 };
+                // Teleport guard: DP assignment can shift a
+                // block onto a foreign segment far from where
+                // the model put it when duplicate/extra blocks
+                // cascade (receipt "Thank you" snapped onto
+                // the barcode numbers, 7249c106). A move over
+                // a fifth of the page is a misassignment, not
+                // a correction — keep the model position.
+                let move_y = ((new_bbox.y0 + new_bbox.y1) / 2.0
+                    - (old.y0 + old.y1) / 2.0).abs();
+                if move_y > 0.20 {
+                    notes.push(format!(
+                        "ink-snap: text {bi} snap rejected (would move {:.0}% of page height onto a foreign ink segment); model position kept",
+                        move_y * 100.0));
+                    continue;
+                }
                 // Font from pitch, scaled by this line's ink
                 // height (headings), blended with ink width
                 // per character.
@@ -3678,7 +3970,7 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
             let body_w = b.width() * page_w_pt
                 * if block.shape.as_deref() == Some("ribbon") { 0.82 } else { 0.94 };
             let chars = block.text.trim().chars().count().max(1) as f32;
-            let fit = body_w / (chars * 0.52 * 0.72);
+            let fit = body_w / (chars * 0.52 * 0.88); // mild squeeze only; 0.72 kept bar titles tall+condensed (7249c106)
             let cy = (b.y0 + b.y1) / 2.0;
             candidates.push((bi, cy, measured.min(fit).clamp(6.0, 72.0)));
         }
@@ -4200,14 +4492,47 @@ pub fn merge_region_recovery(original: &PageLayout,
     let kept: Vec<crate::layout::Block> = out.blocks.clone();
     for rec in recovered {
         let rec_toks = word_tokens(&rec.text);
-        let fragment = rec_toks.len() >= 2 && kept.iter().any(|k| {
-            matches!(k.kind, BlockKind::Text | BlockKind::SectionBar
-                | BlockKind::Table)
-                && rec.bbox.intersection_area(&k.bbox)
-                    > 0.10 * rec.bbox.area().min(k.bbox.area())
-                        .max(f32::EPSILON)
-                && token_containment(&rec_toks, &word_tokens(&k.text))
-                    >= 0.85
+        let fragment = !rec_toks.is_empty() && kept.iter().any(|k| {
+            if !matches!(k.kind, BlockKind::Text | BlockKind::SectionBar
+                | BlockKind::Table) {
+                return false;
+            }
+            // Table cells are the kept text for a table.
+            let k_text = if k.kind == BlockKind::Table {
+                k.rows.iter().flatten().cloned()
+                    .collect::<Vec<_>>().join(" ")
+            } else { k.text.clone() };
+            if token_containment(&rec_toks, &word_tokens(&k_text)) < 0.85 {
+                return false;
+            }
+            let overlap = rec.bbox.intersection_area(&k.bbox)
+                > 0.10 * rec.bbox.area().min(k.bbox.area())
+                    .max(f32::EPSILON);
+            // Same column, a few lines away: column-tail
+            // fragments repeating the column's last lines
+            // below it, and strip-edge word fragments
+            // ("ket.", "tup.") beside the full step
+            // (bundle 7249c106 owners-manual/warranty).
+            let x_overlap = (rec.bbox.x1.min(k.bbox.x1)
+                - rec.bbox.x0.max(k.bbox.x0)).max(0.0);
+            let y_diff = ((rec.bbox.y0 + rec.bbox.y1) / 2.0
+                - (k.bbox.y0 + k.bbox.y1) / 2.0).abs();
+            let y_gap = (rec.bbox.y0 - k.bbox.y1)
+                .max(k.bbox.y0 - rec.bbox.y1);
+            let x_gap = (rec.bbox.x0 - k.bbox.x1)
+                .max(k.bbox.x0 - rec.bbox.x1);
+            let y_overlap = (rec.bbox.y1.min(k.bbox.y1)
+                - rec.bbox.y0.max(k.bbox.y0)).max(0.0);
+            let same_column = x_overlap > 0.4
+                * rec.bbox.width().min(k.bbox.width())
+                && y_gap < 0.08;
+            // Strip-edge word fragment beside its full line.
+            let adjacent = x_gap < 0.04
+                && y_overlap > 0.3 * rec.bbox.height();
+            let same_band = y_diff < 0.035
+                && ((rec.bbox.x0 + rec.bbox.x1) / 2.0
+                    - (k.bbox.x0 + k.bbox.x1) / 2.0).abs() < 0.35;
+            overlap || same_column || same_band || adjacent
         });
         if !fragment { out.blocks.push(rec); }
     }
@@ -4749,6 +5074,15 @@ mod snap_real {
         // Bundle 49f69f6c: per-line font estimates varied
         // (9.8..12.3pt body), paired ribbon titles differed.
         let mut img = RgbImage::from_pixel(1200, 800, image::Rgb([255, 255, 255]));
+        // The claimed ribbon bars, actually printed.
+        for (x0, x1) in [(58u32, 553u32), (654, 1148)] {
+            for y in 25..100 { for x in x0..x1 {
+                img.put_pixel(x, y, image::Rgb([140, 183, 39]));
+            } }
+            for y in 45..80 { for x in (x0 + 60)..(x1 - 60) {
+                if x % 24 < 13 { img.put_pixel(x, y, image::Rgb([255, 255, 255])); }
+            } }
+        }
         for i in 0..12u32 {
             for y in (200 + i * 40)..(220 + i * 40) {
                 for x in 100..1100 { img.put_pixel(x, y, image::Rgb([0, 0, 0])); }
@@ -5209,5 +5543,161 @@ mod snap_real {
         assert_eq!(merged.blocks.len(), 1,
             "failed strip not added over kept original: {:?}",
             merged.blocks.iter().map(|b| &b.text).collect::<Vec<_>>());
+    }
+
+    // ---- bundle 7249c106 regressions (production-shaped:
+    // ---- 0-1000 integer coords, as the model emits) ----
+
+    #[test]
+    fn genuine_data_table_not_flattened() {
+        // Utility-bill 5x3 / owners-manual 4x3 short-cell
+        // grids were flattened to panel boxes and scrambled.
+        let mut l = parse_layout(r##"{"blocks":[
+          {"kind":"table","bbox":[40,300,960,640],"grid":true,"rows":[
+            ["Service","Usage","Charge"],
+            ["Electric","412 kWh","$61.20"],
+            ["Water","9 units","$38.55"],
+            ["Sewer","9 units","$27.10"],
+            ["Taxes and fees","","$15.33"]]},
+          {"kind":"text","bbox":[40,660,960,760],
+           "text":"This synthetic document was generated locally for self testing purposes here."}
+        ]}"##).unwrap();
+        let notes = repair_layout_page(&mut l, 529.0);
+        assert_eq!(l.count(BlockKind::Table), 1, "{notes:?}");
+        assert_eq!(l.count(BlockKind::Box), 0, "{notes:?}");
+    }
+
+    #[test]
+    fn invented_slabs_demoted_real_black_bar_kept() {
+        // Form title: black slab claimed over white paper.
+        // Owners-manual: real full-width black title bar.
+        // Amount-due box: navy fill claimed, white interior.
+        let mut img = RgbImage::from_pixel(1000, 1000, image::Rgb([255, 255, 255]));
+        // Real black bar across the top with white glyph holes.
+        for y in 20..90 { for x in 30..970 {
+            img.put_pixel(x, y, image::Rgb([20, 20, 20]));
+        } }
+        for y in 40..70 { for x in 200..800 {
+            if x % 30 < 18 { img.put_pixel(x, y, image::Rgb([255, 255, 255])); }
+        } }
+        // Printed title glyphs on white (form title area).
+        for y in 150..185 { for x in 300..700 {
+            if x % 24 < 14 { img.put_pixel(x, y, image::Rgb([0, 0, 0])); }
+        } }
+        // White box interior with a border and text lines.
+        for x in 600..950 {
+            img.put_pixel(x, 300, image::Rgb([30, 60, 110]));
+            img.put_pixel(x, 450, image::Rgb([30, 60, 110]));
+        }
+        for y in 300..450 {
+            img.put_pixel(600, y, image::Rgb([30, 60, 110]));
+            img.put_pixel(949, y, image::Rgb([30, 60, 110]));
+        }
+        for y in 330..345 { for x in 630..880 {
+            if x % 20 < 12 { img.put_pixel(x, y, image::Rgb([0, 0, 0])); }
+        } }
+        let mut l = parse_layout(r##"{"blocks":[
+          {"kind":"section_bar","bbox":[30,20,970,90],
+           "text":"WIDGET X200 - SETUP GUIDE","fill":"#141414","color":"#ffffff"},
+          {"kind":"section_bar","bbox":[250,135,750,200],
+           "text":"APPLICATION FORM","fill":"#000000","color":"#ffffff"},
+          {"kind":"box","bbox":[600,300,950,450],"fill":"#1e3c6e",
+           "stroke":"#1e3c6e","text":"AMOUNT DUE $87.40"}
+        ]}"##).unwrap();
+        let notes = snap_layout_to_ink(&mut l, &img, 612.0, 792.0);
+        let bars: Vec<_> = l.blocks.iter()
+            .filter(|b| b.kind == BlockKind::SectionBar).collect();
+        assert_eq!(bars.len(), 1, "only the real bar stays a bar: {notes:?}");
+        assert!(bars[0].text.contains("WIDGET"));
+        let form_title = l.blocks.iter()
+            .find(|b| b.text == "APPLICATION FORM").unwrap();
+        assert_eq!(form_title.kind, BlockKind::Text,
+            "invented slab demoted to plain title text");
+        let amount = l.blocks.iter()
+            .find(|b| b.text.contains("AMOUNT")).unwrap();
+        assert!(amount.fill.is_none(),
+            "navy fill cleared over white interior: {notes:?}");
+    }
+
+    #[test]
+    fn slogan_triple_and_column_tail_deduped() {
+        let mut l = parse_layout(r##"{"blocks":[
+          {"kind":"text","bbox":[30,140,320,560],"font_size_pt":11,
+           "text":"This limited warranty covers any manufacturing defect present prior to the time of use. Keep this warranty card and your original receipt as proof of purchase."},
+          {"kind":"text","bbox":[30,580,320,650],"font_size_pt":11,
+           "text":"original receipt as proof of purchase."},
+          {"kind":"text","bbox":[30,880,700,920],"font_size_pt":12,
+           "text":"WE HAVE SOLUTIONS TO HELP YOU SLEEP BETTER"},
+          {"kind":"text","bbox":[330,885,620,915],"font_size_pt":6,
+           "text":"WE HAVE SOLUTIONS TO HELP YOU SLEEP BETTER"},
+          {"kind":"text","bbox":[640,880,970,920],"font_size_pt":12,
+           "text":"WE HAVE SOLUTIONS TO HELP YOU SLEEP BETTER"}
+        ]}"##).unwrap();
+        let notes = repair_layout_page(&mut l, 577.0);
+        assert_eq!(l.blocks.iter()
+            .filter(|b| b.text.contains("SLEEP BETTER")).count(), 1,
+            "slogan once: {notes:?}");
+        assert_eq!(l.blocks.iter()
+            .filter(|b| b.text == "original receipt as proof of purchase.")
+            .count(), 0, "column tail dropped: {notes:?}");
+    }
+
+    #[test]
+    fn typo_duplicate_title_deduped() {
+        // Sideways: correct title text + red slab copy with
+        // a one-letter typo.
+        let mut l = parse_layout(r##"{"blocks":[
+          {"kind":"text","bbox":[120,60,880,120],"font_size_pt":18,
+           "text":"SIDEWAYS REFERENCE CHART"},
+          {"kind":"section_bar","bbox":[120,125,880,180],
+           "text":"SIDWAYS REFERENCE CHART","fill":"#ff0000","color":"#ffffff"}
+        ]}"##).unwrap();
+        let notes = repair_layout_page(&mut l, 792.0);
+        assert_eq!(l.blocks.len(), 1, "{notes:?}");
+        assert_eq!(l.blocks[0].text, "SIDEWAYS REFERENCE CHART");
+    }
+
+    #[test]
+    fn form_field_underscores_stripped_when_rule_draws_line() {
+        let mut l = parse_layout(r##"{"blocks":[
+          {"kind":"text","bbox":[60,150,940,520],"font_size_pt":13,
+           "text":"Full name: _\nDate of birth: ____ / ____ / ________\nSignature: _  Date: _"},
+          {"kind":"rule","bbox":[200,168,620,170]},
+          {"kind":"rule","bbox":[200,300,620,302]}
+        ]}"##).unwrap();
+        repair_layout_page(&mut l, 533.0);
+        let t = &l.blocks[0].text;
+        assert!(t.contains("Full name:\n"), "{t:?}");
+        assert!(t.contains("____ / ____ / ________"),
+            "date field segments kept: {t:?}");
+        assert!(t.contains("Signature:  Date:"), "{t:?}");
+    }
+
+    #[test]
+    fn merge_recovery_drops_tail_and_word_fragments() {
+        let orig = parse_layout(r##"{"blocks":[
+          {"kind":"text","bbox":[60,130,560,420],
+           "text":"1. Unpack the widget and check all parts are present. 2. Connect the power cable to the rear socket."},
+          {"kind":"text","bbox":[30,140,320,560],
+           "text":"Keep this warranty card and your original receipt as proof of purchase."}
+        ]}"##).unwrap();
+        let regions = vec![BBox { x0: 0.02, y0: 0.55, x1: 0.98, y1: 0.75 }];
+        let recovered = parse_layout(r##"{"blocks":[
+          {"kind":"text","bbox":[560,180,640,210],"text":"ket."},
+          {"kind":"text","bbox":[30,580,320,640],
+           "text":"original receipt as proof of purchase."},
+          {"kind":"text","bbox":[60,600,700,640],
+           "text":"Model X200 - Page 1 of 12 - Printed on recycled paper"}
+        ]}"##).unwrap().blocks;
+        let merged = merge_region_recovery(&orig, &regions, recovered);
+        let texts: Vec<&str> = merged.blocks.iter()
+            .map(|b| b.text.as_str()).collect();
+        assert!(!texts.iter().any(|t| *t == "ket."),
+            "word fragment dropped: {texts:?}");
+        assert_eq!(texts.iter()
+            .filter(|t| t.contains("original receipt")).count(), 1,
+            "column tail not re-added: {texts:?}");
+        assert!(texts.iter().any(|t| t.contains("recycled paper")),
+            "genuinely missing footer kept: {texts:?}");
     }
 }

@@ -206,11 +206,17 @@ impl LineStyle {
     }
 }
 
-/// Fit one line into `width`: horizontal scaling (Tz) is
-/// clamped to 70..=115 — never the extreme squeeze that made
-/// prose unreadable in narrow cells. When even Tz 70 cannot
-/// fit the natural width, the font size shrinks instead, so
-/// drawn text never runs past its box or the page edge.
+/// Fit one line into `width` WITHOUT distorting glyphs.
+/// The old fit stretched/squeezed every line to fill its box
+/// (Tz 70..=115): a font estimated a size too large for its
+/// line pitch was squeezed horizontally instead of shrunk,
+/// so whole pages rendered tall and condensed with lines
+/// overlapping vertically (self-test bundle 7249c106, all
+/// six categories). Now Tz stays in 86..=100 — a line is
+/// never stretched to fill its box (justification widens
+/// word gaps, not glyphs), and overflow past Tz 86 shrinks
+/// the font instead. Drawn text still never runs past its
+/// box or the page edge.
 /// Returns (effective font size, Tz percent, drawn width).
 fn fit_line(natural_w: f32, width: f32, font_size: f32) -> (f32, f32, f32) {
     if natural_w <= 0.0 || width <= 0.0 || font_size <= 0.0 {
@@ -218,17 +224,13 @@ fn fit_line(natural_w: f32, width: f32, font_size: f32) -> (f32, f32, f32) {
     }
     let mut font = font_size;
     let mut natural = natural_w;
-    if natural > width / 0.70 {
-        // Shrink the font so the line fits at Tz 80.
-        let factor = width / (natural * 0.80);
+    if natural > width / 0.86 {
+        // Shrink the font so the line fits at Tz 92.
+        let factor = width / (natural * 0.92);
         font *= factor;
         natural *= factor;
     }
-    // Tz stretch justifies a line to its box width, but never
-    // past it: a ribbon title at Tz 115 overflowed the bar
-    // edge when its natural width was already near the body.
-    let scale = (width / natural * 100.0).clamp(70.0, 115.0)
-        .min(width / natural * 100.0);
+    let scale = (width / natural * 100.0).clamp(86.0, 100.0);
     (font, scale, natural * scale / 100.0)
 }
 
@@ -288,7 +290,7 @@ fn draw_line(
     let natural_w = fonts.width_em(&shaped, style.typeface, style.bold, style.italic)
         * font_size
         + spacing * shaped.chars().count().saturating_sub(1) as f32;
-    let (mut font_size, mut scale, mut drawn_w) = fit_line(natural_w, width, font_size);
+    let (font_size, mut scale, mut drawn_w) = fit_line(natural_w, width, font_size);
     // Justified body text (EONJOE bundle: source flush to both
     // column edges, output ragged): stretch the WORD GAPS to
     // the box width instead of Tz-stretching glyphs. Tw does
@@ -465,7 +467,7 @@ fn draw_text_block(
         } else {
             (stack_len * 0.62).max(font_size)
         }
-    } else { font_size * 1.5 };
+    } else { font_size * 1.12 }; // bundle 7249c106: growing 1.5x into a tall model bbox made glyphs taller than their line pitch
     // Bounded: shrink/grow can oscillate when wrapping changes
     // line count across the thresholds — that loop hung a
     // conversion at "Rebuilding PDF 97%" forever. Cap iterations
@@ -488,13 +490,27 @@ fn draw_text_block(
                            block.typeface, block.bold, block.italic)
         }).fold(0.0f32, f32::max);
         if max_em > 0.0 {
-            // Allow the Tz squeeze (down to ~72) to absorb
-            // width before shrinking the font: printed titles
-            // are often condensed, and shrinking made paired
-            // titles different heights.
-            font_size = font_size.min(line_len * 0.96 / (max_em * 0.72));
+            // Only a mild Tz squeeze (to ~88) may absorb
+            // width before the font shrinks: allowing 72
+            // kept titles a size too tall and squeezed them
+            // condensed (bundle 7249c106 warranty/utility
+            // headings).
+            font_size = font_size.min(line_len * 0.96 / (max_em * 0.88));
         }
         font_size = font_size.max(3.0);
+    }
+    // Hard pitch cap: whatever size upstream estimated, a
+    // multi-line block's glyphs must fit its line slots.
+    // Bundle 7249c106 receipt/account lines drew ~1.4x
+    // taller than their pitch and overlapped vertically;
+    // the horizontal squeeze hid the size error instead of
+    // correcting it.
+    for _ in 0..8 {
+        let n = wrap(font_size).len();
+        if n <= 1 { break; }
+        let cap = stack_len / (n as f32 * 1.18);
+        if font_size <= cap { break; }
+        font_size = cap.max(3.0);
     }
     let lines_owned = wrap(font_size);
     let lines: Vec<&str> = lines_owned.iter().map(|l| l.as_str()).collect();
@@ -897,12 +913,22 @@ fn draw_table(
         rounded_box(layer, &r, block.fill, block.stroke.unwrap_or((0.35,0.65,0.1)), block.line_width_pt.unwrap_or(1.0), block.corner_radius_pt.or(Some(10.0)));
         return;
     }
-    let col_bounds: Vec<f32> = if block.col_x.len() == cols + 1 {
+    // Model boundaries are only trusted when every cell
+    // keeps a sane share: a misread boundary set (page
+    // coords read as within-table, or vice versa) collapsed
+    // rows/columns onto each other and scrambled the cells
+    // (bundle 7249c106 utility table). Otherwise divide
+    // evenly — a plain grid beats a scrambled one.
+    let sane_bounds = |b: &[f32], n: usize| -> bool {
+        b.len() == n + 1
+            && b.windows(2).all(|w| w[1] - w[0] >= 0.35 / n.max(1) as f32)
+    };
+    let col_bounds: Vec<f32> = if sane_bounds(&block.col_x, cols) {
         block.col_x.clone()
     } else {
         (0..=cols).map(|i| i as f32 / cols as f32).collect()
     };
-    let row_bounds: Vec<f32> = if block.row_y.len() == rows + 1 {
+    let row_bounds: Vec<f32> = if sane_bounds(&block.row_y, rows) {
         block.row_y.clone()
     } else {
         (0..=rows).map(|i| i as f32 / rows as f32).collect()
@@ -956,12 +982,14 @@ fn draw_table(
             // Cell text wraps to the cell width and shrinks to
             // the cell height; it never squeezes into one
             // truncated line past the page edge.
+            // Cell font never exceeds its row slot, whatever
+            // size the model reported for the table.
+            let slot_cap = (cell_h / cell.lines().count().max(1) as f32
+                * 0.72).clamp(4.0, 28.0);
             let mut font_size = block
                 .font_size_pt
-                .unwrap_or_else(|| {
-                    let slot = cell_h / cell.lines().count().max(1) as f32;
-                    (slot * 0.62).clamp(4.0, 16.0)
-                })
+                .unwrap_or(slot_cap)
+                .min(slot_cap)
                 .clamp(3.0, 96.0);
             let mut lines = wrap_text(
                 fonts, cell, (cell_w - 2.0 * pad).max(1.0), font_size, block);
@@ -1918,7 +1946,7 @@ pub fn rebuild_pdf(pages: &[PreparedPage], output: &Path, title: &str) -> Result
                 let base = b.font_size_pt
                     .unwrap_or_else(|| (r.h * 0.62).clamp(5.0, 72.0));
                 let fit = if max_em > 0.0 {
-                    base.min(avail * 0.96 / (max_em * 0.72))
+                    base.min(avail * 0.96 / (max_em * 0.88))
                 } else {
                     base
                 };
@@ -2000,7 +2028,16 @@ pub fn rebuild_pdf(pages: &[PreparedPage], output: &Path, title: &str) -> Result
                         block.line_width_pt.unwrap_or(0.9),
                         block.corner_radius_pt,
                     );
-                    draw_text_block(&layer, &fonts, block, pw, ph, BLACK, None);
+                    // Box text inset from the border (amount-due
+                    // text sat flush against the left edge).
+                    let mut inner = block.clone();
+                    let inset_x = (7.0 / pw).min(block.bbox.width() * 0.08);
+                    let inset_y = (5.0 / ph).min(block.bbox.height() * 0.12);
+                    inner.bbox.x0 += inset_x;
+                    inner.bbox.x1 -= inset_x * 0.6;
+                    inner.bbox.y0 += inset_y;
+                    inner.bbox.y1 -= inset_y * 0.6;
+                    draw_text_block(&layer, &fonts, &inner, pw, ph, BLACK, None);
                 }
                 BlockKind::Table => draw_table(&layer, &fonts, block, pw, ph, i, &mut gradients),
                 BlockKind::Rule => {
@@ -2190,24 +2227,31 @@ mod tests {
 
     #[test]
     fn line_fitting_never_extreme_squeeze() {
-        // Prose squeezed into a narrow cell: font shrinks,
-        // Tz stays in 70..=115, drawn width fits the box.
+        // Bundle 7249c106: every line was Tz-stretched or
+        // squeezed to fill its box (70..=115), so pages
+        // rendered tall-condensed with overlapping lines.
+        // Glyphs now keep their proportions: Tz 86..=100,
+        // overflow shrinks the font, short lines are never
+        // stretched to fill the box.
         let (font, scale, drawn) = fit_line(400.0, 100.0, 12.0);
         assert!(font < 12.0, "font {font}");
-        assert!((70.0..=115.0).contains(&scale), "Tz {scale}");
+        assert!((86.0..=100.0).contains(&scale), "Tz {scale}");
         assert!(drawn <= 100.5, "drawn {drawn}");
-        // Slightly wide line: Tz squeeze within bounds.
+        // Slightly wide line: font shrinks a little instead
+        // of a hard squeeze.
         let (font, scale, drawn) = fit_line(120.0, 100.0, 12.0);
-        assert_eq!(font, 12.0);
-        assert!((70.0..=115.0).contains(&scale));
+        assert!(font < 12.0 && font > 10.0, "font {font}");
+        assert!((86.0..=100.0).contains(&scale));
         assert!(drawn <= 100.5);
-        // Ribbon title near body width: Tz stretch must not
-        // push the drawn line past the box edge.
+        // Title near body width: drawn inside the box.
         let (_, scale, drawn) = fit_line(230.0, 234.0, 17.0);
         assert!(drawn <= 234.5, "drawn {drawn} scale {scale}");
-        // Narrow line: stretch capped at Tz 115.
-        let (_, scale, _) = fit_line(50.0, 100.0, 12.0);
-        assert_eq!(scale, 115.0);
+        assert_eq!(scale, 100.0);
+        // Narrow line in a wide box: natural width, no stretch.
+        let (font, scale, drawn) = fit_line(50.0, 100.0, 12.0);
+        assert_eq!(font, 12.0);
+        assert_eq!(scale, 100.0);
+        assert_eq!(drawn, 50.0);
     }
 
     #[test]
@@ -2419,5 +2463,26 @@ mod tests {
         );
         // Subsetting keeps the file small despite CJK faces.
         assert!(bytes.len() < 2_000_000, "output {} bytes", bytes.len());
+    }
+
+    #[test]
+    fn bundle7249_visual_check() {
+        // Oversized model fonts + genuine table + bar:
+        // glyphs must shrink, not squeeze/overlap.
+        let mut page = prepared(r##"{"blocks":[
+          {"kind":"section_bar","bbox":[30,30,970,110],"text":"CITY POWER AND WATER","fill":"#1e3c6e","color":"#ffffff","font_size_pt":30,"align":"center"},
+          {"kind":"text","bbox":[40,140,420,230],"font_size_pt":20,"text":"Account holder: J. Example\nService address: 12 Sample Street\nAccount number: 0042-8817-03"},
+          {"kind":"box","bbox":[600,140,950,260],"stroke":"#1e3c6e","text":"AMOUNT DUE $87.40\nDue date: January 15\nPay online or by mail","font_size_pt":16,"bold":true},
+          {"kind":"table","bbox":[40,320,960,620],"grid":true,"font_size_pt":20,"rows":[["Service","Usage","Charge"],["Electric","412 kWh","$61.20"],["Water","9 units","$38.55"],["Sewer","9 units","$27.10"],["Taxes and fees","","$15.33"]]},
+          {"kind":"text","bbox":[40,660,960,820],"font_size_pt":18,"text":"This synthetic document was generated locally by PaperTrail for self testing. Every printed word on this page is known in advance, so the conversion can be scored exactly instead of judged by eye."}
+        ]}"##);
+        page.height_pt = 612.0;
+        let out = std::env::var("PT_VISUAL_OUT")
+            .unwrap_or_else(|_| "/tmp/pt-visual.pdf".into());
+        rebuild_pdf(std::slice::from_ref(&page),
+            std::path::Path::new(&out), "visual").unwrap();
+        let doc = lopdf::Document::load(&out).unwrap();
+        let text = doc.extract_text(&[1]).unwrap();
+        assert!(text.contains("Electric") && text.contains("412 kWh"));
     }
 }

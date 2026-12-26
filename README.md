@@ -15,6 +15,18 @@ copy from, not just look at.
 
 ## What's new in v0.2.0
 
+Patched (2026-12-26): facsimile repair from the quick
+self-test — text is no longer squeezed/stretched to fill
+its box (oversized type shrinks instead, line pitch is a
+hard cap), genuine data tables keep their grid instead of
+flattening into scrambled panels, invented filled slabs
+behind titles/boxes are checked against the source ink
+and dropped, duplicate recovery fragments, column tails
+and repeated slogans are deduped, and Quick mode caps the
+whole-page vision ask so one page cannot run for minutes.
+Same v0.2.0, rebuilt in place; the in-app update check
+offers it as a patched build.
+
 Patched (2026-12-24): crash-on-first-launch rollback — the
 backup of the old build is now kept until the new build
 proves its first launch; if it crashes before that, the next
