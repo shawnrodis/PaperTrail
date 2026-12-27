@@ -15,6 +15,14 @@ copy from, not just look at.
 
 ## What's new in v0.3.0
 
+Patched (2026-12-27): diagnostics carry through the staged
+front-end — per-page region/OCR-line/table counts and stage
+timings in the log, model download and engine load timing,
+the Mac staged helper writes the same crash log to Downloads
+on a panic, and staged error/log lines carry file basenames
+only, never local paths. Same v0.3.0, rebuilt in place; the
+in-app update check offers it as a patched build.
+
 Staged layout front-end. Each page now goes through layout
 detection, OCR and table-structure models first (Docling Heron
 layout, PP-OCR, TableFormer, run locally with ONNX Runtime):

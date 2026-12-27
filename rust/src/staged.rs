@@ -23,6 +23,15 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Instant;
+
+/// File name only, for log/error lines: diagnostics carry
+/// basenames, never local paths (fleet log rule).
+fn base_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "<file>".into())
+}
 
 const MODEL_BASE: &str =
     "https://github.com/docling-project/docling.rs/releases/download/models-v1";
@@ -191,6 +200,11 @@ fn try_layout_via_helper(
 /// Entry point for the bundled arm64 helper (see above).  Args:
 /// raw-rgb-path width height page-w-pt page-h-pt quick.
 pub fn helper_main() -> i32 {
+    // Same crash-to-Downloads hook as the core (fallback
+    // ~/Downloads; the UI never sets context in this process),
+    // so a helper panic still leaves a PaperTrail-crash log.
+    // Stdout stays JSON-only for the parent.
+    crate::crash::install_hook();
     let args: Vec<String> = std::env::args().collect();
     let run = || -> Result<PageLayout, String> {
         if args.len() != 7 {
@@ -219,6 +233,7 @@ pub fn helper_main() -> i32 {
 
 impl Engine {
     fn load() -> Result<Box<Self>, String> {
+        let load_t = Instant::now();
         let dir = ensure_models()?;
         init_ort()?;
         let threads = std::thread::available_parallelism()
@@ -240,12 +255,7 @@ impl Engine {
         let mut dict = vec![String::new()];
         dict.extend(dict_text.lines().map(|s| s.to_string()));
         dict.push(" ".to_string());
-        crate::progress::log_line(format!(
-            "staged front-end ready ({} model files, {} MB)",
-            MODELS.len(),
-            MODELS.iter().map(|m| m.size).sum::<u64>() / 1_000_000
-        ));
-        Ok(Box::new(Self {
+        let engine = Self {
             layout: open("layout_heron_int8.onnx")?,
             ocr_det: open("ocr_det.onnx")?,
             ocr_rec: open("ocr_rec_v6.onnx")?,
@@ -253,7 +263,14 @@ impl Engine {
             tf_encoder: open("encoder_fp16.onnx")?,
             tf_decoder: open("decoder_int8.onnx")?,
             tf_bbox: open("bbox.onnx")?,
-        }))
+        };
+        crate::progress::log_line(format!(
+            "staged front-end ready ({} model files, {} MB, load_ms={})",
+            MODELS.len(),
+            MODELS.iter().map(|m| m.size).sum::<u64>() / 1_000_000,
+            load_t.elapsed().as_millis()
+        ));
+        Ok(Box::new(engine))
     }
 
     fn layout_page(
@@ -263,11 +280,20 @@ impl Engine {
         page_h_pt: f32,
         quick: bool,
     ) -> Result<PageLayout, String> {
+        let page_t = Instant::now();
         crate::progress::detail("Detecting layout regions");
+        let detect_t = Instant::now();
         let regions = self.detect_regions(image)?;
+        let detect_ms = detect_t.elapsed().as_millis();
         crate::progress::detail("Reading text lines");
+        let ocr_t = Instant::now();
         let lines = self.ocr_lines(image, quick)?;
+        let ocr_ms = ocr_t.elapsed().as_millis();
+        let (n_regions, n_lines) = (regions.len(), lines.len());
+        let table_regions = regions.iter().filter(|r| r.label == "table").count();
         let mut tables: HashMap<usize, Vec<TableCell>> = HashMap::new();
+        let (mut tables_empty, mut tables_failed) = (0usize, 0usize);
+        let table_t = Instant::now();
         let max_tables = if quick { 6 } else { 24 };
         for (idx, region) in regions.iter().enumerate() {
             if region.label != "table" || tables.len() >= max_tables {
@@ -278,12 +304,18 @@ impl Engine {
                 Ok(cells) if !cells.is_empty() => {
                     tables.insert(idx, cells);
                 }
-                Ok(_) => crate::progress::log_line(
-                    "staged: table structure empty; using OCR line grid".into(),
-                ),
-                Err(e) => crate::progress::log_line(format!(
-                    "staged: table structure failed ({e}); using OCR line grid"
-                )),
+                Ok(_) => {
+                    tables_empty += 1;
+                    crate::progress::log_line(
+                        "staged: table structure empty; using OCR line grid".into(),
+                    );
+                }
+                Err(e) => {
+                    tables_failed += 1;
+                    crate::progress::log_line(format!(
+                        "staged: table structure failed ({e}); using OCR line grid"
+                    ));
+                }
             }
         }
         let mut layout = assemble(
@@ -294,7 +326,20 @@ impl Engine {
             page_w_pt,
             page_h_pt,
         );
+        let table_ms = table_t.elapsed().as_millis();
         check_sufficient(&layout, image)?;
+        // Per-page staged counts/timings, like the vision path's
+        // layout line: counts and ms only, never document text.
+        crate::progress::log_line(format!(
+            "staged: regions={n_regions} ocr_lines={n_lines} \
+             table_regions={table_regions} tables_ok={} \
+             tables_empty={tables_empty} tables_failed={tables_failed} \
+             blocks={} quick={quick} detect_ms={detect_ms} \
+             ocr_ms={ocr_ms} table_ms={table_ms} total_ms={}",
+            tables.len(),
+            layout.blocks.len(),
+            page_t.elapsed().as_millis()
+        ));
         layout.warnings.push(format!(
             "staged front-end: {} blocks; vision reserved for per-region recovery",
             layout.blocks.len()
@@ -619,7 +664,7 @@ fn init_ort() -> Result<(), String> {
                 .to_string()
         })?;
     ort::init_from(&path)
-        .map_err(|e| format!("staged: load ONNX Runtime {}: {e}", path.display()))?
+        .map_err(|e| format!("staged: load ONNX Runtime {}: {e}", base_name(&path)))?
         .commit();
     Ok(())
 }
@@ -656,13 +701,13 @@ fn model_dir() -> PathBuf {
 
 fn sha256_file(path: &Path) -> Result<String, String> {
     let mut file = std::fs::File::open(path)
-        .map_err(|e| format!("staged: open {}: {e}", path.display()))?;
+        .map_err(|e| format!("staged: open {}: {e}", base_name(path)))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 1024 * 1024];
     loop {
         let n = file
             .read(&mut buf)
-            .map_err(|e| format!("staged: read {}: {e}", path.display()))?;
+            .map_err(|e| format!("staged: read {}: {e}", base_name(path)))?;
         if n == 0 {
             break;
         }
@@ -674,7 +719,7 @@ fn sha256_file(path: &Path) -> Result<String, String> {
 fn ensure_models() -> Result<PathBuf, String> {
     let dir = model_dir();
     std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("staged: create model cache {}: {e}", dir.display()))?;
+        .map_err(|e| format!("staged: create model cache: {e}"))?;
     let total: u64 = MODELS.iter().map(|m| m.size).sum();
     let missing: Vec<&ModelFile> = MODELS
         .iter()
@@ -693,13 +738,13 @@ fn ensure_models() -> Result<PathBuf, String> {
         download_bytes / 1_000_000
     ));
     crate::progress::log_line(format!(
-        "staged: downloading {} of {} model files ({} MB of {} MB cache) to {}",
+        "staged: downloading {} of {} model files ({} MB of {} MB cache)",
         missing.len(),
         MODELS.len(),
         download_bytes / 1_000_000,
-        total / 1_000_000,
-        dir.display()
+        total / 1_000_000
     ));
+    let download_t = Instant::now();
     let client = reqwest::blocking::Client::builder()
         .build()
         .map_err(|e| format!("staged: model download client: {e}"))?;
@@ -714,7 +759,7 @@ fn ensure_models() -> Result<PathBuf, String> {
             .map_err(|e| format!("staged: download {}: {e}", model.name))?;
         let tmp = dir.join(format!("{}.part", model.name));
         let mut file = std::fs::File::create(&tmp)
-            .map_err(|e| format!("staged: create {}: {e}", tmp.display()))?;
+            .map_err(|e| format!("staged: create {}: {e}", base_name(&tmp)))?;
         let mut hasher = Sha256::new();
         let mut buf = [0u8; 1024 * 1024];
         let mut file_done = 0u64;
@@ -730,7 +775,7 @@ fn ensure_models() -> Result<PathBuf, String> {
                 break;
             }
             file.write_all(&buf[..n])
-                .map_err(|e| format!("staged: write {}: {e}", tmp.display()))?;
+                .map_err(|e| format!("staged: write {}: {e}", base_name(&tmp)))?;
             hasher.update(&buf[..n]);
             file_done += n as u64;
             let pct = ((done + file_done) * 100 / download_bytes.max(1)).min(100);
@@ -742,7 +787,7 @@ fn ensure_models() -> Result<PathBuf, String> {
             ));
         }
         file.flush()
-            .map_err(|e| format!("staged: write {}: {e}", tmp.display()))?;
+            .map_err(|e| format!("staged: write {}: {e}", base_name(&tmp)))?;
         drop(file);
         let hash = format!("{:x}", hasher.finalize());
         if file_done != model.size || hash != model.sha256 {
@@ -758,6 +803,12 @@ fn ensure_models() -> Result<PathBuf, String> {
             .map_err(|e| format!("staged: install {}: {e}", model.name))?;
         done += file_done;
     }
+    crate::progress::log_line(format!(
+        "staged: model download done files={} bytes={download_bytes} \
+         verified=sha256 elapsed_ms={}",
+        missing.len(),
+        download_t.elapsed().as_millis()
+    ));
     crate::progress::detail("Layout models ready");
     Ok(dir)
 }
@@ -2130,6 +2181,12 @@ mod tests {
         assert_eq!(text.matches("Name").count(), 1);
         assert_eq!(text.matches('☐').count(), 1);
         assert_eq!(text.matches('☑').count(), 1);
+    }
+
+    #[test]
+    fn base_name_never_leaks_a_path() {
+        assert_eq!(base_name(Path::new("/home/someone/models/ocr_det.onnx")), "ocr_det.onnx");
+        assert_eq!(base_name(Path::new("ocr_det.onnx")), "ocr_det.onnx");
     }
 
     #[test]
