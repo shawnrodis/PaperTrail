@@ -565,8 +565,46 @@ pub fn prepare_crops_with(
                         * w as f32).ceil() as u32).min(w);
                     let cy1 = (((iy1 - block.bbox.y0) / block.bbox.height().max(f32::EPSILON)
                         * h as f32).ceil() as u32).min(h);
-                    for yy in cy0..cy1 {
-                        for xx in cx0..cx1 {
+                    // Snap the mask to the actual ink: model
+                    // bboxes sit offset from the glyphs, so a
+                    // bbox-exact mask left ghost halves of the
+                    // same line visible beside the native text
+                    // (self-test e370b12b, every category).
+                    // Expand over contiguous sparse-ink rows /
+                    // columns, stopping at white gaps (the
+                    // neighbouring line) and at solid fills.
+                    let ink_frac_row = |yy: u32, xa: u32, xb: u32| -> f32 {
+                        if xb <= xa { return 0.0; }
+                        let n = (xa..xb).filter(|&xx| luminance(raw.get_pixel(xx, yy).0) < 205).count();
+                        n as f32 / (xb - xa) as f32
+                    };
+                    let ink_frac_col = |xx: u32, ya: u32, yb: u32| -> f32 {
+                        if yb <= ya { return 0.0; }
+                        let n = (ya..yb).filter(|&yy| luminance(raw.get_pixel(xx, yy).0) < 205).count();
+                        n as f32 / (yb - ya) as f32
+                    };
+                    let sparse = |f: f32| f > 0.003 && f < 0.70;
+                    let (mut mx0, mut my0, mut mx1, mut my1) = (cx0, cy0, cx1, cy1);
+                    let vlim = (cy1 - cy0).max(8);
+                    let mut steps = 0;
+                    while my0 > 0 && steps < vlim && sparse(ink_frac_row(my0 - 1, mx0, mx1)) {
+                        my0 -= 1; steps += 1;
+                    }
+                    steps = 0;
+                    while my1 < h && steps < vlim && sparse(ink_frac_row(my1, mx0, mx1)) {
+                        my1 += 1; steps += 1;
+                    }
+                    let hlim = ((cx1 - cx0) / 2).max(8);
+                    steps = 0;
+                    while mx0 > 0 && steps < hlim && sparse(ink_frac_col(mx0 - 1, my0, my1)) {
+                        mx0 -= 1; steps += 1;
+                    }
+                    steps = 0;
+                    while mx1 < w && steps < hlim && sparse(ink_frac_col(mx1, my0, my1)) {
+                        mx1 += 1; steps += 1;
+                    }
+                    for yy in my0..my1 {
+                        for xx in mx0..mx1 {
                             cleaned.put_pixel(xx, yy, image::Rgb([255, 255, 255]));
                         }
                     }
@@ -786,6 +824,36 @@ mod tests {
         };
         assert_eq!(px(40, 30), [255, 255, 255], "native bar area masked");
         assert_eq!(px(120, 120), [0, 0, 0], "artwork ink kept");
+    }
+    #[test]
+    fn mask_snaps_to_offset_ink() {
+        // Self-test e370b12b: the native bbox sat half a line
+        // below the printed glyphs, so the crop kept a ghost
+        // copy of the line above the native text.
+        let mut page = RgbImage::from_pixel(400, 400, image::Rgb([255, 255, 255]));
+        // Printed line at y 100..120, sparse glyph strokes.
+        for y in 100..120 { for x in (60..340).step_by(6) {
+            page.put_pixel(x, y, image::Rgb([0, 0, 0]));
+        } }
+        // Neighbour line below a white gap, y 160..180.
+        for y in 160..180 { for x in (60..340).step_by(6) {
+            page.put_pixel(x, y, image::Rgb([0, 0, 0]));
+        } }
+        let mut layout = parse_layout(
+            r#"{"blocks":[
+              {"kind":"diagram","bbox":[0,0,1000,1000]},
+              {"kind":"text","bbox":[150,280,850,340],"text":"offset native line"}
+            ]}"#,
+        ).unwrap();
+        layout.blocks[0].from_coverage = true;
+        let crops = prepare_crops(&page, &mut layout);
+        let crop = crops[0].as_ref().unwrap();
+        let px = |x: u32, y: u32| {
+            let i = ((y * crop.width + x) * 3) as usize;
+            [crop.rgb[i], crop.rgb[i + 1], crop.rgb[i + 2]]
+        };
+        assert_eq!(px(120, 110), [255, 255, 255], "ghost line masked");
+        assert_eq!(px(120, 170), [0, 0, 0], "neighbour line kept");
     }
     #[test]
     fn mask_covers_claimed_ink_only_not_neighbours() {

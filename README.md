@@ -15,6 +15,16 @@ copy from, not just look at.
 
 ## What's new in v0.2.0
 
+Patched (2026-12-26): third facsimile repair round from
+the quick self-test — auto-crop now only trims a small page
+centred on a big sheet (it was cropping pages with white
+space below the content and narrowing receipts, changing
+the page size), and crop white-masks snap to the actual
+printed ink so an offset text box no longer leaves a ghost
+copy of its line beside the native text. Same v0.2.0,
+rebuilt in place; the in-app update check offers it as a
+patched build.
+
 Patched (2026-12-26): second facsimile repair round from
 the quick self-test — crop white-masks now cover only the
 ink a native block actually claims (they were erasing

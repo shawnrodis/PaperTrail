@@ -17,9 +17,12 @@
 //! - Deskew: search -6..=+6 degrees for the angle maximising row
 //!   profile variance; rotate (bilinear, white fill) when the best
 //!   angle exceeds 0.15 degrees.
-//! - Auto-crop: when ink occupies <72% of width or height, crop to
-//!   the ink bbox plus a small margin. Full-bleed bars/photos touch
-//!   the edges and therefore prevent cropping on that axis.
+//! - Auto-crop: only when ink occupies <72% of BOTH width and
+//!   height (a small page centred on a big sheet), crop to the ink
+//!   bbox plus a small margin. One short axis is just a page with
+//!   white space below the content or a narrow receipt; cropping
+//!   it changed the page size and squeezed the layout
+//!   (self-test e370b12b: receipt 288pt wide came back 120pt).
 
 use image::{Rgb, RgbImage};
 
@@ -385,11 +388,9 @@ pub fn auto_crop(img: &RgbImage) -> (RgbImage, bool) {
     let crop_x = (x1 - x0) as f32 / w as f32;
     let crop_y = (y1 - y0) as f32 / h as f32;
     let (mut nx0, mut nx1, mut ny0, mut ny1) = (0, w, 0, h);
-    if crop_x < 0.72 {
+    if crop_x < 0.72 && crop_y < 0.72 {
         nx0 = x0.saturating_sub(margin_x);
         nx1 = (x1 + margin_x).min(w);
-    }
-    if crop_y < 0.72 {
         ny0 = y0.saturating_sub(margin_y);
         ny1 = (y1 + margin_y).min(h);
     }
@@ -663,5 +664,11 @@ mod tests {
         // A normal full page is not cropped.
         let (_, cropped2) = auto_crop(&text_page(800, 1000));
         assert!(!cropped2);
+        // One short axis only (content ends mid-page, or a
+        // narrow receipt): page size is preserved.
+        let mut half = RgbImage::from_pixel(800, 1000, Rgb([255, 255, 255]));
+        image::imageops::overlay(&mut half, &text_page(760, 500), 20, 20);
+        let (out3, cropped3) = auto_crop(&half);
+        assert!(!cropped3 && out3.width() == 800 && out3.height() == 1000);
     }
 }
