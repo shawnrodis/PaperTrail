@@ -78,7 +78,7 @@ import 'updater.dart';
 // KEEP IN SYNC WITH pubspec.yaml's version. This constant is the
 // version the updater compares against, and it is NOT derived from
 // pubspec at build time.
-const String appVersion = '0.2.0';
+const String appVersion = '0.3.0';
 
 // Dark blue/black card theme, matching the rest of the fleet:
 // deep navy surfaces, cyan accent, purple secondary (subtle only),

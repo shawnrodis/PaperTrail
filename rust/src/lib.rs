@@ -54,6 +54,8 @@ mod progress;
 mod rebuild;
 mod repair;
 mod selftest;
+mod staged;
+pub use staged::helper_main as staged_helper_main;
 mod training;
 mod render;
 mod verify;

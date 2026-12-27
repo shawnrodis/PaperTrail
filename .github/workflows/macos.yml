@@ -84,6 +84,21 @@ jobs:
           tar -xzf pdfium-mac-univ.tgz -C pdfium
           test -f pdfium/lib/libpdfium.dylib
           lipo -info pdfium/lib/libpdfium.dylib
+      # Staged layout stage on Mac: the app is x86_64 (Rosetta)
+      # and ONNX Runtime 1.24 ships no Intel-Mac library, so an
+      # arm64 helper runs it natively on Apple Silicon.  On an
+      # Intel Mac the helper cannot exec and conversion falls
+      # back to whole-page vision (logged in diagnostics).
+      - name: Build staged helper and fetch ONNX Runtime (arm64)
+        run: |
+          cargo build --release --manifest-path rust/Cargo.toml --target aarch64-apple-darwin --bin papertrail-staged-helper
+          test -f rust/target/aarch64-apple-darwin/release/papertrail-staged-helper
+          curl -fsSL -o onnxruntime-osx-arm64.tgz \
+            'https://github.com/microsoft/onnxruntime/releases/download/v1.24.2/onnxruntime-osx-arm64-1.24.2.tgz'
+          echo '0af4fa503e8ea285245b47ee42d0a7461b8156a81270857da0c1d4ecf858abde  onnxruntime-osx-arm64.tgz' | shasum -a 256 -c -
+          mkdir -p onnxruntime
+          tar -xzf onnxruntime-osx-arm64.tgz -C onnxruntime
+          test -f onnxruntime/onnxruntime-osx-arm64-1.24.2/lib/libonnxruntime.dylib
       - name: Build Flutter macOS app
         run: |
           flutter create --platforms=macos --project-name papertrail_flutter app
@@ -166,6 +181,9 @@ jobs:
           cp ../dist/libpapertrail_core.dylib build/macos/Build/Products/Release/papertrail_flutter.app/Contents/Frameworks/
           cp ../pdfium/lib/libpdfium.dylib build/macos/Build/Products/Release/papertrail_flutter.app/Contents/Frameworks/
           cp ../pdfium/LICENSE build/macos/Build/Products/Release/papertrail_flutter.app/Contents/Frameworks/PDFium-LICENSE.txt
+          cp ../rust/target/aarch64-apple-darwin/release/papertrail-staged-helper build/macos/Build/Products/Release/papertrail_flutter.app/Contents/Frameworks/
+          cp ../onnxruntime/onnxruntime-osx-arm64-1.24.2/lib/libonnxruntime.dylib build/macos/Build/Products/Release/papertrail_flutter.app/Contents/Frameworks/
+          cp ../THIRD_PARTY_NOTICES.md build/macos/Build/Products/Release/papertrail_flutter.app/Contents/Frameworks/
           mkdir -p build/macos/Build/Products/Release/papertrail_flutter.app/Contents/Frameworks/fonts
           cp ../assets/fonts/Noto*.ttf ../assets/fonts/Noto*.otf ../assets/fonts/LiberationSerif-*.ttf ../assets/fonts/LiberationMono-*.ttf ../assets/fonts/LICENSE-Noto.txt ../assets/fonts/LICENSE-Liberation.txt build/macos/Build/Products/Release/papertrail_flutter.app/Contents/Frameworks/fonts/
           for f in NotoSansCJKsc-Regular.otf NotoSerifCJKsc-Bold.otf NotoSansArabic-Regular.ttf NotoSansDevanagari-Regular.ttf NotoSansThai-Regular.ttf LiberationSerif-Regular.ttf LiberationMono-Regular.ttf NotoSans-Condensed.ttf LICENSE-Noto.txt; do
@@ -174,6 +192,8 @@ jobs:
           ls build/macos/Build/Products/Release/papertrail_flutter.app/Contents/Frameworks/
           test -f build/macos/Build/Products/Release/papertrail_flutter.app/Contents/Frameworks/libpapertrail_core.dylib
           test -f build/macos/Build/Products/Release/papertrail_flutter.app/Contents/Frameworks/libpdfium.dylib
+          test -f build/macos/Build/Products/Release/papertrail_flutter.app/Contents/Frameworks/papertrail-staged-helper
+          test -f build/macos/Build/Products/Release/papertrail_flutter.app/Contents/Frameworks/libonnxruntime.dylib
       - name: Adaptive Tahoe icon (Assets.car, if provided)
         run: |
           # Compile assets/AppIcon.icon (light/dark/tinted) to

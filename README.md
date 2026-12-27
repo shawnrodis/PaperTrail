@@ -13,6 +13,24 @@ and photo crops — instead of a blurry page scan. Windows and Mac.
 I built this for scanned manuals I wanted to actually search and
 copy from, not just look at.
 
+## What's new in v0.3.0
+
+Staged layout front-end. Each page now goes through layout
+detection, OCR and table-structure models first (Docling Heron
+layout, PP-OCR, TableFormer, run locally with ONNX Runtime):
+regions, reading order, columns, checkboxes and table cells are
+detected once, and text is transcribed once inside those regions
+instead of asking the vision model to lay out the whole page.
+The local vision model is demoted to per-region recovery where
+coverage checks say a region needs it, and stays as the
+whole-page fallback if the staged stage cannot produce a usable
+layout. First conversion downloads the model weights once
+(about 243 MB, SHA-256 verified, cached outside the app;
+progress shows in the conversion detail). On Apple Silicon the
+staged stage runs in a bundled native helper; on an Intel Mac it
+falls back to whole-page vision. See THIRD_PARTY_NOTICES.md for
+model licenses.
+
 ## What's new in v0.2.0
 
 Patched (2026-12-26): third facsimile repair round from

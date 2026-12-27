@@ -855,15 +855,29 @@ pub fn run_pipeline_preset(
                         }
                         None => std::panic::catch_unwind(
                             std::panic::AssertUnwindSafe(|| {
-                                client.layout_for_page_with_context(
-                                    (page.index + 1) as u32,
-                                    page_count,
+                                match crate::staged::try_layout(
+                                    &page.image,
                                     page.width_pt,
                                     page.height_pt,
-                                    &page.png,
-                                    None,
-                                    preset,
-                                )
+                                    crate::progress::quick_tier(),
+                                ) {
+                                    Ok(layout) => Ok(layout),
+                                    Err(e) => {
+                                        crate::progress::log_line(format!(
+                                            "staged front-end unavailable on page {}: {e}; whole-page vision fallback",
+                                            page.index + 1
+                                        ));
+                                        client.layout_for_page_with_context(
+                                            (page.index + 1) as u32,
+                                            page_count,
+                                            page.width_pt,
+                                            page.height_pt,
+                                            &page.png,
+                                            None,
+                                            preset,
+                                        )
+                                    }
+                                }
                             })),
                     };
                     page.timings.vision_ms = t.elapsed().as_millis() as u64;
