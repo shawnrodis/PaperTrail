@@ -222,6 +222,20 @@ class RustBridge {
     }
   }
 
+  /// Unload the staged ONNX sessions so their RAM/VRAM
+  /// frees on app close (they stay loaded across pages and
+  /// documents while the app runs). Outcome line or null.
+  static String? unloadStaged() {
+    try {
+      final lib = _open();
+      final fn = lib.lookupFunction<ffi.Pointer<Utf8> Function(),
+          ffi.Pointer<Utf8> Function()>('pt_unload_staged');
+      return _readAndFree(lib, fn());
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Convert one scanned PDF to a rebuilt native-looking PDF via
   /// the Rust core (pt_convert). Returns the decoded JSON result;
   /// a conversion failure reported by the core comes back as

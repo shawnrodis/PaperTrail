@@ -1046,6 +1046,18 @@ pub extern "C" fn pt_unload_model(url: *const c_char, model: *const c_char)
     }))
 }
 
+/// Unload the staged ONNX sessions (or end the Mac helper
+/// holding them) so their RAM/VRAM frees on app close. They
+/// otherwise stay loaded across pages and documents for the
+/// whole session. Best-effort, never panics.
+#[no_mangle]
+pub extern "C" fn pt_unload_staged() -> *mut c_char {
+    let result = std::panic::catch_unwind(staged::unload);
+    to_c_string(result.unwrap_or_else(|_| {
+        "failed: internal panic in pt_unload_staged".to_string()
+    }))
+}
+
 /// Live conversion progress JSON (stage/page/fraction/elapsed/
 /// eta/pages_per_min), polled by the UI while pt_convert runs
 /// on its background isolate.

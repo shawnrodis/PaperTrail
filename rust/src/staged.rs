@@ -20,8 +20,9 @@ use ort::session::Session;
 use ort::value::Tensor;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -109,6 +110,38 @@ struct Engine {
 
 static ENGINE: Mutex<Option<Result<Box<Engine>, String>>> = Mutex::new(None);
 
+/// Pages served by the already-loaded sessions in this process
+/// (first page loads; every later page/document is a reuse hit).
+static REUSE_HITS: AtomicU64 = AtomicU64::new(0);
+
+/// Drop the loaded ONNX sessions so their RAM/VRAM frees now
+/// instead of at process exit. Called on app close (and by the
+/// Mac helper when its parent goes away). Idempotent; if a page
+/// is mid-inference the lock is busy and process exit frees it,
+/// so close never hangs on a page. Returns a log summary.
+pub fn unload() -> String {
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        return unload_helper();
+    }
+    #[allow(unreachable_code)]
+    {
+        match ENGINE.try_lock() {
+            Ok(mut guard) => {
+                let was = guard.take();
+                let hits = REUSE_HITS.swap(0, Ordering::SeqCst);
+                match was {
+                    Some(Ok(_)) => format!(
+                        "staged ONNX sessions unloaded (reuse_hits={hits})"),
+                    Some(Err(_)) => "staged ONNX load had failed; cleared".into(),
+                    None => "staged ONNX sessions not loaded".into(),
+                }
+            }
+            Err(_) => "staged ONNX unload deferred (page in flight; exit frees it)".into(),
+        }
+    }
+}
+
 pub fn try_layout(
     image: &RgbImage,
     page_w_pt: f32,
@@ -137,6 +170,13 @@ pub fn try_layout(
                 let mut guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.is_none() {
                     *guard = Some(Engine::load());
+                } else {
+                    // Sessions stay loaded across pages and
+                    // documents for the whole app session;
+                    // unload() on close frees them.
+                    let hits = REUSE_HITS.fetch_add(1, Ordering::SeqCst) + 1;
+                    crate::progress::log_line(format!(
+                        "staged: reusing loaded ONNX sessions (reuse_hits={hits})"));
                 }
                 let engine = match guard.as_mut().unwrap() {
                     Ok(e) => e,
@@ -152,15 +192,61 @@ pub fn try_layout(
 }
 
 
+/// One helper request, tab-separated so a temp path containing
+/// spaces survives: raw-rgb-path, width, height, page-w-pt,
+/// page-h-pt, quick (0/1).
+fn format_helper_request(
+    raw: &Path, w: u32, h: u32, page_w_pt: f32, page_h_pt: f32, quick: bool,
+) -> String {
+    format!("{}\t{w}\t{h}\t{page_w_pt}\t{page_h_pt}\t{}",
+        raw.display(), if quick { 1 } else { 0 })
+}
+
+fn parse_helper_request(
+    line: &str,
+) -> Result<(PathBuf, u32, u32, f32, f32, bool), String> {
+    let f: Vec<&str> = line.trim_end().split('\t').collect();
+    if f.len() != 6 {
+        return Err("bad helper request".into());
+    }
+    Ok((
+        PathBuf::from(f[0]),
+        f[1].parse().map_err(|_| "bad width")?,
+        f[2].parse().map_err(|_| "bad height")?,
+        f[3].parse().map_err(|_| "bad page width")?,
+        f[4].parse().map_err(|_| "bad page height")?,
+        f[5] == "1",
+    ))
+}
+
+/// Helper reply: one JSON line, a PageLayout or {"error": ...}.
+fn parse_helper_response(line: &str) -> Result<PageLayout, String> {
+    let value: serde_json::Value = serde_json::from_str(line.trim())
+        .map_err(|e| format!("staged helper: bad layout JSON: {e}"))?;
+    if let Some(err) = value.get("error").and_then(|v| v.as_str()) {
+        return Err(err.to_string());
+    }
+    serde_json::from_value(value)
+        .map_err(|e| format!("staged helper: bad layout JSON: {e}"))
+}
+
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-fn try_layout_via_helper(
-    image: &RgbImage,
-    page_w_pt: f32,
-    page_h_pt: f32,
-    quick: bool,
-) -> Result<PageLayout, String> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
+struct HelperProc {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: BufReader<std::process::ChildStdout>,
+    served: u64,
+}
+
+/// The Mac helper stays alive for the whole app session so its
+/// ONNX sessions load once, not once per page. It exits on its
+/// own when stdin closes (parent exit), freeing its memory;
+/// unload_helper() ends it explicitly on app close.
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+static HELPER: Mutex<Option<HelperProc>> = Mutex::new(None);
+
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+fn spawn_helper() -> Result<HelperProc, String> {
     let exe = std::env::current_exe().map_err(|e| format!("staged helper: {e}"))?;
     let dir = exe.parent().ok_or("staged helper: no exe dir")?;
     let helper = [
@@ -170,6 +256,47 @@ fn try_layout_via_helper(
     .into_iter()
     .find(|p| p.exists())
     .ok_or("staged helper not bundled")?;
+    let mut child = std::process::Command::new(&helper)
+        .arg("--serve")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("staged helper: exec: {e}"))?;
+    let stdin = child.stdin.take().ok_or("staged helper: no stdin")?;
+    let stdout = BufReader::new(
+        child.stdout.take().ok_or("staged helper: no stdout")?);
+    crate::progress::log_line(
+        "staged: helper started (ONNX sessions load once, reused per page)".into());
+    Ok(HelperProc { child, stdin, stdout, served: 0 })
+}
+
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+/// Outer Err = transport failure (helper died); inner Err =
+/// the staged stage itself failed and the helper is healthy.
+fn helper_round_trip(
+    proc_: &mut HelperProc, request: &str,
+) -> Result<Result<PageLayout, String>, String> {
+    writeln!(proc_.stdin, "{request}")
+        .and_then(|_| proc_.stdin.flush())
+        .map_err(|e| format!("staged helper: write: {e}"))?;
+    let mut line = String::new();
+    let n = proc_.stdout.read_line(&mut line)
+        .map_err(|e| format!("staged helper: read: {e}"))?;
+    if n == 0 {
+        return Err("staged helper: exited".into());
+    }
+    Ok(parse_helper_response(&line))
+}
+
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+fn try_layout_via_helper(
+    image: &RgbImage,
+    page_w_pt: f32,
+    page_h_pt: f32,
+    quick: bool,
+) -> Result<PageLayout, String> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let raw = std::env::temp_dir().join(format!(
         "papertrail-staged-{}-{}.rgb",
         std::process::id(),
@@ -177,28 +304,88 @@ fn try_layout_via_helper(
     ));
     std::fs::write(&raw, image.as_raw())
         .map_err(|e| format!("staged helper: write page: {e}"))?;
-    let output = std::process::Command::new(&helper)
-        .arg(&raw)
-        .arg(image.width().to_string())
-        .arg(image.height().to_string())
-        .arg(page_w_pt.to_string())
-        .arg(page_h_pt.to_string())
-        .arg(if quick { "1" } else { "0" })
-        .output();
+    let request = format_helper_request(
+        &raw, image.width(), image.height(), page_w_pt, page_h_pt, quick);
+    let result = {
+        let mut guard = HELPER.lock().unwrap_or_else(|e| e.into_inner());
+        // One respawn+retry if a previously-working helper died
+        // (crash/killed); a fresh helper that fails is reported
+        // as-is so the caller falls back to whole-page vision.
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            if guard.is_none() {
+                match spawn_helper() {
+                    Ok(p) => *guard = Some(p),
+                    Err(e) => break Err(e),
+                }
+            }
+            let proc_ = guard.as_mut().unwrap();
+            let reused = proc_.served > 0;
+            match helper_round_trip(proc_, &request) {
+                Ok(result) => {
+                    proc_.served += 1;
+                    if reused {
+                        crate::progress::log_line(format!(
+                            "staged: reusing loaded ONNX sessions in helper (pages_served={})",
+                            proc_.served));
+                    }
+                    break result;
+                }
+                Err(e) => {
+                    let was_reused = proc_.served > 0;
+                    if let Some(mut dead) = guard.take() {
+                        let _ = dead.child.kill();
+                        let _ = dead.child.wait();
+                    }
+                    if was_reused && attempt == 1 {
+                        crate::progress::log_line(format!(
+                            "staged: helper died ({e}); respawning once"));
+                        continue;
+                    }
+                    break Err(e);
+                }
+            }
+        }
+    };
     let _ = std::fs::remove_file(&raw);
-    let output = output.map_err(|e| format!("staged helper: exec: {e}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if !output.status.success() {
-        return Err(format!(
-            "staged helper failed: {}",
-            stdout.trim().chars().take(300).collect::<String>()
-        ));
-    }
-    serde_json::from_str(&stdout).map_err(|e| format!("staged helper: bad layout JSON: {e}"))
+    result
 }
 
-/// Entry point for the bundled arm64 helper (see above).  Args:
-/// raw-rgb-path width height page-w-pt page-h-pt quick.
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+fn unload_helper() -> String {
+    match HELPER.try_lock() {
+        Ok(mut guard) => match guard.take() {
+            Some(mut proc_) => {
+                let served = proc_.served;
+                // Closing stdin is the helper's quit signal: it
+                // drops its ONNX sessions and exits. Kill only
+                // if it does not go promptly.
+                drop(proc_.stdin);
+                for _ in 0..50 {
+                    match proc_.child.try_wait() {
+                        Ok(Some(_)) => break,
+                        Ok(None) => std::thread::sleep(
+                            std::time::Duration::from_millis(20)),
+                        Err(_) => break,
+                    }
+                }
+                let _ = proc_.child.kill();
+                let _ = proc_.child.wait();
+                format!("staged helper unloaded (pages_served={served})")
+            }
+            None => "staged helper not running".into(),
+        },
+        Err(_) => "staged helper unload deferred (page in flight; exit frees it)".into(),
+    }
+}
+
+/// Entry point for the bundled arm64 helper (see above).
+/// `--serve`: loop over tab-separated request lines on stdin,
+/// one JSON reply line each, until EOF/quit — ONNX sessions
+/// load on the first page and are reused for every later page
+/// and document. With positional args (raw w h page_w page_h
+/// quick) it still runs a single page, as before.
 pub fn helper_main() -> i32 {
     // Same crash-to-Downloads hook as the core (fallback
     // ~/Downloads; the UI never sets context in this process),
@@ -206,6 +393,41 @@ pub fn helper_main() -> i32 {
     // Stdout stays JSON-only for the parent.
     crate::crash::install_hook();
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 2 && args[1] == "--serve" {
+        let stdin = std::io::stdin();
+        let mut out = std::io::stdout().lock();
+        for line in stdin.lock().lines() {
+            let line = match line {
+                Ok(l) => l,
+                Err(_) => break,
+            };
+            if line.trim() == "quit" {
+                break;
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            let reply = match parse_helper_request(&line).and_then(
+                |(path, w, h, page_w, page_h, quick)| {
+                    let raw = std::fs::read(&path)
+                        .map_err(|e| format!("read page: {e}"))?;
+                    let image = RgbImage::from_raw(w, h, raw)
+                        .ok_or("page size mismatch")?;
+                    try_layout(&image, page_w, page_h, quick)
+                },
+            ) {
+                Ok(layout) => serde_json::to_string(&layout).unwrap_or_default(),
+                Err(e) => serde_json::json!({ "error": e }).to_string(),
+            };
+            if writeln!(out, "{reply}").and_then(|_| out.flush()).is_err() {
+                break;
+            }
+        }
+        // Parent closed stdin (app close/exit): drop the
+        // sessions explicitly before exiting.
+        let _ = unload();
+        return 0;
+    }
     let run = || -> Result<PageLayout, String> {
         if args.len() != 7 {
             return Err("usage: papertrail-staged-helper raw w h page_w page_h quick".into());
@@ -2187,6 +2409,32 @@ mod tests {
     fn base_name_never_leaks_a_path() {
         assert_eq!(base_name(Path::new("/home/someone/models/ocr_det.onnx")), "ocr_det.onnx");
         assert_eq!(base_name(Path::new("ocr_det.onnx")), "ocr_det.onnx");
+    }
+
+    #[test]
+    fn helper_request_round_trips_with_spaces_in_path() {
+        let req = format_helper_request(
+            Path::new("/tmp/some user/page 1.rgb"), 100, 200, 612.0, 792.0, true);
+        let (path, w, h, pw, ph, quick) = parse_helper_request(&req).unwrap();
+        assert_eq!(path, Path::new("/tmp/some user/page 1.rgb"));
+        assert_eq!((w, h, pw, ph, quick), (100, 200, 612.0, 792.0, true));
+        assert!(parse_helper_request("nonsense").is_err());
+    }
+
+    #[test]
+    fn helper_error_reply_is_not_a_layout() {
+        let err = parse_helper_response(r#"{"error":"staged: load ocr_det.onnx: x"}"#)
+            .unwrap_err();
+        assert!(err.contains("ocr_det.onnx"));
+        assert!(parse_helper_response("not json").is_err());
+    }
+
+    #[test]
+    fn unload_without_load_is_idempotent() {
+        // Nothing loaded in the test process; close-time unload
+        // must be a harmless no-op, twice.
+        assert!(unload().contains("not"));
+        assert!(unload().contains("not"));
     }
 
     #[test]

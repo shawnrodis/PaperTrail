@@ -15,6 +15,15 @@ copy from, not just look at.
 
 ## What's new in v0.3.0
 
+Patched (2026-12-27): the staged layout models now stay
+loaded for the whole session on Mac too — the bundled helper
+used to restart and reload every model for each page; it now
+starts once and is reused across pages and documents, and
+unloads when the app closes. Windows already kept them
+loaded; closing now unloads them explicitly there too.
+Same output, less waiting between pages. Same v0.3.0,
+rebuilt in place.
+
 Patched (2026-12-27): facsimile fixes from the quick
 self-test. Warranty columns stay in their columns at full
 size with native section bars (the bars were being dropped

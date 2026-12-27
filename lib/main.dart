@@ -886,6 +886,8 @@ class _HomePageState extends State<HomePage>
         RustBridge.unloadModel(settings.ollamaUrl, settings.model);
     diag.log('model unload on close (${settings.model}): '
         '${outcome ?? 'core not callable'}');
+    final staged = RustBridge.unloadStaged();
+    diag.log('staged unload on close: ${staged ?? 'core not callable'}');
     diag.flush();
   }
 
@@ -2550,6 +2552,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
             'off, quitting to install and relaunch, '
             '${shortFingerprint(updateFingerprint)}');
         _logSessionEnd('update-install');
+        _unloadModel();
         diag.flush();
         await Process.start('cmd', ['/C', bat.path],
             mode: ProcessStartMode.detached);
@@ -2697,6 +2700,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
           'quitting to install and relaunch, '
           '${shortFingerprint(updateFingerprint)}');
       _logSessionEnd('update-install');
+      _unloadModel();
       diag.flush();
       await Process.start(
         '/bin/sh',
