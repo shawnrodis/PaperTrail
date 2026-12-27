@@ -21,9 +21,12 @@ fn norm_text(s: &str) -> String {
 /// "2. Conne", "VICES LLC" from SERVICES), so exact-token
 /// containment missed those fragments and they survived as
 /// doubled garble over the full text (self-test seed 22269).
-/// A token matches when equal, when one is a >=3-char prefix
-/// of the other, or when the shorter (>=4 chars) is a
-/// substring of the longer.
+/// A token matches when equal or when one is a prefix/suffix
+/// of the other (a truncation keeps an edge, never the
+/// middle: interior substring matching made the form label
+/// "Date:" a duplicate of "Send me updates by email" —
+/// "date" inside "updates" — and the label dropped,
+/// 2026-12-27 self-test).
 fn token_matches(a: &str, b: &str) -> bool {
     if a == b { return true; }
     let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
@@ -31,7 +34,6 @@ fn token_matches(a: &str, b: &str) -> bool {
         // Left-edge truncation keeps the suffix: "UP GUIDE"
         // from "SETUP GUIDE" (seed 58138).
         || (short.len() >= 2 && long.ends_with(short))
-        || (short.len() >= 4 && long.contains(short))
     {
         return true;
     }
@@ -476,6 +478,32 @@ fn dedupe_blocks(layout: &mut PageLayout, notes: &mut Vec<String>) {
                 if contained < 0.85 {
                     continue;
                 }
+                // A section bar / badge whose title words also
+                // occur in the body text below it is printed
+                // structure, not a copy: "LIMITED WARRANTY"
+                // over a paragraph starting "This limited
+                // warranty covers..." dropped all three
+                // warranty bars as column tails and the bars
+                // came back as image-only coverage crops
+                // (2026-12-27 self-test). Slab bars are
+                // handled by the covering/oversized/exact
+                // paths; only an exact-equal title drops here.
+                if matches!(a.kind, BlockKind::SectionBar
+                        | BlockKind::Badge)
+                    && b.kind == BlockKind::Text
+                    && token_sets[i].len() < token_sets[j].len()
+                    && norm_text(&texts[i]) != norm_text(&texts[j]) {
+                    continue;
+                }
+                // A single-token block contained only fuzzily
+                // (prefix/suffix) in a distant block is a
+                // label, not a copy: "Date:" matched "updates"
+                // and dropped on scale alone. It needs exact
+                // token evidence or position evidence
+                // (overlap / same band, checked below).
+                let single_fuzzy = token_sets[i].len() == 1
+                    && !token_sets[j].contains(&token_sets[i][0])
+                    && norm_text(&texts[i]) != norm_text(&texts[j]);
                 let matched = (contained * token_sets[i].len() as f32)
                     .round() as usize;
                 let inter = a.bbox.intersection_area(&b.bbox);
@@ -563,8 +591,9 @@ fn dedupe_blocks(layout: &mut PageLayout, notes: &mut Vec<String>) {
                         || a.bbox.area() < b.bbox.area() / 3.0)
                     && (font_ratio > 1.7 || area_ratio > 3.0);
                 if inter > 0.10 * smaller_area || y_band || near_band
-                    || table_copy || same_band_exact || column_tail
-                    || scale_dup
+                    || (!single_fuzzy && (table_copy
+                        || same_band_exact || column_tail
+                        || scale_dup))
                     || (exact && texts[i].trim().chars().count() >= 12
                         && (area_ratio > 1.8 || font_ratio > 1.6)) {
                     drop[i] = true;
@@ -1229,6 +1258,28 @@ mod tests {
     }
 
     #[test]
+    fn dedupe_keeps_bar_titles_and_date_label() {
+        // 2026-12-27 self-test: warranty bars dropped as
+        // column tails of the paragraphs under them (title
+        // words occur in the body), and the form "Date:"
+        // label dropped as a scale duplicate of "Send me
+        // updates by email" ("date" inside "updates").
+        let mut l = parse_layout(r##"{"blocks":[
+          {"kind":"section_bar","bbox":[20,60,330,110],"text":"LIMITED WARRANTY","fill":"#023866","color":"#ffffff"},
+          {"kind":"text","bbox":[30,140,320,340],"text":"This limited warranty covers any manufacturing defect present prior to the time of use. Keep this warranty card as proof of purchase."},
+          {"kind":"section_bar","bbox":[345,60,655,110],"text":"GARANTIA LIMITADA","fill":"#023866","color":"#ffffff"},
+          {"kind":"text","bbox":[355,140,645,340],"text":"Esta garantia limitada cubre cualquier defecto de fabricacion presente antes del momento de uso."},
+          {"kind":"text","bbox":[85,330,360,355],"text":"Send me updates by email"},
+          {"kind":"text","bbox":[590,410,660,435],"text":"Date:"}
+        ]}"##).unwrap();
+        let notes = repair_layout(&mut l);
+        assert_eq!(l.count(BlockKind::SectionBar), 2,
+            "bars kept: {notes:?}");
+        assert!(l.blocks.iter().any(|b| b.text == "Date:"),
+            "Date label kept: {notes:?}");
+    }
+
+    #[test]
     fn body_font_normalization_pulls_outliers_and_widens() {
         // Form 54d57e75: labels at body size, assistance
         // line microscopic in a narrow bbox.
@@ -1482,6 +1533,43 @@ fn column_regions(img: &RgbImage, layout: &PageLayout) -> Option<Vec<BBox>> {
         let bounds: Vec<f32> = bars.windows(2)
             .map(|w| (w[0].x1 + w[1].x0) / 2.0).collect();
         if let Some(r) = regions_from_boundaries(&bounds) { return Some(r); }
+    }
+    // One long paragraph per column at the same height is a
+    // column layout even when the bars above them came back
+    // as pictures (no section bars to mark the columns) and
+    // each centre cluster holds a single block, which the
+    // cluster rule below rejects. Without regions the snap
+    // DP assigned each warranty paragraph to row-major
+    // segments spanning all three columns, and rebuild
+    // shrank its ten explicit lines into that short wide
+    // box at miniature size (2026-12-27 self-test).
+    {
+        let mut long: Vec<&crate::layout::Block> = layout.blocks.iter()
+            .filter(|b| b.kind == BlockKind::Text
+                && b.bbox.width() < 0.62
+                && b.text.trim().chars().count() >= 80)
+            .collect();
+        long.sort_by(|a, b| {
+            let ca = (a.bbox.x0 + a.bbox.x1) / 2.0;
+            let cb = (b.bbox.x0 + b.bbox.x1) / 2.0;
+            ca.total_cmp(&cb)
+        });
+        let same_band = long.len() >= 2 && {
+            let ys: Vec<f32> = long.iter().map(|b| b.bbox.y0).collect();
+            ys.iter().fold(f32::MIN, |a, &b| a.max(b))
+                - ys.iter().fold(f32::MAX, |a, &b| a.min(b)) < 0.10
+        };
+        let centres: Vec<f32> = long.iter()
+            .map(|b| (b.bbox.x0 + b.bbox.x1) / 2.0).collect();
+        let spread = centres.windows(2)
+            .all(|w| w[1] - w[0] >= 0.18);
+        if (2..=4).contains(&long.len()) && same_band && spread {
+            let bounds: Vec<f32> = centres.windows(2)
+                .map(|w| (w[0] + w[1]) / 2.0).collect();
+            if let Some(r) = regions_from_boundaries(&bounds) {
+                return Some(r);
+            }
+        }
     }
     // Model text centres cluster per column.
     let mut centres: Vec<f32> = layout.blocks.iter()
@@ -2817,13 +2905,18 @@ fn normalize_body_fonts(layout: &mut PageLayout, page_w_pt: f32,
         let Some(f) = block.font_size_pt else { continue };
         // Short blocks: only near-body lines ("refund.")
         // and tiny fragments normalize; a short heading at
-        // display size keeps it.
-        if block.text.trim().chars().count() < 12
-            && f >= median * 0.65
-            && (f / median - 1.0).abs() > 0.18 {
+        // display size keeps it. The protection is for
+        // larger-than-body headings — a short label below
+        // body size ("Date:", "Reference:" sharing a segment
+        // with its neighbour and keeping the staged estimate)
+        // pulls up toward body size like any other label.
+        let chars = block.text.trim().chars().count();
+        if chars < 12
+            && f > median * 1.18 {
             continue;
         }
-        let target = if f < median * 0.65 {
+        let target = if f < median * 0.65
+            || (chars < 24 && f < median * 0.80) {
             median * 0.92
         } else if f > median * 1.5 {
             median * 1.25
@@ -2903,6 +2996,16 @@ fn crop_mask_box(img: &RgbImage, bbox: BBox) -> BBox {
         return BBox { y1: (last.y0 - 0.002).max(bbox.y0 + 0.01), ..bbox };
     }
     bbox
+}
+
+/// Mostly letters, not digits: barcode digit captions are
+/// dense ink at a larger size than body text, which the
+/// density-based bold inference read as a bold heading and
+/// drew heavy (2026-12-27 self-test thermal receipt).
+fn mostly_alpha(text: &str) -> bool {
+    let alpha = text.chars().filter(|c| c.is_alphabetic()).count();
+    let digit = text.chars().filter(|c| c.is_ascii_digit()).count();
+    alpha > digit
 }
 
 /// Snap layout boxes to source ink. `page_h_pt` is the real page
@@ -4031,7 +4134,19 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
                 if n == 1 {
                     let seg_bbox = BBox { x0: first.x0, y0: first.y0,
                                           x1: first.x1, y1: first.y1 };
-                    if !layout.blocks[bi].text.trim_start()
+                    // Not on a centred/all-caps title: the
+                    // leading "A" of "APPLICATION FORM" reads
+                    // as a dense blob plus gap to the bullet
+                    // detector.
+                    let title_like = (layout.blocks[bi].align_explicit
+                            && layout.blocks[bi].align
+                                == crate::layout::Align::Center)
+                        || (layout.blocks[bi].text.chars()
+                                .filter(|c| c.is_alphabetic()).count() > 8
+                            && !layout.blocks[bi].text.chars()
+                                .any(|c| c.is_lowercase()));
+                    if !title_like
+                        && !layout.blocks[bi].text.trim_start()
                             .starts_with(['\u{2022}', '\u{25cf}'])
                         && segment_starts_with_bullet(img, first) {
                         layout.blocks[bi].text =
@@ -4107,6 +4222,41 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
             (a.x0 - b.x0).abs() < 0.01 && (a.y0 - b.y0).abs() < 0.01
                 && (a.x1 - b.x1).abs() < 0.01 && (a.y1 - b.y1).abs() < 0.01
         });
+        // A full-width panel (the form's office-use box) is a
+        // region for the text inside it, not the whole page:
+        // making it the only region left every label above it
+        // unsnapped at the staged font estimate (tiny bold
+        // labels, 2026-12-27 self-test) because the DP found
+        // one segment for thirteen blocks and kept model
+        // positions. Text centred outside every panel gets a
+        // page region; assignment picks the smallest region
+        // holding a block's centre, so panel text stays in
+        // its panel.
+        if !regions.is_empty()
+            && regions.iter().all(|r| r.width() < 0.95) {
+            // At least two blocks outside: a single block
+            // whose model centre sits just above its panel
+            // (compressed model y) still belongs to that
+            // panel, and a page region stole it onto the
+            // panel's first line a second time.
+            let outside = layout.blocks.iter().filter(|b| {
+                if b.kind != BlockKind::Text || b.obscured
+                    || b.text.trim().is_empty() {
+                    return false;
+                }
+                let (cx, cy) = ((b.bbox.x0 + b.bbox.x1) / 2.0,
+                                (b.bbox.y0 + b.bbox.y1) / 2.0);
+                !regions.iter().any(|r| {
+                    cx >= r.x0 - 0.02 && cx <= r.x1 + 0.02
+                        && cy >= r.y0 - 0.02 && cy <= r.y1 + 0.02
+                })
+            }).count();
+            if outside >= 2 {
+                regions.push(BBox {
+                    x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0,
+                });
+            }
+        }
         if regions.is_empty() {
             // Widest near-empty vertical gutter in mid-page.
             let (w, h) = (img.width(), img.height());
@@ -4197,6 +4347,23 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
             .filter(|(_, b)| b.kind == BlockKind::Text && !b.obscured
                 && !b.from_panel_table && !b.text.trim().is_empty()
                 && b.rotation_deg.abs() < 5.0)
+            // A block spanning several columns (the warranty
+            // footer slogan) belongs to no single column
+            // region: snapping it inside the middle column
+            // clipped its box to that column and shrink-to-fit
+            // miniaturised it. Its measured bbox stands.
+            .filter(|(_, b)| {
+                if regions.len() <= 1 { return true; }
+                let cx = (b.bbox.x0 + b.bbox.x1) / 2.0;
+                match regions.iter()
+                    .filter(|r| r.height() >= 0.95 && r.width() < 0.95
+                        && cx >= r.x0 && cx <= r.x1)
+                    .min_by(|a, c| a.width().total_cmp(&c.width()))
+                {
+                    Some(r) => b.bbox.width() <= r.width() * 1.35,
+                    None => true,
+                }
+            })
             .map(|(i, _)| i).collect();
         let mut by_region: Vec<Vec<usize>> = vec![Vec::new(); regions.len()];
         // Full-width template blocks: assign by column-major
@@ -4255,7 +4422,29 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
                 .filter(|(_, r)| cx >= r.x0 - 0.02 && cx <= r.x1 + 0.02
                     && cy >= r.y0 - 0.02 && cy <= r.y1 + 0.02)
                 .min_by(|(_, a), (_, b2)| a.area().total_cmp(&b2.area()))
-                .map(|(i, _)| i);
+                .map(|(i, _)| i)
+                // A block just outside a panel (compressed
+                // model y) belongs to that panel, not to the
+                // page region added for genuinely outside
+                // text.
+                .and_then(|ri| {
+                    let r = &regions[ri];
+                    if r.width() >= 0.95 && r.height() >= 0.95 {
+                        regions.iter().enumerate()
+                            .filter(|(_, p)| p.width() < 0.95
+                                && cx >= p.x0 - 0.06
+                                && cx <= p.x1 + 0.06
+                                && cy >= p.y0 - 0.06
+                                && cy <= p.y1 + 0.06)
+                            .min_by(|(_, a), (_, b2)| {
+                                a.area().total_cmp(&b2.area())
+                            })
+                            .map(|(i, _)| i)
+                            .or(Some(ri))
+                    } else {
+                        Some(ri)
+                    }
+                });
             let ri = containing.unwrap_or_else(|| {
                 regions.iter().enumerate()
                     .min_by_key(|(_, r)| {
@@ -4295,13 +4484,21 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
                         format!("{:.3}", sg.y0), format!("{:.3}", sg.x1),
                         format!("{:.3}", sg.y1))).collect::<Vec<_>>());
             }
-            if segments.len() < blocks_here.len() {
+            if segments.is_empty() {
                 notes.push(format!(
-                    "warning: text ink-snap found {} ink segment(s) for {} text block(s) in region [{:.3},{:.3},{:.3},{:.3}]; model positions kept",
-                    segments.len(), blocks_here.len(),
+                    "warning: text ink-snap found no ink segments for {} text block(s) in region [{:.3},{:.3},{:.3},{:.3}]; model positions kept",
+                    blocks_here.len(),
                     region.x0, region.y0, region.x1, region.y1));
                 continue;
             }
+            // Fewer segments than blocks is normal on forms:
+            // a checkbox symbol and its label share one ink
+            // segment, as do "Signature:" and "Date:" with
+            // their rules. The DP may skip a block (keeping
+            // its measured position) instead of abandoning
+            // the whole region unsnapped, which left form
+            // labels at the staged font estimate
+            // (2026-12-27 self-test).
             // Region typography from the segments themselves.
             let mut band_hs: Vec<f32> = segments.iter()
                 .map(|s| (s.y1 - s.y0) * page_h_pt).collect();
@@ -4353,20 +4550,69 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
                     .map(|s| (s.x1 - s.x0) * page_w_pt).sum();
                 let expected = chars * char_w_pt;
                 let ratio = (ink_w_pt / expected).max(0.05);
-                let mut cost = 2.0 * ratio.ln().powi(2);
+                // Over-wide segments are weak evidence against
+                // an assignment (a form label's segment carries
+                // its underscore rule; justified lines stretch):
+                // penalise them gently. Under-wide is strong
+                // evidence the text cannot fit the segment.
+                let ln = ratio.ln();
+                let mut cost = if ln > 0.0 {
+                    // Gentle to ~4x over-wide (trailing rule),
+                    // steep beyond: a one-character checkbox
+                    // symbol consuming its whole label segment
+                    // cascaded every following form block onto
+                    // the next line's segment.
+                    let gentle = 2.0 * (ln * 0.35).powi(2);
+                    if ln > 1.4 {
+                        gentle + 2.0 * (ln - 1.4).powi(2)
+                    } else {
+                        gentle
+                    }
+                } else {
+                    2.0 * ln.powi(2)
+                };
+                // Segments on one printed line split by wide
+                // word gaps (barcode digit groups "8 901234
+                // 567890", a receipt label and its amount) are
+                // one line, not several: penalising each extra
+                // segment made the DP skip the first digit
+                // group, coverage then cropped that digit as
+                // image, and extraction duplicated it beside
+                // the native digits (2026-12-27 self-test).
+                // Same-band segments only count as separate
+                // lines when their combined extent spans the
+                // page — side-by-side column segments, which
+                // a wrapped paragraph must not swallow.
+                let segs = &segments[s0..s0 + k];
+                let extent = segs.iter().map(|s| s.x1)
+                    .fold(0.0f32, f32::max)
+                    - segs.iter().map(|s| s.x0)
+                        .fold(f32::MAX, f32::min);
+                let one_line_groups = extent <= 0.62;
+                let mut bands = 1usize;
+                for w in segs.windows(2) {
+                    if (w[1].y0 - w[0].y0) * page_h_pt
+                        >= median_band_h * 0.5 {
+                        bands += 1;
+                    } else if !one_line_groups {
+                        bands += 1;
+                    }
+                }
                 // Consuming more lines than the text can fill
                 // steals a neighbour's line (sign-off swallowing
                 // "support!"); skipping is cheaper and coverage
                 // crops the missed line instead.
-                if k > est_lines[b] {
-                    cost += 2.5 * (k - est_lines[b]) as f32;
+                if bands > est_lines[b] {
+                    cost += 2.5 * (bands - est_lines[b]) as f32;
                 }
-                // Same-band segments are side-by-side captions,
-                // not wrapped lines of one block.
+                // Same-band segments spanning the page are
+                // side-by-side captions/columns, not wrapped
+                // lines of one block.
                 if k > 1 {
-                    for w in segments[s0..s0 + k].windows(2) {
+                    for w in segs.windows(2) {
                         if (w[1].y0 - w[0].y0) * page_h_pt
-                            < median_band_h * 0.5 {
+                            < median_band_h * 0.5
+                            && !one_line_groups {
                             cost += 3.0;
                         }
                         let gap_pt = (w[1].y0 - w[0].y0) * page_h_pt;
@@ -4382,26 +4628,36 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
             let inf = f32::INFINITY;
             let mut dp = vec![vec![inf; ns + 1]; nb + 1];
             // choice[b][s]: 0 = skip segment s-1, k>0 = block
-            // b-1 consumes k segments ending at s.
+            // b-1 consumes k segments ending at s,
+            // usize::MAX = skip block b-1 (shared segment;
+            // measured position kept).
             let mut choice = vec![vec![0usize; ns + 1]; nb + 1];
             dp[0][0] = 0.0;
             for s in 1..=ns {
                 dp[0][s] = dp[0][s - 1] + 1.2;
             }
             for b in 1..=nb {
-                for s in 1..=ns {
-                    // Skip segment s-1.
-                    let mut best = dp[b][s - 1] + 1.2;
-                    let mut best_choice = 0usize;
-                    let max_k = (est_lines[b - 1] + 3).clamp(3, 64);
-                    for k in 1..=max_k {
-                        if s < k { break; }
-                        let prev = dp[b - 1][s - k];
-                        if !prev.is_finite() { continue; }
-                        let cost = prev + consume_cost(b - 1, s - k, k);
-                        if cost < best {
-                            best = cost;
-                            best_choice = k;
+                for s in 0..=ns {
+                    // Skip block b-1.
+                    let mut best = dp[b - 1][s] + 2.5;
+                    let mut best_choice = usize::MAX;
+                    if s > 0 {
+                        // Skip segment s-1.
+                        let skip_seg = dp[b][s - 1] + 1.2;
+                        if skip_seg < best {
+                            best = skip_seg;
+                            best_choice = 0;
+                        }
+                        let max_k = (est_lines[b - 1] + 3).clamp(3, 64);
+                        for k in 1..=max_k {
+                            if s < k { break; }
+                            let prev = dp[b - 1][s - k];
+                            if !prev.is_finite() { continue; }
+                            let cost = prev + consume_cost(b - 1, s - k, k);
+                            if cost < best {
+                                best = cost;
+                                best_choice = k;
+                            }
                         }
                     }
                     dp[b][s] = best;
@@ -4409,13 +4665,15 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
                 }
             }
             if !dp[nb][ns].is_finite() { continue; }
-            // Backtrack assignments.
-            let mut assignments: Vec<(usize, usize)> = vec![(0, 1); nb];
+            // Backtrack assignments; k=0 marks a skipped block.
+            let mut assignments: Vec<(usize, usize)> = vec![(0, 0); nb];
             let (mut b, mut s) = (nb, ns);
             while b > 0 {
-                if s == 0 { break; }
                 let k = choice[b][s];
-                if k == 0 {
+                if k == usize::MAX {
+                    b -= 1;
+                } else if k == 0 {
+                    if s == 0 { break; }
                     s -= 1;
                 } else {
                     assignments[b - 1] = (s - k, k);
@@ -4427,6 +4685,11 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
             let pitch = median_pitch_pt / page_h_pt;
             for (ti, &bi) in blocks_here.iter().enumerate() {
                 let (s0, k) = assignments[ti];
+                if k == 0 {
+                    // Shared segment with a neighbour; the
+                    // measured bbox/font stand.
+                    continue;
+                }
                 let segs = &segments[s0..s0 + k];
                 let first = segs[0];
                 let last = segs[k - 1];
@@ -4438,7 +4701,7 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
                 let (rx0, rx1) = if region.width() < 0.95 {
                     (region.x0 + 0.002, region.x1 - 0.002)
                 } else { (0.002, 0.998) };
-                let new_bbox = BBox {
+                let mut new_bbox = BBox {
                     x0: x0.max(rx0),
                     x1: (x1 + 0.004).min(rx1).max(x0.max(rx0) + 0.01),
                     y0: (first.y0 - pitch * 0.15).max(0.0),
@@ -4466,7 +4729,11 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
                     .map(|sg| (sg.y1 - sg.y0) * page_h_pt)
                     .fold(0.0f32, f32::max);
                 let font_pitch = median_pitch_pt / 1.22
-                    * (band_h_pt / median_band_h).clamp(0.85, 1.35);
+                    // Band-height scaling is capped tightly:
+                    // a form label segment carrying its rule
+                    // is taller than the glyph band, and 1.35x
+                    // scaling drew "Signature:" at title size.
+                    * (band_h_pt / median_band_h).clamp(0.85, 1.22);
                 let chars = layout.blocks[bi].text.chars().count().max(1) as f32;
                 let ink_w_pt: f32 = segs.iter()
                     .map(|sg| (sg.x1 - sg.x0) * page_w_pt).sum();
@@ -4482,6 +4749,25 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
                     // past its line pitch.
                     .clamp(font_base * 0.75, font_pitch * 1.08)
                     .clamp(5.0, 40.0);
+                // A segment far wider than the text it holds
+                // carries trailing ink the native text does
+                // not redraw (a form field's underscore rule,
+                // the next label on the line). Cap a
+                // left-aligned box near the text extent so
+                // coverage still crops that ink instead of
+                // the box silently claiming and dropping it.
+                if layout.blocks[bi].align == crate::layout::Align::Left
+                    && !layout.blocks[bi].align_explicit {
+                    let longest = layout.blocks[bi].text.lines()
+                        .map(|l| l.chars().count()).max().unwrap_or(0)
+                        as f32;
+                    let text_w = longest * font * 0.72
+                        / page_w_pt.max(1.0) + 0.012;
+                    if new_bbox.width() > text_w * 1.6 {
+                        new_bbox.x1 = (new_bbox.x0 + text_w)
+                            .max(new_bbox.x0 + 0.01);
+                    }
+                }
                 layout.blocks[bi].font_size_pt = Some(font);
                 layout.blocks[bi].bbox = new_bbox;
                 snapped.insert(bi);
@@ -4490,7 +4776,19 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
                         x0: first.x0, y0: first.y0,
                         x1: first.x1, y1: first.y1,
                     };
-                    if !layout.blocks[bi].text.trim_start()
+                    // Not on a centred/all-caps title: the
+                    // leading "A" of "APPLICATION FORM" reads
+                    // as a dense blob plus gap to the bullet
+                    // detector.
+                    let title_like = (layout.blocks[bi].align_explicit
+                            && layout.blocks[bi].align
+                                == crate::layout::Align::Center)
+                        || (layout.blocks[bi].text.chars()
+                                .filter(|c| c.is_alphabetic()).count() > 8
+                            && !layout.blocks[bi].text.chars()
+                                .any(|c| c.is_lowercase()));
+                    if !title_like
+                        && !layout.blocks[bi].text.trim_start()
                             .starts_with(['\u{2022}', '\u{25cf}'])
                         && segment_starts_with_bullet(img, first) {
                         layout.blocks[bi].text = format!(
@@ -4499,6 +4797,7 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
                             "ink-snap: text {bi} printed bullet restored from source ink"));
                     }
                     if !layout.blocks[bi].bold
+                        && mostly_alpha(&layout.blocks[bi].text)
                         && ink_density(img, seg_bbox) > 0.42 {
                         layout.blocks[bi].bold = true;
                         notes.push(format!(
@@ -4717,6 +5016,7 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
                 if let Some(f) = block.font_size_pt {
                     if f >= median * 1.12 && !block.bold
                         && block.text.chars().count() <= 64
+                        && mostly_alpha(&block.text)
                         && ink_density(img, block.bbox) > 0.24 {
                         block.bold = true;
                         notes.push(format!(
@@ -5297,7 +5597,25 @@ pub fn merge_region_recovery(original: &PageLayout,
     let kept: Vec<crate::layout::Block> = out.blocks.clone();
     for rec in recovered {
         let rec_toks = word_tokens(&rec.text);
-        let fragment = !rec_toks.is_empty() && kept.iter().any(|k| {
+        // A one/two-token fragment whose exact tokens already
+        // sit in kept text is strip-edge spill, wherever it
+        // landed: the warranty recovery kept stray "of" and
+        // "as" blocks below the columns because the collapsed
+        // column boxes defeated the position guards below
+        // (2026-12-27 self-test). Exact tokens only, so a
+        // legit short line that merely resembles kept text
+        // survives.
+        let short_exact = rec_toks.len() <= 2
+            && rec.text.trim().chars().count() <= 6
+            && kept.iter().any(|k| {
+                matches!(k.kind, BlockKind::Text
+                    | BlockKind::SectionBar | BlockKind::Table)
+                    && rec_toks.iter().all(|t| {
+                        word_tokens(&k.text).contains(t)
+                    })
+            });
+        let fragment = short_exact
+            || (!rec_toks.is_empty() && kept.iter().any(|k| {
             if !matches!(k.kind, BlockKind::Text | BlockKind::SectionBar
                 | BlockKind::Table) {
                 return false;
@@ -5338,7 +5656,7 @@ pub fn merge_region_recovery(original: &PageLayout,
                 && ((rec.bbox.x0 + rec.bbox.x1) / 2.0
                     - (k.bbox.x0 + k.bbox.x1) / 2.0).abs() < 0.35;
             overlap || same_column || same_band || adjacent
-        });
+        }));
         if !fragment { out.blocks.push(rec); }
     }
     out
@@ -5349,6 +5667,194 @@ mod snap_tests {
     use super::*;
     use crate::layout::parse_layout;
     use image::{Rgb, RgbImage};
+
+    fn rect(img: &mut RgbImage, x0: u32, y0: u32, x1: u32, y1: u32,
+            c: Rgb<u8>) {
+        for y in y0..y1.min(img.height()) {
+            for x in x0..x1.min(img.width()) {
+                img.put_pixel(x, y, c);
+            }
+        }
+    }
+
+    /// One printed text line as word dashes.
+    fn dash_line(img: &mut RgbImage, x0: u32, x1: u32, y: u32, h: u32) {
+        let black = Rgb([0, 0, 0]);
+        let mut x = x0;
+        while x < x1 {
+            rect(img, x, y, (x + 42).min(x1), y + h, black);
+            x += 58;
+        }
+    }
+
+    #[test]
+    fn warranty_columns_snap_inside_their_columns() {
+        // 2026-12-27 self-test: bars dropped by dedupe, no
+        // column regions, each paragraph snapped to row-major
+        // segments spanning all three columns and rebuilt at
+        // miniature size in the first column.
+        let mut img = RgbImage::from_pixel(1200, 1500, Rgb([255, 255, 255]));
+        let navy = Rgb([2, 56, 102]);
+        for (x0, x1) in [(24u32, 396u32), (414, 786), (804, 1176)] {
+            rect(&mut img, x0, 90, x1, 165, navy);
+            for i in 0..10u32 {
+                dash_line(&mut img, x0 + 12, x1 - 12, 210 + i * 27, 16);
+            }
+        }
+        dash_line(&mut img, 300, 900, 1100, 18);
+        let para = "This limited warranty covers any manufacturing \
+            defect present prior to the time of use. The manufacturer \
+            reserves the right to repair or replace the defective \
+            product with a similar item of equal or greater value.";
+        let mut l = parse_layout(&format!(r##"{{"blocks":[
+          {{"kind":"section_bar","bbox":[20,60,330,110],"text":"LIMITED WARRANTY","fill":"#023866","color":"#ffffff"}},
+          {{"kind":"text","bbox":[30,140,320,320],"text":"{para}","font_size_pt":9}},
+          {{"kind":"section_bar","bbox":[345,60,655,110],"text":"GARANTIA LIMITADA","fill":"#023866","color":"#ffffff"}},
+          {{"kind":"text","bbox":[355,140,645,320],"text":"{para}","font_size_pt":9}},
+          {{"kind":"section_bar","bbox":[670,60,980,110],"text":"GARANTIE LIMITEE","fill":"#023866","color":"#ffffff"}},
+          {{"kind":"text","bbox":[680,140,970,320],"text":"{para}","font_size_pt":9}},
+          {{"kind":"text","bbox":[200,720,800,750],"text":"WE HAVE SOLUTIONS TO HELP YOU SLEEP BETTER","font_size_pt":10,"bold":true,"align":"center"}}
+        ]}}"##)).unwrap();
+        let mut notes = repair_layout_page(&mut l, 792.0);
+        notes.extend(snap_layout_to_ink(&mut l, &img, 612.0, 792.0));
+        assert_eq!(l.count(BlockKind::SectionBar), 3,
+            "bars stay native: {notes:?}");
+        let cols: Vec<_> = l.blocks.iter()
+            .filter(|b| b.kind == BlockKind::Text
+                && b.text.starts_with("This limited"))
+            .collect();
+        assert_eq!(cols.len(), 3, "{notes:?}");
+        for (i, b) in cols.iter().enumerate() {
+            let lo = [0.0, 0.34, 0.67][i];
+            let hi = [0.34, 0.67, 1.0][i];
+            assert!(b.bbox.x0 >= lo && b.bbox.x1 <= hi + 0.02,
+                "column {i} inside its column: {:?} {notes:?}", b.bbox);
+            assert!(b.font_size_pt.unwrap() > 8.0,
+                "column {i} at body size: {:?}", b.font_size_pt);
+        }
+        let footer = l.blocks.iter()
+            .find(|b| b.text.starts_with("WE HAVE")).unwrap();
+        assert!(footer.bbox.width() > 0.5,
+            "footer keeps its wide box: {:?}", footer.bbox);
+    }
+
+    #[test]
+    fn column_regions_from_long_paragraphs_without_bars() {
+        // Bars came back as pictures: one long paragraph per
+        // column still marks the columns.
+        let img = RgbImage::from_pixel(800, 1000, Rgb([255, 255, 255]));
+        let para = "word ".repeat(30);
+        let l = parse_layout(&format!(r#"{{"blocks":[
+          {{"kind":"diagram","bbox":[20,60,980,110]}},
+          {{"kind":"text","bbox":[30,140,320,320],"text":"{para}"}},
+          {{"kind":"text","bbox":[355,140,645,320],"text":"{para}"}},
+          {{"kind":"text","bbox":[680,140,970,320],"text":"{para}"}}
+        ]}}"#)).unwrap();
+        let cols = column_regions(&img, &l).expect("three columns");
+        assert_eq!(cols.len(), 3);
+    }
+
+    #[test]
+    fn form_labels_snap_despite_office_panel() {
+        // 2026-12-27 self-test: the full-width office box was
+        // the only snap region, so every label above it kept
+        // the staged font estimate (tiny bold) and "Date:"
+        // dropped in dedupe.
+        let mut img = RgbImage::from_pixel(1200, 1500, Rgb([255, 255, 255]));
+        let black = Rgb([0, 0, 0]);
+        dash_line(&mut img, 400, 800, 90, 26);          // title
+        for (y, label_end) in [(225u32, 200u32), (300, 230), (375, 250)] {
+            dash_line(&mut img, 72, label_end, y, 20);
+            rect(&mut img, label_end + 30, y + 18, 660, y + 20, black);
+        }
+        for y in [450u32, 500, 550] {
+            rect(&mut img, 66, y, 90, y + 22, black);   // checkbox
+            dash_line(&mut img, 110, 520, y, 20);
+        }
+        dash_line(&mut img, 72, 200, 625, 20);          // Signature:
+        rect(&mut img, 230, 643, 660, 645, black);
+        dash_line(&mut img, 710, 790, 625, 20);         // Date:
+        rect(&mut img, 820, 643, 1080, 645, black);
+        // Office box border + line inside.
+        rect(&mut img, 72, 840, 1128, 844, black);
+        rect(&mut img, 72, 1046, 1128, 1050, black);
+        rect(&mut img, 72, 840, 76, 1050, black);
+        rect(&mut img, 1124, 840, 1128, 1050, black);
+        dash_line(&mut img, 96, 500, 870, 20);
+        rect(&mut img, 530, 888, 700, 890, black);
+        dash_line(&mut img, 730, 870, 870, 20);
+        rect(&mut img, 900, 888, 1080, 890, black);
+        let mut l = parse_layout(r##"{"blocks":[
+          {"kind":"text","bbox":[330,55,670,85],"text":"APPLICATION FORM","font_size_pt":16,"bold":true,"align":"center"},
+          {"kind":"text","bbox":[60,145,170,165],"text":"Full name:","font_size_pt":7,"bold":true},
+          {"kind":"text","bbox":[60,195,220,215],"text":"Date of birth:","font_size_pt":7,"bold":true},
+          {"kind":"text","bbox":[60,245,230,265],"text":"Email address:","font_size_pt":7,"bold":true},
+          {"kind":"text","bbox":[55,298,75,318],"text":"☐","font_size_pt":13},
+          {"kind":"text","bbox":[90,298,440,318],"text":"I agree to the terms and conditions","font_size_pt":10},
+          {"kind":"text","bbox":[55,331,75,351],"text":"☐","font_size_pt":13},
+          {"kind":"text","bbox":[90,331,380,351],"text":"Send me updates by email","font_size_pt":10},
+          {"kind":"text","bbox":[55,364,75,384],"text":"☐","font_size_pt":13},
+          {"kind":"text","bbox":[90,364,470,384],"text":"I need assistance completing this form","font_size_pt":10},
+          {"kind":"text","bbox":[60,413,170,433],"text":"Signature:","font_size_pt":7,"bold":true},
+          {"kind":"text","bbox":[590,413,660,433],"text":"Date:","font_size_pt":7,"bold":true},
+          {"kind":"box","bbox":[60,560,940,700],"stroke":"#444444"},
+          {"kind":"text","bbox":[80,576,420,596],"text":"Office use only. Received by:","font_size_pt":7,"bold":true},
+          {"kind":"text","bbox":[600,576,730,596],"text":"Reference:","font_size_pt":7,"bold":true}
+        ]}"##).unwrap();
+        let mut notes = repair_layout_page(&mut l, 792.0);
+        notes.extend(snap_layout_to_ink(&mut l, &img, 612.0, 792.0));
+        let title = l.blocks.iter()
+            .find(|b| b.text.contains("APPLICATION")).unwrap();
+        assert_eq!(title.text, "APPLICATION FORM",
+            "no phantom bullet: {notes:?}");
+        for label in ["Full name:", "Date of birth:", "Email address:",
+                      "Signature:", "Date:", "Reference:"] {
+            let b = l.blocks.iter().find(|b| b.text == label)
+                .unwrap_or_else(|| panic!("{label} kept: {notes:?}"));
+            assert!(b.font_size_pt.unwrap() >= 9.5,
+                "{label} at body size, not staged estimate: {:?} {notes:?}",
+                b.font_size_pt);
+        }
+    }
+
+    #[test]
+    fn barcode_caption_claims_first_digit_group() {
+        // 2026-12-27 self-test: the DP skipped the first
+        // digit group segment, coverage cropped that digit
+        // as image, and extraction duplicated it beside the
+        // native digits.
+        let mut img = RgbImage::from_pixel(600, 1300, Rgb([255, 255, 255]));
+        let black = Rgb([0, 0, 0]);
+        for i in 0..6u32 {
+            dash_line(&mut img, 190, 410, 120 + i * 42, 18);
+        }
+        // Barcode bars.
+        let mut x = 190u32;
+        while x < 410 {
+            rect(&mut img, x, 820, x + 6, 970, black);
+            x += 14;
+        }
+        // Digit groups: "8" alone, then two wide groups.
+        dash_line(&mut img, 190, 218, 1000, 24);
+        dash_line(&mut img, 245, 365, 1000, 24);
+        dash_line(&mut img, 392, 512, 1000, 24);
+        let mut l = parse_layout(r#"{"blocks":[
+          {"kind":"text","bbox":[280,80,720,300],"text":"SAMPLE MART\nMilk 1 gallon 4.29\nEggs dozen 3.99\nCoffee beans 11.50\nPaper towels 6.75\nTOTAL 28.12","font_size_pt":9,"align":"center"},
+          {"kind":"diagram","bbox":[300,630,700,750]},
+          {"kind":"text","bbox":[300,765,700,800],"text":"8901234 567890","font_size_pt":10,"align":"center"}
+        ]}"#).unwrap();
+        let mut notes = repair_layout_page(&mut l, 640.0);
+        notes.extend(snap_layout_to_ink(&mut l, &img, 288.0, 640.0));
+        let caption = l.blocks.iter()
+            .find(|b| b.text.contains("567890")).unwrap();
+        assert!(caption.bbox.x0 < 0.34,
+            "caption box covers first digit group: {:?} {notes:?}",
+            caption.bbox);
+        assert!(!caption.bold, "digits are not a bold heading");
+        assert!(!l.blocks.iter().any(|b| b.from_coverage
+            && b.bbox.y0 > 0.74 && b.bbox.x0 < 0.36),
+            "no coverage crop duplicating the first digit: {notes:?}");
+    }
 
     #[test]
     fn ink_snap_fixes_invented_grid() {
@@ -6439,6 +6945,28 @@ mod snap_real {
         assert_eq!(merged.blocks.iter()
             .filter(|b| b.text.contains("unpack")).count(), 1);
         assert!(merged.blocks.iter().any(|b| b.kind == BlockKind::Diagram));
+    }
+
+    #[test]
+    fn merge_region_recovery_drops_stray_short_fragments() {
+        // 2026-12-27 self-test warranty: recovery kept stray
+        // "of" / "as" blocks below the columns.
+        let orig = parse_layout(r##"{"blocks":[
+          {"kind":"text","bbox":[30,140,320,340],"text":"Keep this warranty card and your original receipt as proof of purchase."}
+        ]}"##).unwrap();
+        let regions = vec![BBox { x0: 0.02, y0: 0.27, x1: 0.96, y1: 0.36 }];
+        let recovered = parse_layout(r##"{"blocks":[
+          {"kind":"text","bbox":[30,360,60,385],"text":"of"},
+          {"kind":"text","bbox":[680,390,720,415],"text":"as"},
+          {"kind":"text","bbox":[30,430,500,460],"text":"a genuinely recovered line of text"}
+        ]}"##).unwrap().blocks;
+        let merged = merge_region_recovery(&orig, &regions, recovered);
+        assert!(!merged.blocks.iter()
+            .any(|b| b.text == "of" || b.text == "as"),
+            "stray fragments dropped: {:?}",
+            merged.blocks.iter().map(|b| &b.text).collect::<Vec<_>>());
+        assert!(merged.blocks.iter()
+            .any(|b| b.text.contains("genuinely recovered")));
     }
 
     #[test]

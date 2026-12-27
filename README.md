@@ -15,6 +15,18 @@ copy from, not just look at.
 
 ## What's new in v0.3.0
 
+Patched (2026-12-27): facsimile fixes from the quick
+self-test. Warranty columns stay in their columns at full
+size with native section bars (the bars were being dropped
+as duplicates of the text under them, then all three
+paragraphs were squeezed into the first column). Form
+labels snap to the printed lines at body size instead of
+staying tiny, and the "Date:" label no longer drops as a
+duplicate of "updates". Barcode digits claim their first
+digit group, so the digit is not carried twice, and stray
+one-word recovery fragments are dropped. Same v0.3.0,
+rebuilt in place.
+
 Patched (2026-12-27): diagnostics carry through the staged
 front-end — per-page region/OCR-line/table counts and stage
 timings in the log, model download and engine load timing,
