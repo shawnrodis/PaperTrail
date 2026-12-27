@@ -83,4 +83,54 @@ void main() {
   test('crashStamp formats local timestamp', () {
     expect(crashStamp(DateTime(2026, 1, 2, 3, 4, 5)), '20260102-030405');
   });
+
+  group('buildSendLogIssueUrl', () {
+    test('redacts paths, emails, ips and tokens', () {
+      final url = buildSendLogIssueUrl(
+        repo: 'shawnrodis/Example',
+        appName: 'Example',
+        version: '1.2.3',
+        os: 'windows',
+        logText: r'open C:\Users\someone\doc.pdf failed' '\n'
+            r'unc \\fileserver\share\x.pdf /Users/someone/y.pdf' '\n'
+            'mail person@example.com from 192.168.1.20 '
+            'token ghp_abc123XYZ ollama 127.0.0.1:11434',
+      );
+      expect(url, startsWith(
+          'https://github.com/shawnrodis/Example/issues/new?title='));
+      for (final leaked in [
+        'someone', 'fileserver', 'person@example.com',
+        '192.168.1.20', 'ghp_abc123XYZ',
+      ]) {
+        expect(url, isNot(contains(leaked)), reason: leaked);
+      }
+      expect(url.length, lessThanOrEqualTo(sendLogUrlMax));
+    });
+
+    test('huge log is truncated, newest lines kept', () {
+      final big = List.generate(
+          5000, (i) => 'line $i some diagnostics text here').join('\n');
+      final url = buildSendLogIssueUrl(
+        repo: 'shawnrodis/Example',
+        appName: 'Example',
+        version: '1.2.3',
+        os: 'macos',
+        logText: big,
+      );
+      expect(url.length, lessThanOrEqualTo(sendLogUrlMax));
+      expect(Uri.decodeQueryComponent(url), contains('line 4999'));
+      expect(Uri.decodeQueryComponent(url), isNot(contains('line 0 ')));
+    });
+
+    test('empty log still opens a usable form', () {
+      final url = buildSendLogIssueUrl(
+        repo: 'shawnrodis/Example',
+        appName: 'Example',
+        version: '1.2.3',
+        os: 'windows',
+        logText: '',
+      );
+      expect(Uri.decodeQueryComponent(url), contains('log was empty'));
+    });
+  });
 }

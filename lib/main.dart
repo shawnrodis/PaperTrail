@@ -96,7 +96,7 @@ class Settings {
   String ollamaUrl;
   String model;
   // Diagnostics log (Settings > Diagnostics): on by default so a
-  // problem can be diagnosed after the fact; Copy log / Open log
+  // problem can be diagnosed after the fact; Copy log / Open log / Send log
   // live next to the toggle. See lib/diagnostics.dart.
   bool diagnosticsLogging;
   // Document preset: manual | receipt | form | book.
@@ -2737,7 +2737,10 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
   Future<void> _openUrl(String url) async {
     try {
       if (Platform.isWindows) {
-        await Process.start('cmd', ['/c', 'start', '', url]);
+        // rundll32, not cmd /c start: a query string's & must
+        // not split the command (Send log issue URL).
+        await Process.start(
+            'rundll32', ['url.dll,FileProtocolHandler', url]);
       } else if (Platform.isMacOS) {
         await Process.start('open', [url]);
       } else {
@@ -2765,6 +2768,32 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
     } catch (e) {
       if (mounted) {
         setState(() => _diagStatus = 'Could not copy log: $e');
+      }
+    }
+  }
+
+  /// Open a prefilled GitHub issue with the recent log tail.
+  /// Nothing is sent by the app (no token, no API call): the
+  /// user reviews/edits the form in the browser and submits.
+  Future<void> _sendDiagnosticsLog() async {
+    try {
+      final url = buildSendLogIssueUrl(
+        repo: 'shawnrodis/PaperTrail',
+        appName: 'PaperTrail',
+        version: appVersion,
+        os: Platform.operatingSystem,
+        logText: redactLogPaths(diag.readAll()),
+      );
+      await _openUrl(url);
+      diag.log('send log: opened prefilled GitHub issue');
+      if (mounted) {
+        setState(() => _diagStatus =
+            'Opened a prefilled GitHub issue — review the log '
+            'there, then submit.');
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _diagStatus = 'Could not open GitHub issue: $e');
       }
     }
   }
@@ -4570,6 +4599,11 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
             onPressed: _openDiagnosticsLog,
             icon: const Icon(Icons.description),
             label: const Text('Open log'),
+          ),
+          ElevatedButton.icon(
+            onPressed: _sendDiagnosticsLog,
+            icon: const Icon(Icons.send),
+            label: const Text('Send log'),
           ),
         ]),
         Text(_updateDiagLine),

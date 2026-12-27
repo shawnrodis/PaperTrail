@@ -235,7 +235,7 @@ verified conversion. Progress ETA is based on measured per-page
 vision time, not guessed.
 
 **Diagnostics.** A small rotating log (on by default, Settings
-> Diagnostics, Copy log / Open log) records startup and
+> Diagnostics, Copy log / Open log / Send log) records startup and
 environment, update lifecycle, Ollama checks, per-page pipeline
 timings and layout/coverage measurements, recovery decisions,
 lifecycle/display changes, and errors — counts and metrics
@@ -244,7 +244,10 @@ Crashes (UI errors and core panics) additionally write a
 timestamped `PaperTrail-crash-<timestamp>.log` to your real
 Downloads folder (never overwriting), with version/core build
 stamp, error, backtrace/stack, pipeline state, and the recent
-log tail. The self-test zip includes the diagnostics log tail
+log tail. Send log opens a prefilled GitHub issue in your
+browser with the recent log (redacted, truncated to fit) for
+you to review, edit, and submit — nothing is sent until you
+submit it. The self-test zip includes the diagnostics log tail
 alongside its own log.
 
 **Batch queue.** Drop several PDFs (or Add to batch) and run

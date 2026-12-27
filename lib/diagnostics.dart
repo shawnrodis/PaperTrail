@@ -4,7 +4,7 @@
 // folder as the settings file), capped at ~1 MB: when a write
 // would push it past the cap, the oldest lines are dropped and
 // roughly the newest half is kept. Settings has an on/off toggle
-// (default on) plus Copy log / Open log buttons.
+// (default on) plus Copy log / Open log / Send log buttons.
 //
 // What gets logged: startup (version, OS, environment), update
 // check/install results, conversion results and errors (file
@@ -269,5 +269,97 @@ class DiagnosticsLog {
     } catch (_) {
       return '';
     }
+  }
+}
+
+// ---- Send log (prefilled GitHub issue) ----
+//
+// "Send log" opens this app's own GitHub repo issue form in
+// the browser, prefilled with the recent log tail. Nothing is
+// sent by the app: no token, no API call — the user reads the
+// prefilled text, edits it, and submits (or closes the tab).
+// The tail is redacted again here and truncated so the whole
+// URL stays well under browser/GitHub limits.
+
+/// Hard cap for the prefilled issue URL.
+const int sendLogUrlMax = 7000;
+const int _sendLogMaxLines = 120;
+
+/// Extra redaction for a public issue, on top of the log's
+/// own write-time redaction: absolute paths collapse to
+/// <path> (basename kept), emails, non-localhost IPs, and
+/// token-shaped strings are removed, backticks (which would
+/// break the issue body's code fence) become quotes.
+String redactForIssue(String text) {
+  String keepBase(String path) {
+    final seg = path.split(RegExp(r'[\\/]')).last;
+    final clean = seg.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '');
+    return clean.contains('.') && clean.length > 1
+        ? '<path>/$clean'
+        : '<path>';
+  }
+
+  var out = text;
+  out = out.replaceAllMapped(
+    RegExp(r'''(^|[\s"'(=])([A-Za-z]:[\\/][^\s"']*)'''),
+    (m) => '${m.group(1)}${keepBase(m.group(2)!)}',
+  );
+  out = out.replaceAllMapped(
+    RegExp(r'''(^|[\s"'(=])(\\\\[^\s"']+)'''),
+    (m) => '${m.group(1)}${keepBase(m.group(2)!)}',
+  );
+  out = out.replaceAllMapped(
+    RegExp(
+        r'''(^|[\s"'(=])(/(?:home|Users|var/folders|tmp|opt/homebrew)/[^\s"']*)'''),
+    (m) => '${m.group(1)}${keepBase(m.group(2)!)}',
+  );
+  out = out.replaceAll(
+      RegExp(r'[\w.+-]+@[\w-]+\.[\w.-]+'), '<email>');
+  out = out.replaceAllMapped(
+    RegExp(r'\b(?:\d{1,3}\.){3}\d{1,3}\b'),
+    (m) => m.group(0) == '127.0.0.1' ? m.group(0)! : '<ip>',
+  );
+  out = out.replaceAll(
+      RegExp(r'\b(?:ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|sk-|xoxb-|xoxp-)[\w.-]+'),
+      '<redacted>');
+  return out.replaceAll('`', "'");
+}
+
+/// Prefilled new-issue URL for [repo] ("owner/name") carrying
+/// the redacted, truncated tail of [logText]. Pure.
+String buildSendLogIssueUrl({
+  required String repo,
+  required String appName,
+  required String version,
+  required String os,
+  required String logText,
+}) {
+  final redacted = redactForIssue(logText);
+  final lines = redacted.split('\n');
+  final start =
+      lines.length > _sendLogMaxLines ? lines.length - _sendLogMaxLines : 0;
+  var tail = lines.sublist(start).join('\n');
+  if (tail.trim().isEmpty) {
+    tail = '(log was empty — diagnostics logging may be off)';
+  }
+  final note = start > 0
+      ? ' (last ${lines.length - start} of ${lines.length} lines)'
+      : '';
+  final title = 'Bug report ($appName v$version)';
+  while (true) {
+    final body = 'Describe what happened:\n\n\n---\n'
+        'App: $appName v$version ($os)\n'
+        'Diagnostics log$note, redacted and truncated to fit '
+        'this form. Please review it before submitting and '
+        'delete anything you do not want to share.\n\n'
+        '```\n$tail\n```\n';
+    final url = 'https://github.com/$repo/issues/new'
+        '?title=${Uri.encodeQueryComponent(title)}'
+        '&body=${Uri.encodeQueryComponent(body)}';
+    if (url.length <= sendLogUrlMax) return url;
+    final nl = tail.indexOf('\n', tail.length ~/ 2);
+    tail = nl >= 0
+        ? '(truncated)\n${tail.substring(nl + 1)}'
+        : '(log truncated to fit)';
   }
 }
