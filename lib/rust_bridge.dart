@@ -171,24 +171,55 @@ class RustBridge {
     } catch (_) {}
   }
 
-  /// Unload the vision model from Ollama so its VRAM frees
-  /// on app close instead of staying resident. Best-effort.
-  static void unloadModel(String ollamaUrl, String model) {
+  /// Diagnostics context for the core: resolved Downloads
+  /// folder (Rust panic crash logs land there), diagnostics
+  /// log path (tail joins the self-test zip), app version.
+  /// Also installs the core panic hook. Best-effort.
+  static void setDiagContext(
+      String downloadsDir, String diagLogPath, String appVersion) {
     try {
       final lib = _open();
       final fn = lib.lookupFunction<
-          ffi.Void Function(ffi.Pointer<Utf8>, ffi.Pointer<Utf8>),
-          void Function(ffi.Pointer<Utf8>, ffi.Pointer<Utf8>)>(
+          ffi.Void Function(
+              ffi.Pointer<Utf8>, ffi.Pointer<Utf8>, ffi.Pointer<Utf8>),
+          void Function(
+              ffi.Pointer<Utf8>, ffi.Pointer<Utf8>, ffi.Pointer<Utf8>)>(
+          'pt_set_diag_context');
+      final a = downloadsDir.toNativeUtf8();
+      final b = diagLogPath.toNativeUtf8();
+      final c = appVersion.toNativeUtf8();
+      try {
+        fn(a, b, c);
+      } finally {
+        calloc.free(a);
+        calloc.free(b);
+        calloc.free(c);
+      }
+    } catch (_) {}
+  }
+
+  /// Unload the vision model from Ollama so its VRAM frees
+  /// on app close instead of staying resident. Returns the
+  /// core's outcome line ("ok http=200 elapsed_ms=N" or the
+  /// failure), or null when the core cannot be called.
+  static String? unloadModel(String ollamaUrl, String model) {
+    try {
+      final lib = _open();
+      final fn = lib.lookupFunction<
+          ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>, ffi.Pointer<Utf8>),
+          ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>, ffi.Pointer<Utf8>)>(
           'pt_unload_model');
       final urlPtr = ollamaUrl.toNativeUtf8();
       final modelPtr = model.toNativeUtf8();
       try {
-        fn(urlPtr, modelPtr);
+        return _readAndFree(lib, fn(urlPtr, modelPtr));
       } finally {
         calloc.free(urlPtr);
         calloc.free(modelPtr);
       }
-    } catch (_) {}
+    } catch (_) {
+      return null;
+    }
   }
 
   /// Convert one scanned PDF to a rebuilt native-looking PDF via

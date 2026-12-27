@@ -44,6 +44,7 @@
 //! written or left behind.
 
 mod carryover;
+mod crash;
 mod fonts;
 mod cleanup;
 mod geometry;
@@ -325,14 +326,22 @@ fn convert_preset(
                 if stop.load(std::sync::atomic::Ordering::SeqCst) { break; }
                 let snap: serde_json::Value = serde_json::from_str(
                     &progress::snapshot_json()).unwrap_or_default();
+                let num = |k: &str| snap[k].as_f64()
+                    .map(|v| format!("{v:.0}"))
+                    .unwrap_or_else(|| "-".into());
                 progress::log_line(format!(
-                    "heartbeat t={}s stage={} page={}/{} frac={:.2} stage_ms={} since_change_ms={} stalled={} detail={}",
+                    "heartbeat t={}s stage={} page={}/{} frac={:.2} stage_ms={} since_change_ms={} stalled={} cpu={}% gpu={}% ram={}/{}MiB vram={}/{}MiB detail={}",
                     t0.elapsed().as_secs(),
                     snap["stage"].as_str().unwrap_or("?"),
                     snap["page"], snap["total"],
                     snap["fraction"].as_f64().unwrap_or(0.0),
                     snap["stage_ms"], snap["since_change_ms"],
-                    snap["stalled"], snap["detail"].as_str().unwrap_or("")));
+                    snap["stalled"],
+                    num("live_cpu_pct"), num("live_gpu_pct"),
+                    num("live_ram_used_mib"), num("live_ram_total_mib"),
+                    num("live_gpu_mem_used_mib"),
+                    num("live_gpu_mem_total_mib"),
+                    snap["detail"].as_str().unwrap_or("")));
             }
         })
     };
@@ -351,6 +360,9 @@ fn convert_preset(
             report.render_dpi as u32,
             report.output_text_chars
         ));
+        if let Ok(m) = std::fs::metadata(output) {
+            log.push(format!("export: output {} bytes", m.len()));
+        }
         if let Some(p) = &report.pipeline {
             log.push(format!(
                 "pipeline: wall {} ms | render {} ms | png {} ms | vision {} ms \
@@ -490,11 +502,22 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
         }
     };
     report.input_pages = sizes.len();
+    progress::log_line(format!(
+        "convert start: {} page(s), preset={}, model={model}, \
+         core={}, pdfium={}, render_dpi={}",
+        sizes.len(), preset.as_str(), crate::selftest::core_build(),
+        render::PDFIUM_BUILD, render::RENDER_DPI as u32));
 
     // Preflight 2: Ollama + vision model. No model, no conversion —
     // a text-only reflow would silently lose the layout, diagrams,
     // and every scanned page, so it is not offered as a fallback.
+    let check_t = Instant::now();
     let check = ollama_check(url, model);
+    progress::log_line(format!(
+        "ollama preflight: reachable={} model_present={} \
+         models={} elapsed_ms={}",
+        check.reachable, check.model_present, check.models.len(),
+        check_t.elapsed().as_millis()));
     report.ollama_reachable = check.reachable;
     report.ollama_model_present = check.model_present;
     if !check.reachable || !check.model_present {
@@ -675,9 +698,11 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
             let (retained, _, dropped, added, _) =
                 verify::text_diff(src, &page.layout.expected_text());
             if retained < 0.98 {
+                // Counts only: log lines never carry document
+                // words (the bundle is meant to be sendable).
                 verification.warnings.push(format!(
-                    "retained {:.0}% of source text layer; dropped e.g. {:?}",
-                    retained * 100.0, dropped.iter().take(8).collect::<Vec<_>>()));
+                    "retained {:.0}% of source text layer; {} dropped token(s)",
+                    retained * 100.0, dropped.len()));
             }
             // Added-vs-source is noisy (diagram-internal text etc.),
             // so only flag annotation-style additions.
@@ -686,7 +711,8 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
                 .collect();
             if !suspicious.is_empty() {
                 verification.warnings.push(format!(
-                    "possible added annotation not in source: {suspicious:?}"));
+                    "possible added annotation not in source: {} token(s)",
+                    suspicious.len()));
             }
         }
         let layout_text = page.layout.expected_text();
@@ -746,6 +772,29 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
             verification.overlaps.len(), verification.miscrops.len(),
             page.timings.render_ms, page.timings.vision_ms,
             page.timings.cleanup_ms, page.timings.verify_ms)];
+        {
+            // Layout decisions as counts: blocks by kind,
+            // table shape, crops claimed. No text.
+            let kinds: Vec<String> = blocks.iter()
+                .map(|(k, n)| format!("{k}={n}")).collect();
+            let (mut tables, mut rows, mut cols) = (0usize, 0usize, 0usize);
+            for b in &page.layout.blocks {
+                if !b.rows.is_empty() {
+                    tables += 1;
+                    rows += b.rows.len();
+                    cols = cols.max(b.rows.iter().map(|r| r.len())
+                        .max().unwrap_or(0));
+                }
+            }
+            let crops = page.crops.iter().filter(|c| c.is_some()).count();
+            detail_log.push(format!(
+                "layout: {} obscured={} layout_chars={} output_chars={} \
+                 tables={tables} table_rows={rows} table_max_cols={cols} \
+                 crops={crops} page_pt={:.0}x{:.0}",
+                kinds.join(" "), page.layout.obscured_count(),
+                layout_chars, output_chars,
+                page.width_pt, page.height_pt));
+        }
         if let Some(why) = verification.needs_retry() {
             detail_log.push(format!("retry decision: auto-retry ({why})"));
         } else {
@@ -926,7 +975,27 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
 /// Version string, e.g. "0.1.0". Free with `pt_free_string`.
 #[no_mangle]
 pub extern "C" fn pt_version() -> *mut c_char {
+    crash::install_hook();
     to_c_string(format!("{VERSION}+{}", option_env!("PT_BUILD").unwrap_or("dev")))
+}
+
+/// Diagnostics context from the UI: resolved Downloads
+/// folder (crash logs land there), diagnostics log path
+/// (tail joins the self-test zip), app version. Installs
+/// the panic hook. NULL/empty leaves a field unchanged.
+#[no_mangle]
+pub extern "C" fn pt_set_diag_context(
+    downloads: *const c_char,
+    diag_log: *const c_char,
+    app_version: *const c_char,
+) {
+    let _ = std::panic::catch_unwind(|| {
+        crash::set_context(
+            cstr_to_string(downloads).map(PathBuf::from),
+            cstr_to_string(diag_log).map(PathBuf::from),
+            &cstr_to_string(app_version).unwrap_or_default(),
+        );
+    });
 }
 
 /// Free any string returned by this library. NULL is a no-op.
@@ -960,12 +1029,19 @@ pub extern "C" fn pt_cancel() { progress::request_cancel(); }
 /// its VRAM frees when the app closes instead of sitting
 /// resident. Best-effort, short timeout, never panics.
 #[no_mangle]
-pub extern "C" fn pt_unload_model(url: *const c_char, model: *const c_char) {
-    let _ = std::panic::catch_unwind(|| {
+pub extern "C" fn pt_unload_model(url: *const c_char, model: *const c_char)
+    -> *mut c_char {
+    // Outcome string ("ok http=200 elapsed_ms=N" / failure)
+    // so app close logs whether the unload landed. Free
+    // with pt_free_string.
+    let result = std::panic::catch_unwind(|| {
         let url = norm_url(cstr_to_string(url));
         let model = norm_model(cstr_to_string(model));
-        vision::unload_model_at(&url, &model, false);
+        vision::unload_model_at(&url, &model, false)
     });
+    to_c_string(result.unwrap_or_else(|_| {
+        "failed: internal panic in pt_unload_model".to_string()
+    }))
 }
 
 /// Live conversion progress JSON (stage/page/fraction/elapsed/

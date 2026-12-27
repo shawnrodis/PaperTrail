@@ -6,11 +6,18 @@
 // roughly the newest half is kept. Settings has an on/off toggle
 // (default on) plus Copy log / Open log buttons.
 //
-// What gets logged: startup (version, OS), update check/install
-// results, conversion results and errors (file basenames only),
-// and Ollama check success/failure and the model name. Never file
-// contents, never document text or prompts, never keys or
-// credentials.
+// What gets logged: startup (version, OS, environment), update
+// check/install results, conversion results and errors (file
+// basenames only), Ollama check success/failure and the model
+// name, lifecycle/display changes, and crash-log notices.
+// Absolute paths are redacted to <path> on the way in. Never
+// file contents, never document text or prompts, never keys
+// or credentials.
+//
+// Crashes (Flutter errors and Rust core panics) also write a
+// timestamped PaperTrail-crash-<timestamp>.log to the real
+// Downloads folder — see CrashLogWriter below and crash.rs in
+// the core. Same rules: counts/metrics only, paths redacted.
 //
 // Logging must never break conversion (or anything else): every
 // operation here swallows its own errors, lines are buffered in
@@ -55,6 +62,93 @@ String formatLogLine(DateTime when, String message) {
   return '${when.toIso8601String()} $flat';
 }
 
+/// Redact absolute local paths from a log line: Windows drive
+/// and UNC paths, unix home/system paths become <path> (the
+/// file basename is kept when the last segment looks like a
+/// file name). URLs are untouched. Pure, unit-testable.
+String redactLogPaths(String message) {
+  String keepBase(String path) {
+    final seg = path.split(RegExp(r'[\\/]')).last;
+    final clean = seg.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '');
+    return clean.contains('.') && clean.length > 1
+        ? '<path>/$clean'
+        : '<path>';
+  }
+
+  var out = message.replaceAllMapped(
+    RegExp(r'''(^|[\s"'(=])([A-Za-z]:[\\/][^\s"']*)'''),
+    (m) => '${m.group(1)}${keepBase(m.group(2)!)}',
+  );
+  out = out.replaceAllMapped(
+    RegExp(r'''(^|[\s"'(=])(\\\\[^\s"']+)'''),
+    (m) => '${m.group(1)}${keepBase(m.group(2)!)}',
+  );
+  out = out.replaceAllMapped(
+    RegExp(
+        r'''(^|[\s"'(=])(/(?:home|Users|var/folders|tmp|opt/homebrew)/[^\s"']*)'''),
+    (m) => '${m.group(1)}${keepBase(m.group(2)!)}',
+  );
+  return out;
+}
+
+/// Last [maxLines] lines of [text], capped at [maxBytes]
+/// characters from the end. Pure, unit-testable.
+String logTail(String text, {int maxLines = 200, int maxBytes = 32768}) {
+  var t = text;
+  if (t.length > maxBytes) {
+    t = t.substring(t.length - maxBytes);
+    final nl = t.indexOf('\n');
+    if (nl >= 0) t = t.substring(nl + 1);
+  }
+  final lines = t.split('\n');
+  if (lines.length > maxLines) {
+    return lines.sublist(lines.length - maxLines).join('\n');
+  }
+  return t;
+}
+
+/// Local timestamp for crash filenames: 20261227-013845.
+String crashStamp(DateTime when) {
+  String two(int v) => v.toString().padLeft(2, '0');
+  return '${when.year}${two(when.month)}${two(when.day)}-'
+      '${two(when.hour)}${two(when.minute)}${two(when.second)}';
+}
+
+/// Writes crash logs to Downloads: one file per distinct
+/// crash, never overwriting an existing file, capped per
+/// process so an error loop cannot flood the folder.
+class CrashLogWriter {
+  CrashLogWriter(this.dir);
+  final Directory dir;
+  static const int maxFiles = 10;
+  final Set<String> _seen = {};
+  int _written = 0;
+
+  /// Write [content] unless this crash (by [key]) was already
+  /// written or the cap is hit. Returns the file basename.
+  /// Never throws.
+  String? write(String key, String content, {DateTime? when}) {
+    try {
+      if (_written >= maxFiles || !_seen.add(key)) return null;
+      dir.createSync(recursive: true);
+      final stamp = crashStamp(when ?? DateTime.now());
+      for (var n = 1; n <= 100; n++) {
+        final name = n == 1
+            ? 'PaperTrail-crash-$stamp-$pid.log'
+            : 'PaperTrail-crash-$stamp-$pid-$n.log';
+        final file = File('${dir.path}${Platform.pathSeparator}$name');
+        if (file.existsSync()) continue;
+        file.writeAsStringSync(content, flush: true);
+        _written++;
+        return name;
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
 class DiagnosticsLog {
   bool enabled = true;
   File? _file;
@@ -78,6 +172,10 @@ class DiagnosticsLog {
       if (!enabled) {
         _buffer.clear();
         _bufferedBytes = 0;
+      } else {
+        // Lines logged before init (early startup errors)
+        // were buffered; land them now.
+        flush();
       }
     } catch (_) {}
   }
@@ -104,8 +202,15 @@ class DiagnosticsLog {
   /// buffer crosses the batch threshold.
   void log(String message) {
     try {
-      if (!enabled || _file == null) return;
-      final line = formatLogLine(DateTime.now(), message);
+      if (!enabled) return;
+      final line =
+          formatLogLine(DateTime.now(), redactLogPaths(message));
+      if (_file == null) {
+        // Pre-init: keep a bounded buffer so early startup
+        // errors are not lost; init() flushes or drops it.
+        if (_buffer.length < 64) _buffer.add(line);
+        return;
+      }
       _buffer.add(line);
       _bufferedBytes += line.length + 1;
       if (_buffer.length >= _flushLineThreshold ||
@@ -149,6 +254,9 @@ class DiagnosticsLog {
       _bufferedBytes = 0;
     }
   }
+
+  /// Recent log tail for crash reports. Never throws.
+  String tail({int maxLines = 200}) => logTail(readAll(), maxLines: maxLines);
 
   /// Whole current log (buffer flushed first), for Copy log.
   /// Returns '' when there is nothing yet. Never throws.

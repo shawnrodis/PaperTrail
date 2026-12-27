@@ -208,6 +208,19 @@ of redoing finished pages; the checkpoint is removed after a
 verified conversion. Progress ETA is based on measured per-page
 vision time, not guessed.
 
+**Diagnostics.** A small rotating log (on by default, Settings
+> Diagnostics, Copy log / Open log) records startup and
+environment, update lifecycle, Ollama checks, per-page pipeline
+timings and layout/coverage measurements, recovery decisions,
+lifecycle/display changes, and errors — counts and metrics
+only, file basenames only, paths redacted, never document text.
+Crashes (UI errors and core panics) additionally write a
+timestamped `PaperTrail-crash-<timestamp>.log` to your real
+Downloads folder (never overwriting), with version/core build
+stamp, error, backtrace/stack, pipeline state, and the recent
+log tail. The self-test zip includes the diagnostics log tail
+alongside its own log.
+
 **Batch queue.** Drop several PDFs (or Add to batch) and run
 them sequentially — one conversion at a time, since the GPU
 vision queue is the bottleneck. Queue state is persisted after

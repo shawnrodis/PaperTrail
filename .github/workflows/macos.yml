@@ -60,6 +60,8 @@ jobs:
           flutter analyze --no-fatal-infos --no-fatal-warnings
           flutter test
       - name: Build universal Rust core dylib
+        env:
+          PT_BUILD: ${{ github.sha }}
         run: |
           cargo build --release --manifest-path rust/Cargo.toml --target aarch64-apple-darwin
           cargo build --release --manifest-path rust/Cargo.toml --target x86_64-apple-darwin

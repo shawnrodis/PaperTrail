@@ -502,7 +502,13 @@ pub fn redact_log(text: &str) -> String {
                 .map(|e| i + e).unwrap_or(l.len());
             l.replace_range(i..end, "<path>");
         }
-        for marker in ["/home/", "/Users/"] {
+        loop {
+            let Some(i) = l.find("\\\\") else { break };
+            let end = l[i..].find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+                .map(|e| i + e).unwrap_or(l.len());
+            l.replace_range(i..end, "<path>");
+        }
+        for marker in ["/home/", "/Users/", "/var/folders/", "/tmp/", "/opt/homebrew/"] {
             while let Some(i) = l.find(marker) {
                 let end = l[i..].find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
                     .map(|e| i + e).unwrap_or(l.len());
@@ -744,6 +750,12 @@ where F: Fn(&str, &str) -> (bool, Option<String>, Vec<String>) {
     let mut total = card_json.len() + log_bytes.len();
     entries.push(("measurements.json".into(), card_json));
     entries.push(("selftest.log".into(), log_bytes));
+    // Diagnostics log tail (startup/update/Ollama/lifecycle
+    // lines the core log never sees), redacted, capped.
+    if let Some(diag) = crate::crash::diag_log_tail(64 * 1024) {
+        total += diag.len();
+        entries.push(("diagnostics.log".into(), diag));
+    }
     // Everything inside the one zip: failing categories
     // first (cap priority), then the rest.
     let mut ordered: Vec<&CategoryResult> = card.categories.iter()

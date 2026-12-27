@@ -99,6 +99,20 @@ pub fn log_line(line: String) { with(|s| {
     s.heartbeat.push(format!("[{:?}] {line}", std::thread::current().id()));
     if s.heartbeat.len() > 4000 { s.heartbeat.drain(..1000); } }); }
 pub fn drain_heartbeat() -> Vec<String> { with(|s| std::mem::take(&mut s.heartbeat)) }
+/// Non-draining tail of the core log, for crash reports.
+pub fn heartbeat_tail(n: usize) -> Vec<String> {
+    with(|s| s.heartbeat[s.heartbeat.len().saturating_sub(n)..].to_vec())
+}
+/// Pipeline state as counts only (no detail text, no live
+/// sampling), safe to read from the panic hook.
+pub fn state_counts() -> String {
+    with(|s| format!(
+        "active={} stage={} page={}/{} rendered={} vision_done={} \
+         cleanup_done={} selftest={}/{} current={}",
+        s.active, s.stage, s.page, s.total, s.rendered,
+        s.vision_done, s.cleanup_done, s.st_done, s.st_total,
+        s.st_current))
+}
 pub fn detail(d: &str) { with(|s| { s.detail = d.into(); tick(s); }); }
 
 pub fn start(total: usize) {

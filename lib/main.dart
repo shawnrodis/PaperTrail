@@ -36,8 +36,11 @@
 //    (Windows), PaperTrail-vX.Y.Z.dmg (macOS).
 //  - Diagnostics: rotating log in the app-support folder
 //    (Settings > Diagnostics, on by default, Copy log / Open log)
-//    covering startup, updates, conversions, and Ollama checks —
-//    basenames only, never file contents.
+//    covering startup, updates, conversions, Ollama checks,
+//    lifecycle/display changes — basenames only, paths redacted,
+//    never file contents. Crashes (Flutter errors, Rust core
+//    panics) write PaperTrail-crash-<timestamp>.log to the real
+//    Downloads folder, never overwriting.
 //  - Capture all (Settings > Screenshots): the full scrolling
 //    content of each tab as one tall PNG per tab, saved straight
 //    to Downloads, no share sheet.
@@ -134,8 +137,9 @@ Future<Settings> loadSettings() async {
       final j = jsonDecode(await f.readAsString()) as Map<String, dynamic>;
       return Settings.fromJson(j);
     }
-  } catch (_) {
+  } catch (e) {
     // A missing or corrupt settings file means defaults, no crash.
+    diag.log('settings load failed, using defaults: $e');
   }
   return Settings();
 }
@@ -144,7 +148,10 @@ Future<void> saveSettings(Settings s) async {
   try {
     final f = await _settingsFile();
     await f.writeAsString(jsonEncode(s.toJson()));
-  } catch (_) {}
+  } catch (e) {
+    diag.log('settings save failed: $e');
+    diag.flush();
+  }
 }
 
 // -------------------------------------------------------- diagnostics
@@ -171,7 +178,92 @@ Future<void> _initDiagnostics(Settings s) async {
   try {
     diag.init(await _diagnosticsFile(),
         loggingEnabled: s.diagnosticsLogging);
+    // Core panic hook + crash-log destination + self-test zip
+    // diagnostics tail. Downloads is the resolved Known
+    // Folder (may be redirected, e.g. D:\Downloads).
+    RustBridge.setDiagContext(downloadsDir().path, diag.path, appVersion);
   } catch (_) {}
+}
+
+/// The real Downloads folder. On Windows it is often
+/// redirected (OneDrive, another drive), so USERPROFILE\Downloads
+/// can be the wrong place entirely; the shell records the
+/// actual path under User Shell Folders by its folder GUID.
+/// macOS: ~/Downloads.
+Directory downloadsDir() {
+  if (Platform.isWindows) {
+    try {
+      final r = Process.runSync('reg', [
+        'query',
+        r'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders',
+        '/v',
+        '{374DE290-123F-4565-9164-39C4925E467B}',
+      ]);
+      if (r.exitCode == 0) {
+        final m = RegExp(r'REG_(?:EXPAND_)?SZ\s+(.+)$', multiLine: true)
+            .firstMatch(r.stdout.toString());
+        var path = m?.group(1)?.trim() ?? '';
+        path = path.replaceAllMapped(RegExp(r'%([^%]+)%'), (mm) {
+          return Platform.environment[mm.group(1)] ?? mm.group(0)!;
+        });
+        if (path.isNotEmpty) return Directory(path);
+      }
+    } catch (_) {
+      // Fall through to the profile default below.
+    }
+  }
+  final home =
+      Platform.environment[Platform.isWindows ? 'USERPROFILE' : 'HOME'];
+  if (home != null && home.isNotEmpty) {
+    return Directory(p.join(home, 'Downloads'));
+  }
+  return Directory(p.join(Directory.systemTemp.path, 'PaperTrail-downloads'));
+}
+
+// ------------------------------------------------------------ crash logs
+//
+// Flutter-side crashes write the same kind of file the Rust
+// panic hook writes: PaperTrail-crash-<timestamp>.log in the
+// real Downloads folder, never overwriting, one per distinct
+// crash (capped). Contents: version/core stamp, error, stack,
+// pipeline state counts, recent diagnostics tail. Paths
+// redacted, no document content.
+
+CrashLogWriter? _crashWriter;
+
+void _writeCrashLog(String source, Object error, StackTrace? stack) {
+  try {
+    _crashWriter ??= CrashLogWriter(downloadsDir());
+    final prog = RustBridge.progress();
+    String count(String k) => '${prog?[k] ?? '-'}';
+    final stackText = (stack?.toString() ?? '')
+        .split('\n')
+        .take(80)
+        .join('\n');
+    final content = redactLogPaths('''
+PaperTrail crash log (Flutter $source error)
+time: ${DateTime.now().toIso8601String()}
+app_version: $appVersion
+core_build: ${RustBridge.tryVersion() ?? 'not loaded'}
+os: ${Platform.operatingSystem} ${Platform.operatingSystemVersion}
+error: $error
+pipeline_state: active=${count('active')} stage=${count('stage')} page=${count('page')}/${count('total')} rendered=${count('rendered')} vision_done=${count('vision_done')} pages_done=${count('pages_done')} selftest=${count('selftest_done')}/${count('selftest_total')}
+
+stack:
+$stackText
+
+recent diagnostics log tail (counts/metrics only):
+${diag.tail()}
+''');
+    final name = _crashWriter!.write(
+        '$source|$error', content);
+    if (name != null) {
+      diag.log('crash log written to Downloads: $name ($source error)');
+      diag.flush();
+    }
+  } catch (_) {
+    // Crash reporting must never crash the app itself.
+  }
 }
 
 // ------------------------------------------------------- update state
@@ -337,8 +429,18 @@ Future<void> saveUpdateState(UpdateState state) async {
 // ---------------------------------------------------------------------- UI
 
 void main() {
-  WidgetsFlutterBinding.ensureInitialized();
-  runApp(const PaperTrailApp());
+  runZonedGuarded(() {
+    WidgetsFlutterBinding.ensureInitialized();
+    FlutterError.onError = (details) {
+      _writeCrashLog('flutter', details.exception, details.stack);
+      FlutterError.presentError(details);
+    };
+    ui.PlatformDispatcher.instance.onError = (error, stack) {
+      _writeCrashLog('platform', error, stack);
+      return true; // handled: crash log written, app stays up
+    };
+    runApp(const PaperTrailApp());
+  }, (error, stack) => _writeCrashLog('zone', error, stack));
 }
 
 ThemeData _blueCardTheme() {
@@ -505,11 +607,24 @@ class _HomePageState extends State<HomePage>
   Timer? _progressTimer;
 
   DateTime? _lastHeartbeatLog;
+  DateTime? _lastPollAt;
   String? _lastStageLogged;
   String? _lastProgressSignature;
   void _startProgressPolling() {
+    _lastPollAt = null;
     _progressTimer?.cancel();
     _progressTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
+      final pollNow = DateTime.now();
+      if (_lastPollAt != null &&
+          pollNow.difference(_lastPollAt!).inSeconds >= 20) {
+        // The 500ms poll stopped for a while: system sleep,
+        // hibernate, or a wedged UI thread. Name it so a
+        // stalled-looking conversion explains itself.
+        diag.log('poll gap ${pollNow.difference(_lastPollAt!).inSeconds}s '
+            '(possible sleep/wake or UI stall)');
+        diag.flush();
+      }
+      _lastPollAt = pollNow;
       final prog = RustBridge.progress();
       if (mounted && prog != null) {
         // Skip the whole-window rebuild when nothing the panel
@@ -533,10 +648,16 @@ class _HomePageState extends State<HomePage>
             now.difference(_lastHeartbeatLog!).inSeconds >= 5) {
           _lastStageLogged = stage;
           _lastHeartbeatLog = now;
+          String live(String k) =>
+              (prog[k] as num?)?.round().toString() ?? '-';
           diag.log('heartbeat stage=$stage page=${prog['page']}/${prog['total']} '
               'frac=${prog['fraction']} elapsed_ms=${prog['elapsed_ms']} '
               'stage_ms=${prog['stage_ms']} since_change_ms=${prog['since_change_ms']} '
-              'stalled=${prog['stalled']} detail=${prog['detail']}'
+              'stalled=${prog['stalled']} cpu=${live('live_cpu_pct')}% '
+              'gpu=${live('live_gpu_pct')}% '
+              'ram=${live('live_ram_used_mib')}/${live('live_ram_total_mib')}MiB '
+              'vram=${live('live_gpu_mem_used_mib')}/${live('live_gpu_mem_total_mib')}MiB '
+              'detail=${prog['detail']}'
               '${(prog['selftest_total'] as num? ?? 0) > 0 ? ' selftest=${prog['selftest_done']}/${prog['selftest_total']} current=${prog['selftest_current']} selftest_elapsed_ms=${prog['selftest_elapsed_ms']} selftest_eta_ms=${prog['selftest_eta_ms']}' : ''}');
           diag.flush();
         }
@@ -749,12 +870,54 @@ class _HomePageState extends State<HomePage>
   void _unloadModel() {
     if (_modelUnloaded) return;
     _modelUnloaded = true;
-    RustBridge.unloadModel(settings.ollamaUrl, settings.model);
+    final outcome =
+        RustBridge.unloadModel(settings.ollamaUrl, settings.model);
+    diag.log('model unload on close (${settings.model}): '
+        '${outcome ?? 'core not callable'}');
+    diag.flush();
   }
 
+  DateTime? _lifecycleAwaySince;
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Wake/sleep and focus changes show up here; log them so
+    // a conversion spanning a sleep explains its timeline.
+    if (state == AppLifecycleState.resumed &&
+        _lifecycleAwaySince != null) {
+      diag.log('lifecycle resumed after '
+          '${DateTime.now().difference(_lifecycleAwaySince!).inSeconds}s away');
+      _lifecycleAwaySince = null;
+    } else {
+      diag.log('lifecycle ${state.name}');
+      if (state != AppLifecycleState.resumed) {
+        _lifecycleAwaySince ??= DateTime.now();
+      }
+    }
+    diag.flush();
     if (state == AppLifecycleState.detached) _unloadModel();
+  }
+
+  String? _lastMetricsLogged;
+  Timer? _metricsTimer;
+  @override
+  void didChangeMetrics() {
+    // Display size / DPI changes (monitor move, scaling),
+    // debounced so a window drag logs one line, not fifty.
+    _metricsTimer?.cancel();
+    _metricsTimer = Timer(const Duration(seconds: 1), () {
+      try {
+        final view =
+            WidgetsBinding.instance.platformDispatcher.views.first;
+        final sig = '${view.physicalSize.width.round()}x'
+            '${view.physicalSize.height.round()} '
+            'dpr=${view.devicePixelRatio.toStringAsFixed(2)}';
+        if (sig != _lastMetricsLogged) {
+          _lastMetricsLogged = sig;
+          diag.log('display metrics $sig');
+          diag.flush();
+        }
+      } catch (_) {}
+    });
   }
 
   @override
@@ -767,8 +930,18 @@ class _HomePageState extends State<HomePage>
       await _initDiagnostics(s);
       diag.log('startup v$appVersion on ${Platform.operatingSystem} '
           '${Platform.operatingSystemVersion}, '
-          'rust core ${coreVersion ?? 'not loaded'}');
+          'rust core ${coreVersion ?? 'not loaded'}, '
+          'processors=${Platform.numberOfProcessors}, '
+          'locale=${Platform.localeName}, '
+          'tz=${DateTime.now().timeZoneName} '
+          'utc_offset_min=${DateTime.now().timeZoneOffset.inMinutes}, '
+          'model=${s.model}, preset=${s.preset}, '
+          'ollama=${Uri.tryParse(s.ollamaUrl)?.authority ?? 'custom'}, '
+          'diagnostics=${s.diagnosticsLogging ? 'on' : 'off'}');
       diag.flush();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) didChangeMetrics();
+      });
       if (!mounted) return;
       setState(() {
         settings = s;
@@ -835,6 +1008,14 @@ class _HomePageState extends State<HomePage>
   }
 
   // ---------------------------------------------------------- convert
+
+  static int _fileSize(String path) {
+    try {
+      return File(path).lengthSync();
+    } catch (_) {
+      return -1;
+    }
+  }
 
   void _appendLog(String line) => _appendLogLines([line]);
 
@@ -967,7 +1148,9 @@ class _HomePageState extends State<HomePage>
     _appendLog('Converting ${p.basename(input)} '
         '(model ${settings.model} at ${settings.ollamaUrl})…');
     diag.log('convert start: ${p.basename(input)} -> '
-        '${p.basename(output)}, model ${settings.model}');
+        '${p.basename(output)}, model ${settings.model}, '
+        'preset ${settings.preset}, '
+        'input_bytes=${_fileSize(input)}');
     diag.flush();
     try {
       final result = await RustBridge.convert(
@@ -999,7 +1182,8 @@ class _HomePageState extends State<HomePage>
         _appendLog('Done: ${p.basename(output)}'
             '${pages is num ? ' ($pages page(s))' : ''}');
         diag.log('convert ok: ${p.basename(output)}'
-            '${pages is num ? ', $pages page(s)' : ''}');
+            '${pages is num ? ', $pages page(s)' : ''}, '
+            'output_bytes=${_fileSize(output)}');
         await _loadReviewPage();
       } else {
         final error = (result['error'] as String?) ?? 'unknown error';
@@ -1098,11 +1282,27 @@ class _HomePageState extends State<HomePage>
         ollamaStatus = 'Checking…';
       });
     }
+    final checkSw = Stopwatch()..start();
     final models = await _fetchOllamaModels();
     final installed = await _detectOllamaInstalled();
+    String? ollamaVersion;
+    if (models != null) {
+      try {
+        final resp = await http
+            .get(Uri.parse('$_ollamaBase/api/version'))
+            .timeout(const Duration(seconds: 3));
+        if (resp.statusCode == 200) {
+          ollamaVersion =
+              (jsonDecode(resp.body) as Map<String, dynamic>)['version']
+                  ?.toString();
+        }
+      } catch (_) {}
+    }
     diag.log('ollama check: running=${models != null}, '
-        'installed=${installed ?? 'not found'}, '
+        'version=${ollamaVersion ?? '-'}, '
+        'installed=${installed == null ? 'not found' : p.basename(installed)}, '
         'models=${models?.length ?? 0}, '
+        'elapsed_ms=${checkSw.elapsedMilliseconds}, '
         'configured model ${settings.model} '
         '${models != null && models.any((n) => n == settings.model || n.startsWith('${settings.model}:')) ? 'present' : 'missing'}');
     diag.flush();
@@ -2599,41 +2799,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
   // sheet, no viewport extras. Stable filenames, overwritten each
   // run.
 
-  Directory _screenshotDir() {
-    if (Platform.isWindows) {
-      // Resolve the real Downloads known folder: it is often
-      // redirected (OneDrive, another drive), so USERPROFILE\Downloads
-      // can be the wrong place entirely. The shell records the
-      // actual path under User Shell Folders by its folder GUID.
-      try {
-        final r = Process.runSync('reg', [
-          'query',
-          r'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders',
-          '/v',
-          '{374DE290-123F-4565-9164-39C4925E467B}',
-        ]);
-        if (r.exitCode == 0) {
-          final m = RegExp(r'REG_(?:EXPAND_)?SZ\s+(.+)$', multiLine: true)
-              .firstMatch(r.stdout.toString());
-          var path = m?.group(1)?.trim() ?? '';
-          // Expand %VAR% references (REG_EXPAND_SZ values).
-          path = path.replaceAllMapped(RegExp(r'%([^%]+)%'), (mm) {
-            return Platform.environment[mm.group(1)] ?? mm.group(0)!;
-          });
-          if (path.isNotEmpty) return Directory(path);
-        }
-      } catch (_) {
-        // Fall through to the profile default below.
-      }
-    }
-    final home =
-        Platform.environment[Platform.isWindows ? 'USERPROFILE' : 'HOME'];
-    if (home != null && home.isNotEmpty) {
-      return Directory(p.join(home, 'Downloads'));
-    }
-    return Directory(
-        p.join(Directory.systemTemp.path, 'PaperTrail-screenshots'));
-  }
+  Directory _screenshotDir() => downloadsDir();
 
   Future<void> _openScreenshotFolder() async {
     final dir = _screenshotDir();
@@ -2734,7 +2900,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
             .writeAsBytes(data.buffer.asUint8List());
         saved++;
       }
-      diag.log('capture all: saved $saved tab screenshot(s) to ${dir.path}');
+      diag.log('capture all: saved $saved tab screenshot(s) to Downloads');
       diag.flush();
       if (mounted) {
         setState(
@@ -3139,13 +3305,19 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
       });
       if (src['ok'] != true) {
         _appendLog('Review render (source): ${src['error']}');
+        diag.log('review render source failed page=${reviewPage + 1}: '
+            '${src['error']}');
       }
       if (out['ok'] != true && output.isNotEmpty) {
         _appendLog('Review render (output): ${out['error']}');
+        diag.log('review render output failed page=${reviewPage + 1}: '
+            '${out['error']}');
       }
     } catch (e) {
       _appendLog('Review render failed: $e');
+      diag.log('review render failed page=${reviewPage + 1}: $e');
     }
+    diag.flush();
     if (mounted) setState(() => reviewLoading = false);
   }
 
@@ -3234,7 +3406,13 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
       final log = result['log'];
       if (log is List) {
         _appendLogLines([for (final line in log) line.toString()]);
+        for (final line in log) {
+          diag.log('core retry: $line');
+        }
       }
+      diag.log('retry page ${reviewPage + 1}: ok=${result['ok']}'
+          '${result['ok'] == true ? '' : ' error=${result['error']}'}');
+      diag.flush();
       if (result['ok'] == true) {
         _appendLog('Page ${reviewPage + 1} re-run done'
             '${result['version_path'] != null ? ' (prior version kept for undo)' : ''}.');
@@ -3244,6 +3422,8 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
       }
     } catch (e) {
       _appendLog('Retry failed: $e');
+      diag.log('retry page ${reviewPage + 1} failed: $e');
+      diag.flush();
     }
     _stopProgressPolling();
     if (mounted) setState(() => converting = false);
@@ -3262,10 +3442,13 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
         await _loadReviewPage();
       } else {
         _appendLog('Undo: ${result['error']}');
+        diag.log('undo page ${reviewPage + 1} failed: ${result['error']}');
       }
     } catch (e) {
       _appendLog('Undo failed: $e');
+      diag.log('undo page ${reviewPage + 1} failed: $e');
     }
+    diag.flush();
   }
 
   Future<void> _exportBundle() async {
@@ -3292,12 +3475,17 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
       if (result['ok'] == true) {
         _appendLog('Training bundle saved: ${p.basename(zipPath)} '
             '(${result['flags']} flag(s), paths redacted).');
+        diag.log('training bundle exported: ${p.basename(zipPath)} '
+            'flags=${result['flags']} bytes=${_fileSize(zipPath)}');
       } else {
         _appendLog('Bundle export failed: ${result['error']}');
+        diag.log('training bundle export failed: ${result['error']}');
       }
     } catch (e) {
       _appendLog('Bundle export failed: $e');
+      diag.log('training bundle export failed: $e');
     }
+    diag.flush();
   }
 
   Future<void> _runBenchmark() async {
@@ -3328,6 +3516,10 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
           }
         }
       }
+      diag.log('benchmark ${p.basename(manifest)}: '
+          'pairs=${pairs is List ? pairs.length : 0} '
+          'error=${result['error']}');
+      diag.flush();
       if (result['error'] != null) {
         _appendLog('Benchmark: ${result['error']}');
       } else {
@@ -3336,6 +3528,8 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
       }
     } catch (e) {
       _appendLog('Benchmark failed: $e');
+      diag.log('benchmark failed: $e');
+      diag.flush();
     }
   }
 
@@ -3463,6 +3657,10 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
             item['pages'] = result['pages'];
           });
         }
+        diag.log('batch item ${p.basename(item['input'].toString())}: '
+            'ok=$ok pages=${result['pages']}'
+            '${ok ? '' : ' error=${result['error']}'}');
+        diag.flush();
         if (ok) {
           done++;
         } else {
@@ -3472,6 +3670,9 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
         }
       } catch (e) {
         failed++;
+        diag.log('batch item ${p.basename(item['input'].toString())} '
+            'failed: $e');
+        diag.flush();
         if (mounted) {
           setState(() {
             item['status'] = 'failed';
@@ -4156,7 +4357,11 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
       diag.log('self-test suite end: mode=$mode seed=$seed '
           'partial=${card['partial']} '
           'stop_requested=$_selfTestStopRequested '
-          'elapsed_ms=${card['elapsed_ms']} error=${card['error']}');
+          'elapsed_ms=${card['elapsed_ms']} error=${card['error']} '
+          'core=${card['core_build']} model=${card['model']} '
+          'export_zip=Downloads/papertrail-selftest.zip '
+          'export_bytes=${card['export_bytes']} '
+          'export_omitted=${(card['export_omitted'] as List?)?.length ?? 0}');
       diag.flush();
       if (mounted) {
         setState(() {
@@ -4345,7 +4550,8 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
               'Keeps a small rotating log (startup, updates, '
               'conversions, Ollama setup — file names only, never '
               'file contents) so problems can be diagnosed after '
-              'the fact.'),
+              'the fact. Crashes write a PaperTrail-crash log to '
+              'your Downloads folder.'),
           value: settings.diagnosticsLogging,
           onChanged: (v) {
             setState(() => settings.diagnosticsLogging = v);

@@ -72,22 +72,38 @@ pub fn strip_timeout(remaining: Duration) -> Option<Duration> {
 /// and after cancel/CUDA faults. `settle` waits for the
 /// runner to release VRAM before a retry reloads it; app
 /// close does not wait.
-pub fn unload_model_at(url: &str, model: &str, settle: bool) {
-    let Ok(client) = reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(10))
-        .build() else { return };
-    let body = serde_json::json!({"model": model, "keep_alive": 0});
-    let _ = client
-        .post(format!("{}/api/generate",
-                      url.trim_end_matches('/')))
-        .json(&body)
-        .send();
+/// Returns a one-line outcome ("ok http=200 elapsed_ms=N"
+/// or the failure) so app close can log whether VRAM
+/// unload actually landed instead of assuming it did.
+pub fn unload_model_at(url: &str, model: &str, settle: bool) -> String {
+    let t = std::time::Instant::now();
+    let outcome = (|| -> String {
+        let client = match reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(10))
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => return format!("failed: http client: {e}"),
+        };
+        let body = serde_json::json!({"model": model, "keep_alive": 0});
+        match client
+            .post(format!("{}/api/generate",
+                          url.trim_end_matches('/')))
+            .json(&body)
+            .send()
+        {
+            Ok(resp) => format!("ok http={}", resp.status().as_u16()),
+            Err(e) => format!("failed: {e}"),
+        }
+    })();
+    let outcome = format!("{outcome} elapsed_ms={}", t.elapsed().as_millis());
     crate::progress::log_line(format!(
-        "vision: unload requested for {model} (keep_alive 0)"));
+        "vision: unload requested for {model} (keep_alive 0): {outcome}"));
     if settle {
         std::thread::sleep(Duration::from_secs(2));
     }
+    outcome
 }
 
 pub struct VisionClient {
@@ -756,14 +772,30 @@ fn recovery_merge_keep(cur: &crate::repair::PageDefects,
     // form, sideways in bundle 7249c106) only churned the
     // layout; the warranty merge kept at score +1.5 added
     // duplicate column tails.
+    recovery_merge_reason(cur, after).is_none()
+}
+
+/// Why a recovery merge was rejected (first failing guard),
+/// or None when kept — logged with each merge decision so
+/// a rejected region explains itself in the bundle.
+fn recovery_merge_reason(cur: &crate::repair::PageDefects,
+                         after: &crate::repair::PageDefects)
+    -> Option<&'static str> {
     let gain = after.native_chars >= cur.native_chars + 8
         || after.coverage_area <= cur.coverage_area - 0.01
         || after.unclaimed_ink_frac <= cur.unclaimed_ink_frac - 0.02;
-    gain
-        && after.score() <= cur.score() + 0.5
-        && after.native_chars + 10 >= cur.native_chars
-        && after.overlap_pairs <= cur.overlap_pairs + 2
-        && after.duplicate_char_frac <= cur.duplicate_char_frac + 0.02
+    if !gain { return Some("no-gain"); }
+    if after.score() > cur.score() + 0.5 { return Some("score-worse"); }
+    if after.native_chars + 10 < cur.native_chars {
+        return Some("chars-lost");
+    }
+    if after.overlap_pairs > cur.overlap_pairs + 2 {
+        return Some("overlaps-grew");
+    }
+    if after.duplicate_char_frac > cur.duplicate_char_frac + 0.02 {
+        return Some("duplicates-grew");
+    }
+    None
 }
 
 fn accept_region_merges(page: u32, base: PageLayout,
@@ -786,13 +818,18 @@ fn accept_region_merges(page: u32, base: PageLayout,
         crate::repair::repair_layout_page(&mut candidate, page_h_pt);
         let after = crate::repair::assess_page(
             &candidate, image, page_w_pt, page_h_pt);
-        let keep = recovery_merge_keep(&cur, &after);
+        let reason = recovery_merge_reason(&cur, &after);
+        let keep = reason.is_none();
         crate::progress::log_line(format!(
-            "page {page} recovery region {} [{:.2},{:.2},{:.2},{:.2}]:              score {:.1} -> {:.1}, chars {} -> {} -> {}",
+            "page {page} recovery region {} [{:.2},{:.2},{:.2},{:.2}]:              score {:.1} -> {:.1}, chars {} -> {}, overlaps {} -> {},              dup {:.0}% -> {:.0}% -> {}{}",
             i + 1, region.x0, region.y0, region.x1, region.y1,
             cur.score(), after.score(),
             cur.native_chars, after.native_chars,
-            if keep { "kept" } else { "rejected" }));
+            cur.overlap_pairs, after.overlap_pairs,
+            cur.duplicate_char_frac * 100.0,
+            after.duplicate_char_frac * 100.0,
+            if keep { "kept" } else { "rejected" },
+            reason.map(|r| format!(" ({r})")).unwrap_or_default()));
         if keep { current = candidate; cur = after; }
     }
     current
