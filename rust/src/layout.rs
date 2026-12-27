@@ -1181,7 +1181,11 @@ pub fn vision_prompt_preset(
          - Preserve the source exactly: do not fix grammar, spacing, \
          capitalisation, units, or punctuation, and do not add bold/italic \
          the source does not have. Printed errors stay printed errors. \
-         Wording is VERBATIM, typos included.\n\
+         Wording is VERBATIM, typos included. Never add accents or \
+         diacritics the source does not print: if a Spanish/French column \
+         prints garantia / garantie limitee without accents, copy it \
+         without accents; a semicolon stays a semicolon, never a comma. \
+         Copy titles letter by letter.\n\
          - ZERO added content: never add footnotes, asterisks, tip boxes, \
          labels, badges, footers, callouts, page numbers, or explanations \
          that are not printed in the original. 100% retained, 0% invented. \

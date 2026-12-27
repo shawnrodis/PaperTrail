@@ -309,26 +309,58 @@ pub fn prepare_crops_with(
     // diagram crops doubling title bars, table rows and
     // slogans that were also drawn natively (Quick learn
     // seed 58138: every category duplicated by eye while
-    // extracted text was single). Boxes are padded: native
-    // bboxes sit a few pixels off the scanned glyphs, and
-    // an exact-box mask left glyph halves showing.
-    let native_boxes: Vec<crate::layout::BBox> = layout.blocks.iter()
-        .filter(|b| matches!(b.kind,
+    // extracted text was single).
+    //
+    // The mask covers ONLY the claimed ink: a small fixed
+    // pad for glyph halves, never a pad proportional to
+    // block size. The old pad (18% of block height) let a
+    // tall paragraph/table mask erase the neighbouring
+    // printed line inside a crop — "purchase." clipped,
+    // warning last line and manual footer gone, table
+    // borders partial (self-test 54d57e75). A box masks
+    // only its border ring: its interior holds separate
+    // native blocks, and masking the whole box painted a
+    // white slab over the amount-due / office-use border
+    // and text the crop overlapped.
+    let mut native_boxes: Vec<crate::layout::BBox> = Vec::new();
+    for b in layout.blocks.iter().filter(|b| !b.obscured) {
+        let pad = |bb: crate::layout::BBox| crate::layout::BBox {
+            x0: (bb.x0 - 0.003).max(0.0),
+            y0: (bb.y0 - 0.0025).max(0.0),
+            x1: (bb.x1 + 0.003).min(1.0),
+            y1: (bb.y1 + 0.0025).min(1.0),
+        };
+        match b.kind {
             crate::layout::BlockKind::Text
             | crate::layout::BlockKind::SectionBar
             | crate::layout::BlockKind::Badge
-            | crate::layout::BlockKind::Box
-            | crate::layout::BlockKind::Table) && !b.obscured)
-        .map(|b| {
-            let pad_x = 0.006 + b.bbox.width() * 0.04;
-            let pad_y = 0.004 + b.bbox.height() * 0.18;
-            crate::layout::BBox {
-                x0: (b.bbox.x0 - pad_x).max(0.0),
-                y0: (b.bbox.y0 - pad_y).max(0.0),
-                x1: (b.bbox.x1 + pad_x).min(1.0),
-                y1: (b.bbox.y1 + pad_y).min(1.0),
+            | crate::layout::BlockKind::Table => {
+                native_boxes.push(pad(b.bbox));
             }
-        }).collect();
+            crate::layout::BlockKind::Box => {
+                let ring = 0.006;
+                let bb = b.bbox;
+                for r in [
+                    crate::layout::BBox { x0: bb.x0, y0: bb.y0,
+                        x1: bb.x1, y1: bb.y0 + ring },
+                    crate::layout::BBox { x0: bb.x0, y0: bb.y1 - ring,
+                        x1: bb.x1, y1: bb.y1 },
+                    crate::layout::BBox { x0: bb.x0, y0: bb.y0,
+                        x1: bb.x0 + ring, y1: bb.y1 },
+                    crate::layout::BBox { x0: bb.x1 - ring, y0: bb.y0,
+                        x1: bb.x1, y1: bb.y1 },
+                ] {
+                    native_boxes.push(pad(r));
+                }
+                // A box carrying its own text redraws that
+                // text inside; mask the whole interior then.
+                if !b.text.trim().is_empty() {
+                    native_boxes.push(pad(bb));
+                }
+            }
+            _ => {}
+        }
+    }
     // Other crops a crop must not expand into (a coverage crop
     // of arc text above an icon expanded down through the
     // whole icon, duplicating it).
@@ -754,5 +786,37 @@ mod tests {
         };
         assert_eq!(px(40, 30), [255, 255, 255], "native bar area masked");
         assert_eq!(px(120, 120), [0, 0, 0], "artwork ink kept");
+    }
+    #[test]
+    fn mask_covers_claimed_ink_only_not_neighbours() {
+        // Self-test 54d57e75: the proportional mask pad let
+        // a tall native block erase the printed line below
+        // it inside a crop, and a box mask white-slabbed
+        // its whole interior. Neighbour ink and box
+        // interior ink must survive; claimed ink must not.
+        let mut page = RgbImage::from_pixel(400, 400, image::Rgb([255, 255, 255]));
+        for y in 40..360 { for x in 40..360 {
+            page.put_pixel(x, y, image::Rgb([0, 0, 0]));
+        } }
+        let mut layout = parse_layout(
+            r#"{"blocks":[
+              {"kind":"diagram","bbox":[0,0,1000,1000]},
+              {"kind":"text","bbox":[100,100,600,500],"text":"tall native paragraph"},
+              {"kind":"box","bbox":[100,600,900,900]}
+            ]}"#,
+        ).unwrap();
+        layout.blocks[0].from_coverage = true;
+        let crops = prepare_crops(&page, &mut layout);
+        let crop = crops[0].as_ref().unwrap();
+        let px = |x: u32, y: u32| {
+            let i = ((y * crop.width + x) * 3) as usize;
+            [crop.rgb[i], crop.rgb[i + 1], crop.rgb[i + 2]]
+        };
+        assert_eq!(px(120, 120), [255, 255, 255], "claimed text masked");
+        // One line below the tall block (y 0.53): neighbour kept.
+        assert_eq!(px(120, 212), [0, 0, 0], "neighbour line not erased");
+        // Box border ring masked, interior ink kept.
+        assert_eq!(px(200, 242), [255, 255, 255], "box ring masked");
+        assert_eq!(px(200, 300), [0, 0, 0], "box interior not slabbed");
     }
 }

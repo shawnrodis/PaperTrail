@@ -15,6 +15,23 @@ copy from, not just look at.
 
 ## What's new in v0.2.0
 
+Patched (2026-12-26): second facsimile repair round from
+the quick self-test — crop white-masks now cover only the
+ink a native block actually claims (they were erasing
+neighbouring lines, footers and box borders), tables snap
+to their printed grid and cell type is sized from row
+height, short bordered boxes (amount-due, office-use) are
+detected, black title bars snap to their band, columns are
+assigned left-to-right and clamped at their gutters,
+overlapping/fragment duplicate text is resolved, form body
+sizes normalize to the dominant line height, captions and
+barcode digits inside a crop are claimed by their native
+text instead of doubling, a receipt subtotal digit is
+corrected only when the item amounts prove it, and Quick
+recovery no longer burns its budget on unactionable
+re-asks. Same v0.2.0, rebuilt in place; the in-app update
+check offers it as a patched build.
+
 Patched (2026-12-26): facsimile repair from the quick
 self-test — text is no longer squeezed/stretched to fill
 its box (oversized type shrinks instead, line pitch is a

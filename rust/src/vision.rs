@@ -514,7 +514,10 @@ impl VisionClient {
                 .map_err(|e| e.to_string())?;
             let prompt = "This image is a cropped strip from a larger \
                 scanned page. Transcribe EVERY printed word visible in \
-                this strip, verbatim, including accents and punctuation. \
+                this strip, verbatim: accents, punctuation and spelling \
+                exactly as printed — never add an accent, diacritic or \
+                letter the source does not print (garantia stays \
+                garantia), and never fix a printed typo. \
                 Reply with ONLY a JSON object {\"blocks\":[...]}. One block \
                 per paragraph, heading, list, or filled section bar — \
                 NEVER one block per line. Each block: {\"kind\":\"text\" \
@@ -677,8 +680,11 @@ impl VisionClient {
                 thin(b).cmp(&thin(a))
                     .then(b.area().total_cmp(&a.area()))
             });
+            // Quick tier: one region only. Two regions x two
+            // chunks burned the whole 20s budget on re-asks
+            // that were then rejected (54d57e75).
             regions.truncate(
-                if crate::progress::quick_tier() { 2 } else { 4 });
+                if crate::progress::quick_tier() { 1 } else { 4 });
             if regions.is_empty() { return layout; }
             let mut per_region = Vec::new();
             for r in &regions {

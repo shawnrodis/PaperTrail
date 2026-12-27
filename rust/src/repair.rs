@@ -373,6 +373,44 @@ fn dedupe_blocks(layout: &mut PageLayout, notes: &mut Vec<String>) {
             }
         }
     }
+    // Bare label duplicate: "Signature:" emitted once bare
+    // above the checkboxes and again with its field line
+    // below (form, 54d57e75). The bare copy (no underscore,
+    // no rule in its band) drops; the field copy survives.
+    // Two real signature fields both carry a line, so both
+    // survive.
+    {
+        let rule_boxes: Vec<BBox> = layout.blocks.iter()
+            .filter(|b| b.kind == BlockKind::Rule).map(|b| b.bbox).collect();
+        let has_rule = |b: &crate::layout::Block| rule_boxes.iter().any(|r| {
+            let cy = (r.y0 + r.y1) / 2.0;
+            cy >= b.bbox.y0 - 0.01 && cy <= b.bbox.y1 + 0.01
+                && r.x1 > b.bbox.x0 && r.x0 < b.bbox.x1
+        });
+        for i in 0..layout.blocks.len() {
+            if drop[i] { continue; }
+            let a = &layout.blocks[i];
+            if a.kind != BlockKind::Text || a.obscured { continue; }
+            let t = a.text.trim();
+            if !t.ends_with(':') || t.contains('_')
+                || word_tokens(t).len() > 3 || has_rule(a) {
+                continue;
+            }
+            let label = norm_text(t);
+            let field_copy = layout.blocks.iter().enumerate().any(|(j, b)| {
+                j != i && !drop[j] && b.kind == BlockKind::Text
+                    && norm_text(&b.text).starts_with(&label)
+                    && b.text.trim().chars().count()
+                        > t.chars().count() + 3
+                    && (b.text.contains('_') || has_rule(b))
+            });
+            if field_copy {
+                drop[i] = true;
+                notes.push(format!(
+                    "auto-repair: dropped bare label duplicate {i} ({t:?}; the field copy with its line survives)"));
+            }
+        }
+    }
     // Near-duplicate copies across kinds/scales (self-test
     // seed 6477): recovery strips and whole-page asks both
     // transcribe the same lines, leaving a truncated fragment
@@ -502,8 +540,31 @@ fn dedupe_blocks(layout: &mut PageLayout, notes: &mut Vec<String>) {
                     && x_overlap > 0.5
                         * a.bbox.width().min(b.bbox.width())
                     && a.bbox.height() <= b.bbox.height();
+                // Scale duplicate anywhere on the page: a
+                // miniature copy under the real line or a
+                // fragment at wild scale (receipt thank-you /
+                // barcode digits, form assistance line,
+                // 54d57e75). A short heading that prefixes the
+                // longer block at larger size is printed
+                // structure, not a copy, and survives.
+                let heading_prefix = texts[i].trim().chars().count() <= 24
+                    && norm_text(&texts[j]).starts_with(
+                        norm_text(&texts[i]).trim_end_matches(':'))
+                    && a.font_size_pt.unwrap_or(0.0)
+                        > b.font_size_pt.unwrap_or(0.0) * 1.15;
+                // Short fragments at wild scale, or a
+                // miniature copy of a longer text. A full
+                // paragraph contained in a combined block at
+                // larger area is legit structure, not a copy.
+                if heading_prefix { continue; }
+                let scale_dup = !heading_prefix
+                    && texts[i].trim().chars().count() >= 4
+                    && (token_sets[i].len() <= 6
+                        || a.bbox.area() < b.bbox.area() / 3.0)
+                    && (font_ratio > 1.7 || area_ratio > 3.0);
                 if inter > 0.10 * smaller_area || y_band || near_band
                     || table_copy || same_band_exact || column_tail
+                    || scale_dup
                     || (exact && texts[i].trim().chars().count() >= 12
                         && (area_ratio > 1.8 || font_ratio > 1.6)) {
                     drop[i] = true;
@@ -597,7 +658,7 @@ fn dedupe_blocks(layout: &mut PageLayout, notes: &mut Vec<String>) {
         let native: Vec<BBox> = layout.blocks.iter()
             .filter(|b| matches!(b.kind,
                 BlockKind::Text | BlockKind::SectionBar
-                | BlockKind::Badge) && !b.obscured)
+                | BlockKind::Badge | BlockKind::Table) && !b.obscured)
             .map(|b| b.bbox).collect();
         for i in 0..layout.blocks.len() {
             if drop[i] { continue; }
@@ -607,7 +668,13 @@ fn dedupe_blocks(layout: &mut PageLayout, notes: &mut Vec<String>) {
             let covered: f32 = native.iter()
                 .map(|n| b.bbox.intersection_area(n)).sum::<f32>()
                 / b.bbox.area().max(f32::EPSILON);
-            if covered > 0.55 {
+            // A text-line-shaped crop needs less coverage:
+            // the uncovered remainder is the glyph fringe
+            // around the native line, and keeping it left
+            // clipped duplicate fragments around receipt /
+            // caption lines (54d57e75).
+            let threshold = if b.bbox.height() <= 0.08 { 0.35 } else { 0.55 };
+            if covered > threshold {
                 drop[i] = true;
                 notes.push(format!(
                     "auto-repair: dropped {} crop {i} ({:.0}% covered by native blocks; scanned copy of redrawn content)",
@@ -773,6 +840,9 @@ pub fn repair_layout_page(layout: &mut PageLayout, page_h_pt: f32) -> Vec<String
     // 2. Panel tables (bordered cards mislabelled as tables,
     //    with or without cells) flatten to panel box + texts.
     flatten_panel_tables(layout, &mut notes);
+
+    // 2b. Receipt arithmetic proven by the document itself.
+    receipt_arithmetic(layout, &mut notes);
 
     // 3. Duplicates: identical text/crop blocks, captions also
     //    attached to their diagram, caption lines atop prose.
@@ -1075,6 +1145,135 @@ mod tests {
         assert!(notes.iter().any(|n| n.contains("miniature duplicate")), "{notes:?}");
     }
 
+#[test]
+    fn receipt_arithmetic_corrects_only_proven_digit() {
+        // 54d57e75 receipt: items sum 26.53, model read
+        // Subtotal 25.53; tax+sum proves TOTAL 28.12.
+        let mut l = parse_layout(r#"{"blocks":[
+          {"kind":"text","bbox":[300,100,700,400],"text":"Milk 1 gallon 4.29\nEggs dozen 3.99\nCoffee beans 11.50\nPaper towels 6.75\nSubtotal 25.53\nTax 1.59\nTOTAL 28.12\nCash 30.00\nChange 1.88"}
+        ]}"#).unwrap();
+        let notes = repair_layout(&mut l);
+        assert!(l.blocks[0].text.contains("Subtotal 26.53"),
+            "{:?} {notes:?}", l.blocks[0].text);
+        assert!(l.blocks[0].text.contains("TOTAL 28.12"));
+        // Ambiguous numbers stay exactly as transcribed.
+        let mut l2 = parse_layout(r#"{"blocks":[
+          {"kind":"text","bbox":[300,100,700,400],"text":"Milk 4.29\nEggs 3.99\nSubtotal 9.99\nTax 0.50\nTOTAL 20.00"}
+        ]}"#).unwrap();
+        repair_layout(&mut l2);
+        assert!(l2.blocks[0].text.contains("Subtotal 9.99"),
+            "{:?}", l2.blocks[0].text);
+    }
+
+    #[test]
+    fn bare_label_duplicate_dropped_field_copy_kept() {
+        // Form 54d57e75: bare "Signature:" above the
+        // checkboxes plus the real field line below.
+        let mut l = parse_layout(r#"{"blocks":[
+          {"kind":"text","bbox":[50,200,200,240],"text":"Signature:"},
+          {"kind":"text","bbox":[50,300,450,340],"text":"[ ] I agree to the terms"},
+          {"kind":"text","bbox":[50,700,700,740],"text":"Signature: ____________   Date: ____________"}
+        ]}"#).unwrap();
+        let notes = repair_layout(&mut l);
+        assert_eq!(l.blocks.len(), 2, "{notes:?}");
+        assert!(l.blocks.iter().any(|b| b.text.contains("Date:")));
+        // Two real fields (both with lines) both survive.
+        let mut l2 = parse_layout(r#"{"blocks":[
+          {"kind":"text","bbox":[50,200,700,240],"text":"Signature: ____________"},
+          {"kind":"text","bbox":[50,700,700,740],"text":"Signature: ____________   Date: ____________"}
+        ]}"#).unwrap();
+        repair_layout(&mut l2);
+        assert_eq!(l2.blocks.len(), 2);
+    }
+
+    #[test]
+    fn scale_fragment_duplicate_dropped_heading_kept() {
+        // Receipt thank-you fragment at normal size plus a
+        // miniature full copy far below: fragment drops.
+        let mut l = parse_layout(r#"{"blocks":[
+          {"kind":"text","bbox":[400,500,600,540],"text":"you for","font_size_pt":14},
+          {"kind":"text","bbox":[400,800,560,820],"text":"Thank you for shopping","font_size_pt":5}
+        ]}"#).unwrap();
+        let notes = repair_layout(&mut l);
+        assert_eq!(l.blocks.len(), 1, "{notes:?}");
+        assert!(l.blocks[0].text.contains("Thank you"));
+        // A larger heading prefixing its paragraph survives.
+        let mut l2 = parse_layout(r#"{"blocks":[
+          {"kind":"text","bbox":[50,100,300,150],"text":"WARNING","font_size_pt":20},
+          {"kind":"text","bbox":[50,200,900,400],"text":"WARNING: Keep the widget away from water and do not open the casing at all","font_size_pt":11}
+        ]}"#).unwrap();
+        repair_layout(&mut l2);
+        assert_eq!(l2.blocks.len(), 2);
+    }
+
+    #[test]
+    fn overlap_resolution_clips_columns_and_drops_copies() {
+        // Warranty columns bleeding together: side-by-side
+        // blocks clip at the gutter, neither drops.
+        let mut l = parse_layout(r#"{"blocks":[
+          {"kind":"text","bbox":[20,100,520,400],"text":"Esta garantia limitada cubre cualquier defecto de fabricacion presente"},
+          {"kind":"text","bbox":[400,100,900,400],"text":"Cette garantie limitee couvre tout defaut de fabrication present"}
+        ]}"#).unwrap();
+        let mut notes = Vec::new();
+        resolve_text_overlaps(&mut l, &mut notes);
+        assert_eq!(l.blocks.len(), 2, "{notes:?}");
+        assert!(l.blocks[0].bbox.x1 <= l.blocks[1].bbox.x0,
+            "{:?} {:?}", l.blocks[0].bbox, l.blocks[1].bbox);
+        // Contained copy overlapping its original drops.
+        let mut l2 = parse_layout(r#"{"blocks":[
+          {"kind":"text","bbox":[100,100,700,300],"text":"Thank you for shopping with us today"},
+          {"kind":"text","bbox":[200,150,500,220],"text":"Thank you for shopping"}
+        ]}"#).unwrap();
+        resolve_text_overlaps(&mut l2, &mut notes);
+        assert_eq!(l2.blocks.len(), 1);
+    }
+
+    #[test]
+    fn body_font_normalization_pulls_outliers_and_widens() {
+        // Form 54d57e75: labels at body size, assistance
+        // line microscopic in a narrow bbox.
+        let mut l = parse_layout(r#"{"blocks":[
+          {"kind":"text","bbox":[50,100,500,140],"text":"Full name of applicant here","font_size_pt":12},
+          {"kind":"text","bbox":[50,200,500,240],"text":"Email address of applicant","font_size_pt":12.5},
+          {"kind":"text","bbox":[50,300,500,340],"text":"I agree to the terms and conditions","font_size_pt":11.5},
+          {"kind":"text","bbox":[50,400,500,440],"text":"Send me updates by email please","font_size_pt":12},
+          {"kind":"text","bbox":[50,500,220,520],"text":"I need assistance completing this form","font_size_pt":4},
+          {"kind":"text","bbox":[50,600,300,660],"text":"TITLE","font_size_pt":28}
+        ]}"#).unwrap();
+        let mut notes = Vec::new();
+        let median = normalize_body_fonts(&mut l, 612.0, 792.0, &mut notes);
+        assert!(median.is_some(), "{notes:?}");
+        let assist = l.blocks.iter()
+            .find(|b| b.text.contains("assistance")).unwrap();
+        assert!(assist.font_size_pt.unwrap() > 9.0,
+            "{:?}", assist.font_size_pt);
+        assert!(assist.bbox.width() > 0.25,
+            "bbox widened for restored size: {:?}", assist.bbox);
+        let title = l.blocks.iter()
+            .find(|b| b.text == "TITLE").unwrap();
+        assert_eq!(title.font_size_pt, Some(28.0),
+            "short heading keeps display size");
+    }
+
+    #[test]
+    fn gutter_and_recovery_gates() {
+        // Centred receipt: ink/blocks one side only.
+        assert!(!gutter_split_ok(0.9, 0.1, 8, 0));
+        assert!(!gutter_split_ok(0.5, 0.5, 8, 1));
+        assert!(gutter_split_ok(0.5, 0.5, 4, 4));
+        // Unclaimed ink with no region to re-ask does not
+        // trigger futile recovery; with a region it does.
+        let mut d = PageDefects {
+            unclaimed_ink_frac: 0.5,
+            ..Default::default()
+        };
+        assert!(d.needs_recovery().is_none(), "{d:?}");
+        d.unclaimed_regions.push(crate::layout::BBox {
+            x0: 0.1, y0: 0.8, x1: 0.9, y1: 0.85,
+        });
+        assert!(d.needs_recovery().is_some(), "{d:?}");
+    }
+
     #[test]
     fn clean_layout_untouched() {
         let mut l = parse_layout(
@@ -1173,11 +1372,12 @@ fn line_positions(img: &RgbImage, vertical: bool, min_frac: f32) -> Vec<f32> {
     let (w, h) = (img.width(), img.height());
     let (n, m) = if vertical { (w, h) } else { (h, w) };
     let step = 2u32;
-    let mut hits = vec![false; n as usize];
+    // Longest contiguous ink run per column/row, as a
+    // fraction of the page dimension: a border is one
+    // unbroken line, while text rows stack up separated
+    // ink in the same column and must not qualify.
+    let mut runs = vec![0.0f32; n as usize];
     for i in 0..n {
-        // Longest CONTIGUOUS ink run: a border is one unbroken
-        // line, while text rows / bars stack up separated ink
-        // in the same column and must not qualify.
         let (mut run, mut best) = (0u32, 0u32);
         let mut j = 0;
         while j < m {
@@ -1186,15 +1386,37 @@ fn line_positions(img: &RgbImage, vertical: bool, min_frac: f32) -> Vec<f32> {
             else { run = 0; }
             j += step;
         }
-        hits[i as usize] = best as f32 >= m as f32 * min_frac / step as f32;
+        runs[i as usize] = best as f32 * step as f32 / m as f32;
     }
     let mut out = Vec::new();
     let mut i = 0usize;
-    while i < hits.len() {
-        if !hits[i] { i += 1; continue; }
+    while i < runs.len() {
+        if runs[i] < min_frac { i += 1; continue; }
         let start = i;
-        while i < hits.len() && hits[i] { i += 1; }
-        out.push((start + i) as f32 / 2.0 / n as f32);
+        while i < runs.len() && runs[i] >= min_frac { i += 1; }
+        if (i - start) as f32 / n as f32 <= 0.025 {
+            out.push((start + i) as f32 / 2.0 / n as f32);
+            continue;
+        }
+        // Wide group: a filled bar's whole width qualifies
+        // column-by-column at low run thresholds and merges
+        // with the real border columns at its edges. The
+        // border columns' runs are far longer than the bar
+        // interior's, so extract run-length peaks inside
+        // the group instead of one fake centre line
+        // (54d57e75 box snap).
+        let group_max = runs[start..i].iter()
+            .fold(0.0f32, |a, &b| a.max(b));
+        let peak = (min_frac * 1.6).max(group_max * 0.55);
+        let mut k = start;
+        while k < i {
+            if runs[k] < peak { k += 1; continue; }
+            let ps = k;
+            while k < i && runs[k] >= peak { k += 1; }
+            if (k - ps) as f32 / n as f32 <= 0.04 {
+                out.push((ps + k) as f32 / 2.0 / n as f32);
+            }
+        }
     }
     out
 }
@@ -1277,6 +1499,15 @@ fn column_regions(img: &RgbImage, layout: &PageLayout) -> Option<Vec<BBox>> {
     let clusters: Vec<_> = clusters.into_iter()
         .filter(|c| c.len() >= 3).collect();
     if (2..=4).contains(&clusters.len()) {
+        // Bounds midway between cluster centres, not equal
+        // spacing: model x is compressed/shifted, and equal
+        // thirds put the boundary through a column when the
+        // centres were not at the column centres.
+        let means: Vec<f32> = clusters.iter()
+            .map(|c| c.iter().sum::<f32>() / c.len() as f32).collect();
+        let bounds: Vec<f32> = means.windows(2)
+            .map(|w| (w[0] + w[1]) / 2.0).collect();
+        if let Some(r) = regions_from_boundaries(&bounds) { return Some(r); }
         let n = clusters.len() as f32;
         let bounds: Vec<f32> = (1..clusters.len())
             .map(|i| i as f32 / n).collect();
@@ -1919,8 +2150,13 @@ fn side_coverage(img: &RgbImage, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
 /// the panel-box path (from_panel_table is set).
 fn synthesize_panels(layout: &mut PageLayout, img: &RgbImage,
                      notes: &mut Vec<String>) {
-    let vlines = line_positions(img, true, 0.22);
-    let hlines = line_positions(img, false, 0.14);
+    // Short boxes count: the amount-due box is ~11% of page
+    // height and the office-use box ~15%, so a 22% vertical
+    // run threshold never saw their sides and both borders
+    // went missing (54d57e75). Side-coverage / inside-paper
+    // / divided checks below reject the extra candidates.
+    let vlines = line_positions(img, true, 0.07);
+    let hlines = line_positions(img, false, 0.10);
     if std::env::var("PT_SNAP_DEBUG").is_ok() {
         eprintln!("snap-debug synthesize vlines {vlines:?} hlines {hlines:?}");
     }
@@ -1935,10 +2171,10 @@ fn synthesize_panels(layout: &mut PageLayout, img: &RgbImage,
     let mut candidates: Vec<(f32, BBox)> = Vec::new();
     for (xi, &x0) in vlines.iter().enumerate() {
         for &x1 in &vlines[xi + 1..] {
-            if !(0.14..=0.97).contains(&(x1 - x0)) { continue; }
+            if !(0.12..=0.97).contains(&(x1 - x0)) { continue; }
             for (yi, &y0) in hlines.iter().enumerate() {
                 for &y1 in &hlines[yi + 1..] {
-                    if !(0.14..=0.99).contains(&(y1 - y0)) { continue; }
+                    if !(0.05..=0.99).contains(&(y1 - y0)) { continue; }
                     let rect = BBox { x0, y0, x1, y1 };
                     if existing.iter().any(|e| iou(&rect, e) > 0.30) {
                         continue;
@@ -1951,6 +2187,15 @@ fn synthesize_panels(layout: &mut PageLayout, img: &RgbImage,
                             && b.bbox.y0 >= y0 - 0.02 && b.bbox.y1 <= y1 + 0.02
                     });
                     if table_inside { continue; }
+                    let contained_early = layout.blocks.iter()
+                        .filter(|b| !matches!(b.kind,
+                            BlockKind::Box | BlockKind::Table))
+                        .filter(|b| {
+                            let (cx, cy) = ((b.bbox.x0 + b.bbox.x1) / 2.0,
+                                            (b.bbox.y0 + b.bbox.y1) / 2.0);
+                            cx > x0 && cx < x1 && cy > y0 && cy < y1
+                        }).count();
+                    if contained_early < 1 { continue; }
                     let sides = [
                         side_coverage(img, x0, y0, x1, y0),
                         side_coverage(img, x0, y1, x1, y1),
@@ -2030,16 +2275,21 @@ fn synthesize_panels(layout: &mut PageLayout, img: &RgbImage,
                             total > 0 && ink as f32 / total as f32 > 0.008
                         });
                     if !corner_ok { continue; }
-                    let contained = layout.blocks.iter().filter(|b| {
-                        let (cx, cy) = ((b.bbox.x0 + b.bbox.x1) / 2.0,
-                                        (b.bbox.y0 + b.bbox.y1) / 2.0);
-                        cx > x0 && cx < x1 && cy > y0 && cy < y1
-                    }).count();
+                    let contained = layout.blocks.iter()
+                        .filter(|b| !matches!(b.kind,
+                            BlockKind::Box | BlockKind::Table))
+                        .filter(|b| {
+                            let (cx, cy) = ((b.bbox.x0 + b.bbox.x1) / 2.0,
+                                            (b.bbox.y0 + b.bbox.y1) / 2.0);
+                            cx > x0 && cx < x1 && cy > y0 && cy < y1
+                        }).count();
                     if std::env::var("PT_SNAP_DEBUG").is_ok() {
                         eprintln!("snap-debug panel [{:.3},{:.3},{:.3},{:.3}] divided {divided} swallows {swallows_bar} corner {corner_ok} contained {contained}",
                             rect.x0, rect.y0, rect.x1, rect.y1);
                     }
-                    if contained < 2 { continue; }
+                    // One block inside is enough: amount-due /
+                    // office-use boxes hold a single text block.
+                    if contained < 1 { continue; }
                     let edge_sides = [x0 < 0.004, x1 > 0.996,
                                       y0 < 0.004, y1 > 0.996]
                         .iter().filter(|e| **e).count() as f32;
@@ -2210,6 +2460,9 @@ fn coverage_completion(layout: &mut PageLayout, img: &RgbImage,
     let mut additions: Vec<(usize, BBox)> = Vec::new();
     for (bbox, count) in groups.into_values() {
         if count < 50 { continue; }
+        // Tiny stray marks (form page top, 54d57e75) are scan
+        // noise, not content: a very small crop needs real ink.
+        if bbox.area() < 0.0012 && count < 140 { continue; }
         if bbox.width() < 0.018 && bbox.height() < 0.018 { continue; }
         if bbox.area() > 0.30 {
             // A whole missing column merges with its neighbours
@@ -2293,7 +2546,7 @@ fn coverage_completion(layout: &mut PageLayout, img: &RgbImage,
         // over the native slab). Masking cannot save this
         // when the native bbox sits a few percent off.
         if native_structure.iter().any(|s| {
-            bbox.intersection_area(s) > 0.5 * bbox.area().max(f32::EPSILON)
+            bbox.intersection_area(s) > 0.35 * bbox.area().max(f32::EPSILON)
         }) {
             notes.push(format!(
                 "ink-snap: coverage crop [{:.3},{:.3},{:.3},{:.3}] skipped (inside a native table/bar)",
@@ -2350,6 +2603,306 @@ fn coverage_completion(layout: &mut PageLayout, img: &RgbImage,
             padded.x0, padded.y0, padded.x1, padded.y1));
         layout.blocks.push(block);
     }
+}
+
+
+/// Receipt arithmetic: a misread digit in Subtotal/TOTAL is
+/// corrected only when the document's own numbers prove it
+/// — item amounts sum to a different subtotal and that sum
+/// plus tax equals the printed total (or subtotal+tax
+/// proves the total). Anything ambiguous is left exactly as
+/// transcribed (54d57e75: Subtotal 25.53, items sum 26.53,
+/// tax 1.59, TOTAL 28.12).
+fn receipt_arithmetic(layout: &mut PageLayout, notes: &mut Vec<String>) {
+    // (block, line, label, amount, amount text)
+    let mut found: Vec<(usize, usize, &'static str, f32, String)> = Vec::new();
+    let mut items: Vec<f32> = Vec::new();
+    for (bi, block) in layout.blocks.iter().enumerate() {
+        if block.kind != BlockKind::Text || block.obscured { continue; }
+        for (li, line) in block.text.lines().enumerate() {
+            let lower = line.to_lowercase();
+            let amounts: Vec<(f32, String)> = {
+                let mut out = Vec::new();
+                let chars: Vec<char> = line.chars().collect();
+                let mut i = 0;
+                while i < chars.len() {
+                    if chars[i].is_ascii_digit() {
+                        let start = i;
+                        while i < chars.len()
+                            && (chars[i].is_ascii_digit() || chars[i] == '.'
+                                || chars[i] == ',') { i += 1; }
+                        let tok: String = chars[start..i].iter().collect();
+                        let clean = tok.replace(',', "");
+                        if clean.matches('.').count() == 1
+                            && clean.split('.').nth(1)
+                                .map(|f| f.len() == 2).unwrap_or(false) {
+                            if let Ok(v) = clean.parse::<f32>() {
+                                out.push((v, tok));
+                            }
+                        }
+                    } else { i += 1; }
+                }
+                out
+            };
+            let Some((amount, amount_text)) = amounts.last().cloned()
+            else { continue };
+            let label = if lower.contains("subtotal")
+                || lower.contains("sub total") {
+                "subtotal"
+            } else if lower.contains("total") {
+                "total"
+            } else if lower.contains("tax") {
+                "tax"
+            } else if lower.contains("cash") || lower.contains("change")
+                || lower.contains("balance") || lower.contains("due") {
+                "other"
+            } else {
+                "item"
+            };
+            if label == "item" {
+                // Only item lines above a subtotal count; the
+                // caller order is reading order, so items
+                // after the subtotal are not summed (checked
+                // by only summing until subtotal seen below).
+                if !found.iter().any(|f| f.2 == "subtotal") {
+                    items.push(amount);
+                }
+            } else if label != "other" {
+                found.push((bi, li, label, amount, amount_text));
+            }
+        }
+    }
+    let get = |label: &str| found.iter().find(|f| f.2 == label);
+    let (Some(sub), Some(tax), Some(total)) =
+        (get("subtotal"), get("tax"), get("total")) else { return };
+    if items.len() < 2 { return; }
+    let sum: f32 = items.iter().sum();
+    let cents = |v: f32| (v * 100.0).round() as i64;
+    let rewrite = |layout: &mut PageLayout,
+                   entry: &(usize, usize, &'static str, f32, String),
+                   value: f32, notes: &mut Vec<String>| {
+        let (bi, li, label, old, old_text) = entry.clone();
+        let new_text = format!("{value:.2}");
+        let block = &mut layout.blocks[bi];
+        let mut lines: Vec<String> =
+            block.text.lines().map(|l| l.to_string()).collect();
+        if li < lines.len() && lines[li].contains(&old_text) {
+            lines[li] = lines[li].replacen(&old_text, &new_text, 1);
+            block.text = lines.join("\n");
+            notes.push(format!(
+                "auto-repair: receipt {label} {old:.2} -> {new_text} (item amounts sum to {sum:.2}, tax {:.2}, total {:.2})",
+                tax.3, total.3));
+        }
+    };
+    if cents(sum) != cents(sub.3)
+        && cents(sum + tax.3) == cents(total.3) {
+        let entry = sub.clone();
+        rewrite(layout, &entry, sum, notes);
+    } else if cents(sub.3) == cents(sum)
+        && cents(sub.3 + tax.3) != cents(total.3) {
+        let entry = total.clone();
+        let value = sub.3 + tax.3;
+        rewrite(layout, &entry, value, notes);
+    }
+}
+
+/// Post-snap overlap resolution. Snapping can land two text
+/// blocks on top of each other (receipt fragments, warranty
+/// columns bleeding together, 54d57e75): a contained copy
+/// drops, side-by-side blocks clip at the gutter between
+/// them, and a stacked block shifts down into free space.
+/// Blocks are never shifted up or left over a neighbour.
+fn resolve_text_overlaps(layout: &mut PageLayout, notes: &mut Vec<String>) {
+    let mut drop = vec![false; layout.blocks.len()];
+    for i in 0..layout.blocks.len() {
+        if drop[i] { continue; }
+        for j in (i + 1)..layout.blocks.len() {
+            if drop[j] { continue; }
+            let (a, b) = (&layout.blocks[i], &layout.blocks[j]);
+            if a.kind != BlockKind::Text || b.kind != BlockKind::Text
+                || a.obscured || b.obscured
+                || a.text.trim().is_empty() || b.text.trim().is_empty() {
+                continue;
+            }
+            let inter = a.bbox.intersection_area(&b.bbox);
+            let smaller = a.bbox.area().min(b.bbox.area())
+                .max(f32::EPSILON);
+            if inter <= 0.15 * smaller { continue; }
+            let (ta, tb) = (word_tokens(&a.text), word_tokens(&b.text));
+            let contained = token_containment(&ta, &tb)
+                .max(token_containment(&tb, &ta));
+            if contained >= 0.6 && ta.len() != tb.len() {
+                let victim = if ta.len() < tb.len() { i } else { j };
+                drop[victim] = true;
+                notes.push(format!(
+                    "ink-snap: dropped overlapping duplicate text {victim} ({:.0}% of its text in the block it covered)",
+                    contained * 100.0));
+                if victim == i { break; }
+                continue;
+            }
+            let y_close = ((a.bbox.y0 + a.bbox.y1) / 2.0
+                - (b.bbox.y0 + b.bbox.y1) / 2.0).abs() < 0.025;
+            if y_close {
+                // Side-by-side: clip at the gutter midpoint
+                // between the two left edges' owners.
+                let (left, right) = if a.bbox.x0 <= b.bbox.x0 {
+                    (i, j)
+                } else { (j, i) };
+                let boundary = layout.blocks[right].bbox.x0 - 0.004;
+                let lw = layout.blocks[left].bbox.width();
+                if boundary > layout.blocks[left].bbox.x0 + lw * 0.4
+                    && layout.blocks[left].bbox.x1 > boundary {
+                    layout.blocks[left].bbox.x1 = boundary;
+                    notes.push(format!(
+                        "ink-snap: text {left} clipped at column gutter {boundary:.3} (was overlapping text {right})"));
+                }
+                continue;
+            }
+            // Stacked: shift the lower block down clear of
+            // the upper one when the move is small.
+            let (upper, lower) = if a.bbox.y0 <= b.bbox.y0 {
+                (i, j)
+            } else { (j, i) };
+            let shift = layout.blocks[upper].bbox.y1 + 0.003
+                - layout.blocks[lower].bbox.y0;
+            if shift > 0.0 && shift <= 0.05
+                && layout.blocks[lower].bbox.y1 + shift <= 1.0 {
+                layout.blocks[lower].bbox.y0 += shift;
+                layout.blocks[lower].bbox.y1 += shift;
+                notes.push(format!(
+                    "ink-snap: text {lower} shifted down {shift:.3} clear of text {upper}"));
+            }
+        }
+    }
+    if drop.iter().any(|d| *d) {
+        let mut idx = 0;
+        layout.blocks.retain(|_| {
+            let keep = !drop[idx];
+            idx += 1;
+            keep
+        });
+    }
+}
+
+/// Body-size normalization by line height: printed body
+/// text is one size, but per-block estimates left form
+/// labels huge, the assistance line microscopic and the
+/// office line tiny on one page (54d57e75). Body-like
+/// blocks (>=12 chars) outside [0.65, 1.5]x the dominant
+/// size are pulled into range; a grown block's bbox widens
+/// (single line) / deepens so draw-time shrink-to-fit does
+/// not undo it, without crossing a same-band neighbour.
+/// Short headings/titles keep their size. Returns the
+/// dominant size when one exists.
+fn normalize_body_fonts(layout: &mut PageLayout, page_w_pt: f32,
+                        page_h_pt: f32,
+                        notes: &mut Vec<String>) -> Option<f32> {
+    let mut fonts: Vec<f32> = layout.blocks.iter()
+        .filter(|b| b.kind == BlockKind::Text && !b.obscured
+            && b.text.trim().chars().count() >= 12)
+        .filter_map(|b| b.font_size_pt)
+        .filter(|f| *f > 0.0)
+        .collect();
+    if fonts.len() < 4 { return None; }
+    fonts.sort_by(|a, b| a.total_cmp(b));
+    let median = fonts[fonts.len() / 2];
+    if median <= 0.0 { return None; }
+    let others: Vec<BBox> = layout.blocks.iter()
+        .filter(|b| b.kind == BlockKind::Text).map(|b| b.bbox).collect();
+    let mut changed = 0usize;
+    for block in layout.blocks.iter_mut() {
+        if block.kind != BlockKind::Text || block.obscured {
+            continue;
+        }
+        let Some(f) = block.font_size_pt else { continue };
+        // Short blocks: only near-body lines ("refund.")
+        // and tiny fragments normalize; a short heading at
+        // display size keeps it.
+        if block.text.trim().chars().count() < 12
+            && f >= median * 0.65
+            && (f / median - 1.0).abs() > 0.18 {
+            continue;
+        }
+        let target = if f < median * 0.65 {
+            median * 0.92
+        } else if f > median * 1.5 {
+            median * 1.25
+        } else if (f / median - 1.0).abs() <= 0.18
+            && (f - median).abs() > 0.05 {
+            median
+        } else {
+            continue;
+        };
+        block.font_size_pt = Some(target);
+        changed += 1;
+        if target > f {
+            // Widen a single-line bbox to hold the text at
+            // the restored size, stopping at a neighbour.
+            let longest = block.text.lines()
+                .map(|l| l.chars().count()).max().unwrap_or(0) as f32;
+            if block.text.lines().count() <= 1 && longest > 0.0 {
+                let need_w = longest * target * 0.48 / page_w_pt.max(1.0);
+                if block.bbox.width() < need_w {
+                    let mut cap = 0.98f32;
+                    for o in &others {
+                        let y_overlap = o.y0 < block.bbox.y1
+                            && o.y1 > block.bbox.y0;
+                        if y_overlap && o.x0 > block.bbox.x0 + 0.01 {
+                            cap = cap.min(o.x0 - 0.005);
+                        }
+                    }
+                    block.bbox.x1 = (block.bbox.x0 + need_w).min(cap)
+                        .max(block.bbox.x1);
+                }
+            }
+            let lines = block.text.lines().count().max(1) as f32;
+            let need_h = lines * target * 1.25 / page_h_pt.max(1.0);
+            if block.bbox.height() < need_h {
+                block.bbox.y1 = (block.bbox.y0 + need_h).min(1.0);
+            }
+        }
+    }
+    if changed > 0 {
+        notes.push(format!(
+            "ink-snap: normalized {changed} text block(s) toward dominant body size {median:.1}pt (line-height sizing)"));
+    }
+    Some(median)
+}
+
+/// A gutter split is only a column split when both sides
+/// carry real ink and real blocks. A centred receipt or a
+/// form's label/field gap has an empty side or blocks on
+/// one side only; splitting there cut lines in half and
+/// snapped fragments onto partial segments (54d57e75).
+fn gutter_split_ok(left_ink_frac: f32, right_ink_frac: f32,
+                   left_blocks: usize, right_blocks: usize) -> bool {
+    left_ink_frac >= 0.18 && right_ink_frac >= 0.18
+        && left_blocks >= 2 && right_blocks >= 2
+}
+
+/// Crop area to mask out of text-segment finding, trimmed
+/// above a caption/digits line at the crop's bottom. A
+/// barcode crop that includes its digit line (or a diagram
+/// including its caption) hid that line from segment
+/// finding, so the native caption snapped elsewhere and
+/// the scanned caption stayed in the crop — duplicated
+/// (54d57e75 manual/receipt). Unmasking the bottom text
+/// band lets the native block claim it; cleanup then masks
+/// the scanned glyphs inside the crop.
+fn crop_mask_box(img: &RgbImage, bbox: BBox) -> BBox {
+    let bands = row_bands(img, bbox.x0, bbox.x1, is_dark, 0.02, 0.0015);
+    let inside: Vec<&Band> = bands.iter()
+        .filter(|b| b.y1 > bbox.y0 && b.y0 < bbox.y1).collect();
+    if inside.len() < 2 { return bbox; }
+    let last = inside[inside.len() - 1];
+    let prev = inside[inside.len() - 2];
+    let band_h = last.y1 - last.y0;
+    let gap = last.y0 - prev.y1;
+    if band_h <= 0.04 && gap >= 0.005
+        && last.y0 > bbox.y0 + bbox.height() * 0.45 {
+        return BBox { y1: (last.y0 - 0.002).max(bbox.y0 + 0.01), ..bbox };
+    }
+    bbox
 }
 
 /// Snap layout boxes to source ink. `page_h_pt` is the real page
@@ -2827,8 +3380,10 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
     // chosen by side ink coverage over the model extent —
     // nearest-line snapping grabbed text-row edges inside
     // the panel as its top border.
-    let vlines = line_positions(img, true, 0.28);
-    let hlines = line_positions(img, false, 0.18);
+    // Short boxes (amount-due, office-use) have sides far
+    // under the old 28%/18% run thresholds (54d57e75).
+    let vlines = line_positions(img, true, 0.07);
+    let hlines = line_positions(img, false, 0.08);
     for (bi, block) in layout.blocks.iter_mut().enumerate() {
         if block.kind != BlockKind::Box { continue; }
         let c = block.bbox;
@@ -2838,28 +3393,56 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
         // Among strong candidates take the one nearest the
         // centre — the neighbouring panel's border is also
         // strong and often nearer the invented model edge.
-        let pick = |candidates: Vec<(f32, f32, f32, f32)>| -> Option<f32> {
+        // (position, coverage, inside coverage, centre,
+        // model edge): a strong border (coverage >0.65)
+        // nearest the model edge wins; weaker candidates
+        // fall back to nearest-centre. With the lower line
+        // thresholds, nearest-centre alone grabbed inner
+        // artwork edges and the panel never snapped.
+        let pick = |candidates: Vec<(f32, f32, f32, f32, f32)>|
+            -> Option<f32> {
+            let strong: Vec<_> = candidates.iter()
+                .filter(|(_, cov, inside, _, _)| {
+                    *cov > 0.65 && *inside < 0.50
+                }).collect();
+            // Score by model edge AND centre: the neighbouring
+            // panel's border can sit nearer the invented edge
+            // than the real one, but never nearer the centre.
+            if let Some(best) = strong.iter()
+                .min_by(|a, b| {
+                    let sa = (a.0 - a.4).abs() + 1.5 * (a.0 - a.3).abs();
+                    let sb = (b.0 - b.4).abs() + 1.5 * (b.0 - b.3).abs();
+                    sa.total_cmp(&sb)
+                }) {
+                return Some(best.0);
+            }
             candidates.into_iter()
-                .filter(|(_, cov, inside, _)| *cov > 0.45 && *inside < 0.50)
-                .min_by(|a, b| (a.0 - a.3).abs().total_cmp(&(b.0 - b.3).abs()))
-                .map(|(pos, _, _, _)| pos)
+                .filter(|(_, cov, inside, _, _)| {
+                    *cov > 0.45 && *inside < 0.50
+                })
+                .min_by(|a, b| (a.0 - a.3).abs()
+                    .total_cmp(&(b.0 - b.3).abs()))
+                .map(|(pos, _, _, _, _)| pos)
         };
         let left = pick(vlines.iter().filter(|&&x| x < cx)
             .map(|&x| (x, side_coverage(img, x, c.y0, x, c.y1),
                        side_coverage(img, x + 0.012, c.y0, x + 0.012, c.y1),
-                       cx)).collect());
+                       cx, c.x0)).collect());
         let right = pick(vlines.iter().filter(|&&x| x > cx)
             .map(|&x| (x, side_coverage(img, x, c.y0, x, c.y1),
                        side_coverage(img, x - 0.012, c.y0, x - 0.012, c.y1),
-                       cx)).collect());
+                       cx, c.x1)).collect());
         let top = pick(hlines.iter().filter(|&&y| y < cy)
             .map(|&y| (y, side_coverage(img, c.x0, y, c.x1, y),
                        side_coverage(img, c.x0, y + 0.012, c.x1, y + 0.012),
-                       cy)).collect());
+                       cy, c.y0)).collect());
         let bottom = pick(hlines.iter().filter(|&&y| y > cy)
             .map(|&y| (y, side_coverage(img, c.x0, y, c.x1, y),
                        side_coverage(img, c.x0, y - 0.012, c.x1, y - 0.012),
-                       cy)).collect());
+                       cy, c.y1)).collect());
+        if std::env::var("PT_SNAP_DEBUG").is_ok() {
+            eprintln!("snap-debug box {bi} c {c:?} vlines {vlines:?} hlines {hlines:?} picks {left:?} {right:?} {top:?} {bottom:?}");
+        }
         if let (Some(x0), Some(x1), Some(y0), Some(y1)) = (left, right, top, bottom) {
             if x1 - x0 > 0.08 && y1 - y0 > 0.08 {
                 if (c.x0 - x0).abs() > 0.015 || (c.x1 - x1).abs() > 0.015
@@ -2869,6 +3452,148 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
                         c.x0, c.y0, c.x1, c.y1));
                 }
                 block.bbox = BBox { x0, y0, x1, y1 };
+            }
+        }
+    }
+
+    // Black/grey title bars have no coloured band to snap
+    // to, so a narrow model bbox stayed narrow and the
+    // title ran past the bar's right edge (manual,
+    // 54d57e75). Snap an unmatched bar to the dark band
+    // its bbox overlaps.
+    {
+        let dark_bands: Vec<Band> = row_bands(img, 0.0, 1.0, is_dark, 0.35, 0.002)
+            .into_iter()
+            .filter(|b| (0.015..=0.13).contains(&(b.y1 - b.y0))
+                && b.x1 - b.x0 > 0.30)
+            .collect();
+        for (bi, block) in layout.blocks.iter_mut().enumerate() {
+            if block.kind != BlockKind::SectionBar || block.obscured {
+                continue;
+            }
+            let c = block.bbox;
+            // Already snapped to a coloured band: leave it.
+            if bar_bands.iter().any(|b| {
+                (b.x0 - c.x0).abs() < 0.01 && (b.y0 - c.y0).abs() < 0.01
+            }) { continue; }
+            if let Some(band) = dark_bands.iter().find(|b| {
+                let overlap = (c.y1.min(b.y1) - c.y0.max(b.y0)).max(0.0);
+                overlap > 0.5 * c.height().max(f32::EPSILON)
+            }) {
+                if (c.x0 - band.x0).abs() > 0.015
+                    || (c.x1 - band.x1).abs() > 0.015 {
+                    notes.push(format!(
+                        "ink-snap: section_bar {bi} [{:.3},{:.3},{:.3},{:.3}] -> dark band [{:.3},{:.3},{:.3},{:.3}]",
+                        c.x0, c.y0, c.x1, c.y1,
+                        band.x0, band.y0, band.x1, band.y1));
+                }
+                block.bbox = BBox {
+                    x0: band.x0, y0: band.y0, x1: band.x1, y1: band.y1,
+                };
+                if block.fill.is_none() {
+                    block.fill = Some((0.05, 0.05, 0.05));
+                }
+            }
+        }
+    }
+
+    // Tables snap to their printed grid. An unsnapped table
+    // bbox sat displaced from the grid (manual native table
+    // below its scanned copy, utility borders partial), so
+    // coverage cropped the real grid and the two doubled.
+    // Outer lines near the model edges win; interior lines
+    // set col_x/row_y when their count matches the cells.
+    {
+        let tv = line_positions(img, true, 0.06);
+        let th = line_positions(img, false, 0.12);
+        for (bi, block) in layout.blocks.iter_mut().enumerate() {
+            if block.kind != BlockKind::Table || block.obscured
+                || block.rows.is_empty() {
+                continue;
+            }
+            let c = block.bbox;
+            let cols = block.rows.iter().map(|r| r.len())
+                .max().unwrap_or(0);
+            let rows = block.rows.len();
+            let pick_edge = |lines: &[f32], target: f32,
+                             vertical: bool| -> Option<f32> {
+                // Model table height is often compressed a
+                // full row; the coverage check keeps the
+                // wider search honest.
+                lines.iter().copied()
+                    .filter(|l| (l - target).abs() < 0.13)
+                    .filter(|l| {
+                        let cov = if vertical {
+                            side_coverage(img, *l, c.y0, *l, c.y1)
+                        } else {
+                            side_coverage(img, c.x0, *l, c.x1, *l)
+                        };
+                        cov > 0.65
+                    })
+                    .min_by(|a, b| (a - target).abs()
+                        .total_cmp(&(b - target).abs()))
+            };
+            let x0 = pick_edge(&tv, c.x0, true);
+            let x1 = pick_edge(&tv, c.x1, true);
+            let y0 = pick_edge(&th, c.y0, false);
+            let y1 = pick_edge(&th, c.y1, false);
+            if let (Some(x0), Some(x1), Some(y0), Some(y1)) =
+                (x0, x1, y0, y1) {
+                if x1 - x0 > 0.08 && y1 - y0 > 0.04 {
+                    if (c.x0 - x0).abs() > 0.012
+                        || (c.y0 - y0).abs() > 0.012
+                        || (c.x1 - x1).abs() > 0.012
+                        || (c.y1 - y1).abs() > 0.012 {
+                        notes.push(format!(
+                            "ink-snap: table {bi} [{:.3},{:.3},{:.3},{:.3}] -> grid [{x0:.3},{y0:.3},{x1:.3},{y1:.3}]",
+                            c.x0, c.y0, c.x1, c.y1));
+                    }
+                    block.bbox = BBox { x0, y0, x1, y1 };
+                    block.grid = true;
+                    let interior = |lines: &[f32], lo: f32, hi: f32,
+                                    vertical: bool| -> Vec<f32> {
+                        let mut v: Vec<f32> = lines.iter().copied()
+                            .filter(|l| *l > lo + 0.02 && *l < hi - 0.02)
+                            .filter(|l| {
+                                let cov = if vertical {
+                                    side_coverage(img, *l, y0, *l, y1)
+                                } else {
+                                    side_coverage(img, x0, *l, x1, *l)
+                                };
+                                cov > 0.65
+                            })
+                            .collect();
+                        v.sort_by(|a, b| a.total_cmp(b));
+                        v.dedup_by(|a, b| (*a - *b).abs() < 0.015);
+                        v
+                    };
+                    let vx = interior(&tv, x0, x1, true);
+                    if cols >= 2 && vx.len() == cols - 1 {
+                        block.col_x = std::iter::once(0.0)
+                            .chain(vx.iter()
+                                .map(|x| (x - x0) / (x1 - x0)))
+                            .chain(std::iter::once(1.0)).collect();
+                    }
+                    let hy = interior(&th, y0, y1, false);
+                    if rows >= 2 && hy.len() == rows - 1 {
+                        block.row_y = std::iter::once(0.0)
+                            .chain(hy.iter()
+                                .map(|y| (y - y0) / (y1 - y0)))
+                            .chain(std::iter::once(1.0)).collect();
+                    }
+                }
+            }
+            // Cell font from row height; bold only when the
+            // cell ink is actually dense (utility cells drew
+            // tiny bold over huge regular source type).
+            let row_h_pt = block.bbox.height() * page_h_pt
+                / rows.max(1) as f32;
+            block.font_size_pt =
+                Some((row_h_pt * 0.66).clamp(5.0, 36.0));
+            if block.bold && ink_density(img, block.bbox) < 0.16 {
+                block.bold = false;
+                notes.push(format!(
+                    "ink-snap: table {bi} bold cleared (cell ink is regular weight)"));
             }
         }
     }
@@ -3408,7 +4133,35 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
                     best_mid = (start + x) as f32 / 2.0 / w as f32;
                 }
             }
-            regions = if best_w > 0.015 {
+            // Both sides must carry ink and blocks, else
+            // this is a centred receipt / form field gap,
+            // not columns (see gutter_split_ok).
+            let (mut ink_l, mut ink_r) = (0u64, 0u64);
+            let mut yy = 0u32;
+            while yy < h {
+                let mut xx = 0u32;
+                while xx < w {
+                    if is_ink_any(img.get_pixel(xx, yy).0) {
+                        if (xx as f32 / w as f32) < best_mid {
+                            ink_l += 1;
+                        } else { ink_r += 1; }
+                    }
+                    xx += 3;
+                }
+                yy += 3;
+            }
+            let total_ink = (ink_l + ink_r).max(1) as f32;
+            let (mut blocks_l, mut blocks_r) = (0usize, 0usize);
+            for b in layout.blocks.iter()
+                .filter(|b| b.kind == BlockKind::Text
+                    && !b.text.trim().is_empty()) {
+                if (b.bbox.x0 + b.bbox.x1) / 2.0 < best_mid {
+                    blocks_l += 1;
+                } else { blocks_r += 1; }
+            }
+            regions = if best_w > 0.015 && gutter_split_ok(
+                ink_l as f32 / total_ink, ink_r as f32 / total_ink,
+                blocks_l, blocks_r) {
                 vec![
                     BBox { x0: 0.0, y0: 0.0, x1: best_mid, y1: 1.0 },
                     BBox { x0: best_mid, y0: 0.0, x1: 1.0, y1: 1.0 },
@@ -3417,8 +4170,20 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
                 vec![BBox { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }]
             };
         }
+        // Masked out of segment finding: artwork (trimmed
+        // above its caption/digits line), bars, and table
+        // interiors + form rules — prose assigned to table
+        // cell lines landed inside the utility table, and
+        // underscore rules became fake text segments that
+        // shrank form labels (54d57e75).
         let crop_boxes: Vec<BBox> = layout.blocks.iter()
-            .filter(|b| b.kind.is_crop()).map(|b| b.bbox).collect();
+            .filter(|b| b.kind.is_crop())
+            .map(|b| crop_mask_box(img, b.bbox))
+            .chain(layout.blocks.iter()
+                .filter(|b| matches!(b.kind,
+                    BlockKind::Table | BlockKind::Rule))
+                .map(|b| b.bbox))
+            .collect();
         let bar_boxes: Vec<BBox> = layout.blocks.iter()
             .filter(|b| b.kind == BlockKind::SectionBar)
             .map(|b| b.bbox).collect();
@@ -3444,7 +4209,40 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
                     .flat_map(|(ri, g)| g.iter().map(move |&bi| (bi, ri)))
                     .collect()
             } else { Default::default() };
+        // Column rank assignment: one long paragraph per
+        // column at the same height belongs to the columns
+        // in left-to-right order even when the model's
+        // centres are shifted a column right (Spanish and
+        // French warranty columns overlapped, 54d57e75).
+        let rank_assign: std::collections::HashMap<usize, usize> = {
+            let mut long: Vec<usize> = text_idx.iter().copied()
+                .filter(|&bi| layout.blocks[bi].text.trim()
+                    .chars().count() >= 80)
+                .collect();
+            let same_band = long.len() >= 2 && {
+                let ys: Vec<f32> = long.iter()
+                    .map(|&bi| layout.blocks[bi].bbox.y0).collect();
+                ys.iter().fold(f32::MIN, |a, &b| a.max(b))
+                    - ys.iter().fold(f32::MAX, |a, &b| a.min(b)) < 0.10
+            };
+            if regions.len() > 1 && long.len() == regions.len()
+                && same_band {
+                long.sort_by(|&a, &b| {
+                    let ca = (layout.blocks[a].bbox.x0
+                        + layout.blocks[a].bbox.x1) / 2.0;
+                    let cb = (layout.blocks[b].bbox.x0
+                        + layout.blocks[b].bbox.x1) / 2.0;
+                    ca.total_cmp(&cb)
+                });
+                long.iter().enumerate()
+                    .map(|(ri, &bi)| (bi, ri)).collect()
+            } else { Default::default() }
+        };
         for &bi in &text_idx {
+            if let Some(&ri) = rank_assign.get(&bi) {
+                by_region[ri].push(bi);
+                continue;
+            }
             if layout.blocks[bi].bbox.width() > 0.75 {
                 if let Some(&ri) = group_assign.get(&bi) {
                     by_region[ri].push(bi);
@@ -3635,9 +4433,14 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
                 let x0 = segs.iter().map(|sg| sg.x0).fold(f32::MAX, f32::min);
                 let x1 = segs.iter().map(|sg| sg.x1).fold(0.0f32, f32::max);
                 let old = layout.blocks[bi].bbox;
+                // Clamp to the column gutter: a snapped block
+                // never bleeds into the neighbouring column.
+                let (rx0, rx1) = if region.width() < 0.95 {
+                    (region.x0 + 0.002, region.x1 - 0.002)
+                } else { (0.002, 0.998) };
                 let new_bbox = BBox {
-                    x0: x0.max(0.002),
-                    x1: (x1 + 0.004).min(0.998),
+                    x0: x0.max(rx0),
+                    x1: (x1 + 0.004).min(rx1).max(x0.max(rx0) + 0.01),
                     y0: (first.y0 - pitch * 0.15).max(0.0),
                     y1: (last.y1 + pitch * 0.25).min(1.0),
                 };
@@ -3904,21 +4707,15 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
     // share one title size: the short title used to grow
     // to bar height while the long one shrank to fit width.
     {
-        let mut fonts: Vec<f32> = layout.blocks.iter()
-            .filter(|b| b.kind == BlockKind::Text && !b.obscured)
-            .filter_map(|b| b.font_size_pt)
-            .collect();
-        if fonts.len() >= 4 {
-            fonts.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            let median = fonts[fonts.len() / 2];
-            let mut changed = 0usize;
+        // Body sizes by line height (see normalize_body_fonts):
+        // outliers pulled toward the dominant size, bbox
+        // widened so shrink-to-fit cannot undo it.
+        if let Some(median) = normalize_body_fonts(
+            layout, page_w_pt, page_h_pt, &mut notes) {
             for (bi, block) in layout.blocks.iter_mut().enumerate() {
                 if block.kind != BlockKind::Text || block.obscured { continue; }
                 if let Some(f) = block.font_size_pt {
-                    if (f / median - 1.0).abs() <= 0.18 && (f - median).abs() > 0.05 {
-                        block.font_size_pt = Some(median);
-                        changed += 1;
-                    } else if f >= median * 1.12 && !block.bold
+                    if f >= median * 1.12 && !block.bold
                         && block.text.chars().count() <= 64
                         && ink_density(img, block.bbox) > 0.24 {
                         block.bold = true;
@@ -3926,10 +4723,6 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
                             "ink-snap: text {bi} bold heading (larger than body, dense ink)"));
                     }
                 }
-            }
-            if changed > 0 {
-                notes.push(format!(
-                    "ink-snap: normalized {changed} text block(s) to dominant body size {median:.1}pt"));
             }
         }
         // Section-bar title size from the light glyph ink
@@ -3987,8 +4780,10 @@ pub fn snap_layout_to_ink(layout: &mut PageLayout, img: &RgbImage,
 
     // Snapping can land duplicate header/footer copies on
     // top of each other (bundle 0_hcnk footer lines drawn
-    // three times at the page bottom); dedupe again on the
-    // snapped geometry before coverage accounting.
+    // three times at the page bottom); resolve overlaps and
+    // dedupe again on the snapped geometry before coverage
+    // accounting.
+    resolve_text_overlaps(layout, &mut notes);
     dedupe_blocks(layout, &mut notes);
 
     // Nothing silently drops: unclaimed ink becomes a crop.
@@ -4073,7 +4868,17 @@ impl PageDefects {
             why.push(format!("{:.0}% of native text duplicated",
                 self.duplicate_char_frac * 100.0));
         }
-        if self.unclaimed_ink_frac > 0.08 {
+        // Unclaimed ink alone is not actionable when no
+        // region names it: it then measures misplacement
+        // (displaced table/columns), and strip re-asks
+        // transcribed the same text and were rejected,
+        // burning the whole recovery budget on every page
+        // (54d57e75: unclaimed 26-75%, no gain). Recovery
+        // needs a coverage/unclaimed region to re-ask.
+        let unclaimed_actionable = self.coverage_area > 0.02
+            || self.unclaimed_regions.iter()
+                .any(|r| r.area() > 0.0025);
+        if self.unclaimed_ink_frac > 0.08 && unclaimed_actionable {
             why.push(format!("{:.0}% of text ink untranscribed",
                 self.unclaimed_ink_frac * 100.0));
         }
@@ -4793,6 +5598,112 @@ mod snap_tests {
             assert!(stroke.1 > stroke.0, "green border: {stroke:?}");
         }
     }
+    #[test]
+    fn table_snaps_to_grid_and_small_box_synthesizes() {
+        // Utility/manual shape: ruled table displaced in the
+        // model layout, plus a short amount-due box the
+        // model never emitted (54d57e75).
+        let mut img = RgbImage::from_pixel(1000, 1300, Rgb([255, 255, 255]));
+        let black = Rgb([0, 0, 0]);
+        let rect = |img: &mut RgbImage, x0: u32, y0: u32, x1: u32, y1: u32| {
+            for y in y0..y1 { for x in x0..x1 { img.put_pixel(x, y, black); } }
+        };
+        // Amount box: x600-940, y100-240 (11% of height).
+        rect(&mut img, 600, 100, 940, 103);
+        rect(&mut img, 600, 237, 940, 240);
+        rect(&mut img, 600, 100, 603, 240);
+        rect(&mut img, 937, 100, 940, 240);
+        // Table grid: x80-920, rows y400/520/640/760,
+        // cols x80/360/640/920, sparse cell text dashes.
+        for y in [400u32, 520, 640, 760] { rect(&mut img, 80, y, 920, y + 3); }
+        for x in [80u32, 360, 640, 920] { rect(&mut img, x, 400, x + 3, 763); }
+        for ry in [430u32, 550, 670] {
+            for cx in [100u32, 380, 660] {
+                let mut x = cx;
+                while x < cx + 150 {
+                    rect(&mut img, x, ry, x + 34, ry + 22);
+                    x += 46;
+                }
+            }
+        }
+        let mut l = parse_layout(r##"{"blocks":[
+          {"kind":"text","bbox":[620,90,920,180],"text":"AMOUNT DUE $87.40 Due date January 15","font_size_pt":12},
+          {"kind":"table","bbox":[60,330,950,700],"font_size_pt":10,"bold":true,
+           "rows":[["Service","Usage","Charge"],["Electric","412 kWh","$61.20"],["Water","9 units","$38.55"]]}
+        ]}"##).unwrap();
+        let notes = snap_layout_to_ink(&mut l, &img, 612.0, 792.0);
+        let table = l.blocks.iter()
+            .find(|b| b.kind == BlockKind::Table).unwrap();
+        assert!((table.bbox.x0 - 0.08).abs() < 0.02
+            && (table.bbox.y0 - 400.0 / 1300.0).abs() < 0.02
+            && (table.bbox.x1 - 0.92).abs() < 0.02
+            && (table.bbox.y1 - 763.0 / 1300.0).abs() < 0.02,
+            "table on grid: {:?} {notes:?}", table.bbox);
+        assert_eq!(table.col_x.len(), 4, "col boundaries: {:?}", table.col_x);
+        assert_eq!(table.row_y.len(), 4, "row boundaries: {:?}", table.row_y);
+        assert!(table.font_size_pt.unwrap() > 18.0,
+            "cell font from row height: {:?}", table.font_size_pt);
+        assert!(!table.bold, "regular cell ink clears model bold");
+        let amount_box = l.blocks.iter()
+            .find(|b| b.kind == BlockKind::Box
+                && b.bbox.x0 > 0.5 && b.bbox.y0 < 0.2);
+        assert!(amount_box.is_some(),
+            "amount-due box synthesized: {notes:?}");
+    }
+
+    #[test]
+    fn black_title_bar_snaps_to_dark_band() {
+        // Manual title bar: black band, narrow model bbox,
+        // title ran past the bar edge (54d57e75).
+        let mut img = RgbImage::from_pixel(1000, 1300, Rgb([255, 255, 255]));
+        for y in 60..150 { for x in 40..960 {
+            img.put_pixel(x, y, Rgb([20, 20, 20]));
+        } }
+        // Light title glyphs inside the bar.
+        for y in 85..125 {
+            let mut x = 200;
+            while x < 800 {
+                for xx in x..x + 30 { img.put_pixel(xx, y, Rgb([255, 255, 255])); }
+                x += 48;
+            }
+        }
+        let mut l = parse_layout(r##"{"blocks":[
+          {"kind":"section_bar","bbox":[30,40,820,130],"text":"WIDGET X200 - SETUP GUIDE","fill":"#111111","color":"#ffffff"}
+        ]}"##).unwrap();
+        let notes = snap_layout_to_ink(&mut l, &img, 612.0, 792.0);
+        let bar = &l.blocks[0];
+        assert_eq!(bar.kind, BlockKind::SectionBar, "{notes:?}");
+        assert!(bar.bbox.x1 > 0.93, "bar to band edge: {:?} {notes:?}", bar.bbox);
+        assert!(bar.bbox.x0 < 0.06, "bar left: {:?}", bar.bbox);
+    }
+
+    #[test]
+    fn crop_mask_unmasks_caption_digits_band() {
+        // Barcode + digit line inside one crop bbox: the
+        // digit band must be visible to segment finding.
+        let mut img = RgbImage::from_pixel(600, 800, Rgb([255, 255, 255]));
+        for y in 100..400 {
+            let mut x = 100;
+            while x < 500 {
+                for xx in x..x + 8 { img.put_pixel(xx, y, Rgb([0, 0, 0])); }
+                x += 24;
+            }
+        }
+        // Digit line below a gap.
+        let mut x = 140;
+        while x < 460 {
+            for yy in 440..466 {
+                for xx in x..x + 20 { img.put_pixel(xx, yy, Rgb([0, 0, 0])); }
+            }
+            x += 34;
+        }
+        let bbox = BBox { x0: 0.13, y0: 0.10, x1: 0.87, y1: 0.62 };
+        let masked = crop_mask_box(&img, bbox);
+        assert!(masked.y1 < 440.0 / 800.0,
+            "mask trimmed above digits: {masked:?}");
+        assert!(masked.y1 > 0.45, "artwork still masked: {masked:?}");
+    }
+
 }
 
 #[cfg(test)]

@@ -895,6 +895,25 @@ fn draw_badge(
     draw_text_block(layer, fonts, &label, page_w, page_h, default_color, Some(Align::Center));
 }
 
+/// Table cell font size from the cell height, not the
+/// model's guess. The utility/manual tables drew tiny bold
+/// text top-aligned in huge cells because the model size
+/// (~11pt) was trusted under a 28pt slot cap (self-test
+/// 54d57e75). Printed cell text fills ~2/3 of its row
+/// height; the model size is kept only when it already
+/// agrees with the slot, and the width fit of the longest
+/// cell line bounds growth (a long cell wraps rather than
+/// shrinking the whole table below 62% of slot size).
+fn table_font_size(slot_cap: f32, model: Option<f32>,
+                   width_fit: f32) -> f32 {
+    let slot = slot_cap.clamp(5.0, 36.0);
+    let base = match model {
+        Some(m) if m >= slot * 0.72 && m <= slot * 1.15 => m,
+        _ => slot,
+    };
+    base.min(width_fit.max(slot * 0.62)).clamp(4.0, 40.0)
+}
+
 fn draw_table(
     layer: &PdfLayerReference,
     fonts: &FontSet,
@@ -968,6 +987,34 @@ fn draw_table(
         }
     }
 
+    // One uniform cell font for the table, from row height.
+    let table_font = {
+        let mut row_hs: Vec<f32> = row_bounds.windows(2)
+            .map(|w| (w[1] - w[0]) * r.h).collect();
+        row_hs.sort_by(|a, b| a.total_cmp(b));
+        let median_row_h = row_hs.get(row_hs.len() / 2)
+            .copied().unwrap_or(r.h / rows.max(1) as f32);
+        let slot_cap = median_row_h * 0.66;
+        let mut width_fit = f32::MAX;
+        for row in block.rows.iter() {
+            for (ci, cell) in row.iter().enumerate() {
+                if cell.trim().is_empty() { continue; }
+                let cell_w = (col_bounds[ci + 1] - col_bounds[ci]) * r.w;
+                let pad = (cell_w * 0.04).clamp(1.5, 6.0);
+                for line in cell.lines() {
+                    let em = fonts.width_em(
+                        &shape_line(&sanitize(line)),
+                        block.typeface, block.bold, block.italic);
+                    if em > 0.0 {
+                        width_fit = width_fit.min(
+                            (cell_w - 2.0 * pad) / (em * 0.92));
+                    }
+                }
+            }
+        }
+        table_font_size(slot_cap, block.font_size_pt, width_fit)
+    };
+
     // Cell text at its cell position, top-aligned in the cell.
     for (ri, row) in block.rows.iter().enumerate() {
         let cell_top = r.y_bottom + r.h * (1.0 - row_bounds[ri]);
@@ -982,15 +1029,11 @@ fn draw_table(
             // Cell text wraps to the cell width and shrinks to
             // the cell height; it never squeezes into one
             // truncated line past the page edge.
-            // Cell font never exceeds its row slot, whatever
-            // size the model reported for the table.
+            // Uniform table font (from row height), capped
+            // per cell so a short row never overflows.
             let slot_cap = (cell_h / cell.lines().count().max(1) as f32
-                * 0.72).clamp(4.0, 28.0);
-            let mut font_size = block
-                .font_size_pt
-                .unwrap_or(slot_cap)
-                .min(slot_cap)
-                .clamp(3.0, 96.0);
+                * 0.80).clamp(4.0, 40.0);
+            let mut font_size = table_font.min(slot_cap).clamp(3.0, 96.0);
             let mut lines = wrap_text(
                 fonts, cell, (cell_w - 2.0 * pad).max(1.0), font_size, block);
             for _ in 0..24 {
@@ -2252,6 +2295,22 @@ mod tests {
         assert_eq!(font, 12.0);
         assert_eq!(scale, 100.0);
         assert_eq!(drawn, 50.0);
+    }
+
+    #[test]
+    fn table_font_comes_from_cell_height_not_model_guess() {
+        // Utility table: ~47pt rows, model said 11pt, cells
+        // drew tiny in huge cells. Slot size wins.
+        let f = table_font_size(47.0 * 0.66, Some(11.0), 60.0);
+        assert!(f > 26.0, "font {f}");
+        // Model size agreeing with the slot is kept.
+        assert_eq!(table_font_size(20.0, Some(18.0), 60.0), 18.0);
+        // Longest cell bounds growth, but never below 62%
+        // of slot (that cell wraps instead).
+        let f = table_font_size(30.0, None, 10.0);
+        assert!((f - 18.6).abs() < 0.01, "font {f}");
+        let f = table_font_size(30.0, None, 24.0);
+        assert_eq!(f, 24.0);
     }
 
     #[test]
