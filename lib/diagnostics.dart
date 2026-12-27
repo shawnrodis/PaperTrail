@@ -272,6 +272,42 @@ class DiagnosticsLog {
   }
 }
 
+// ---- Instrumentation helpers ----
+
+/// Short form of an update asset fingerprint
+/// (`name|size|updated|sha256:digest`) for log lines: enough
+/// to tell two patched builds apart without the full digest.
+String shortFingerprint(String fingerprint) {
+  if (fingerprint.isEmpty) return 'fp=none';
+  final parts = fingerprint.split('|');
+  var digest = parts.last;
+  if (digest.startsWith('sha256:')) digest = digest.substring(7);
+  final size = parts.length > 1 ? parts[1] : '?';
+  final short = digest.length > 12 ? digest.substring(0, 12) : digest;
+  return 'fp=$short size=$size';
+}
+
+/// Structured error code for log lines: runtime type plus the
+/// OS/HTTP code when the error carries one, so failures can
+/// be told apart without parsing message text.
+String errorCodeOf(Object e) {
+  final type = e.runtimeType.toString();
+  try {
+    if (e is FileSystemException && e.osError != null) {
+      return '$type os_error=${e.osError!.errorCode}';
+    }
+    if (e is SocketException && e.osError != null) {
+      return '$type os_error=${e.osError!.errorCode}';
+    }
+    if (e is HttpException) return '$type http';
+    // PlatformException and friends expose a `code` getter;
+    // diagnostics.dart stays Flutter-free, so read it loosely.
+    final code = (e as dynamic).code;
+    if (code != null) return '$type code=$code';
+  } catch (_) {}
+  return type;
+}
+
 // ---- Send log (prefilled GitHub issue) ----
 //
 // "Send log" opens this app's own GitHub repo issue form in

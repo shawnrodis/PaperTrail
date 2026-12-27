@@ -853,6 +853,18 @@ class _HomePageState extends State<HomePage>
   bool _capturing = false;
   String _shotStatus = '';
   String _diagStatus = '';
+  final DateTime _sessionStart = DateTime.now();
+  bool _sessionEndLogged = false;
+
+  /// One session-end line with reason + duration, whichever
+  /// exit path fires first (dispose, detached, update exit).
+  void _logSessionEnd(String reason) {
+    if (_sessionEndLogged) return;
+    _sessionEndLogged = true;
+    diag.log('session end: reason=$reason '
+        'duration=${DateTime.now().difference(_sessionStart).inSeconds}s');
+    diag.flush();
+  }
   bool _selfTestRunning = false;
   bool _selfTestStopRequested = false;
   Map<String, dynamic>? _selfTestCard;
@@ -894,7 +906,10 @@ class _HomePageState extends State<HomePage>
       }
     }
     diag.flush();
-    if (state == AppLifecycleState.detached) _unloadModel();
+    if (state == AppLifecycleState.detached) {
+      _logSessionEnd('lifecycle-detached');
+      _unloadModel();
+    }
   }
 
   String? _lastMetricsLogged;
@@ -937,7 +952,8 @@ class _HomePageState extends State<HomePage>
           'utc_offset_min=${DateTime.now().timeZoneOffset.inMinutes}, '
           'model=${s.model}, preset=${s.preset}, '
           'ollama=${Uri.tryParse(s.ollamaUrl)?.authority ?? 'custom'}, '
-          'diagnostics=${s.diagnosticsLogging ? 'on' : 'off'}');
+          'diagnostics=${s.diagnosticsLogging ? 'on' : 'off'}, '
+          'gpu=not-exposed-by-flutter');
       diag.flush();
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) didChangeMetrics();
@@ -980,6 +996,7 @@ class _HomePageState extends State<HomePage>
 
   @override
   void dispose() {
+    _logSessionEnd('dispose');
     _updateCheckTimer?.cancel();
     _updateDeferTimer?.cancel();
     _unloadModel();
@@ -1192,7 +1209,7 @@ class _HomePageState extends State<HomePage>
       }
     } catch (e) {
       _appendLog('Conversion failed: $e');
-      diag.log('convert failed: ${p.basename(input)} ($e)');
+      diag.log('convert failed: ${p.basename(input)} ($e) [${errorCodeOf(e)}]');
     }
     diag.flush();
     _stopProgressPolling();
@@ -2061,7 +2078,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
         exit(0);
       }
     } catch (e) {
-      diag.log('update rollback failed to spawn: $e');
+      diag.log('update rollback failed to spawn: $e [${errorCodeOf(e)}]');
       diag.flush();
     }
   }
@@ -2126,6 +2143,8 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
       _updateFailures = 0;
       _setUpdateDiag('checked ${DateTime.now().toIso8601String()}, '
           'latest v$tag, running v$appVersion, '
+          'latest ${shortFingerprint(fingerprint)}, '
+          'installed ${shortFingerprint(_updateState.installedFingerprint)}, '
           '${newer ? 'newer version available' : patched ? 'patched build available' : 'up to date'}'
           '${blocked ? ' (auto blocked after failures)' : ''}');
       if (!mounted) return;
@@ -2151,7 +2170,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
       final msg = e is StateError ? e.message : '$e';
       _updateFailures++;
       _setUpdateDiag(
-          'check failed ($msg), failure #$_updateFailures, backing off');
+          'check failed ($msg) [${errorCodeOf(e)}], failure #$_updateFailures, backing off');
       if (mounted) {
         setState(() => updateStatus = 'Could not check for updates ($msg).');
       }
@@ -2528,7 +2547,9 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
           updateStatus = updateStage!;
         });
         diag.log('update install: silent Windows installer handed '
-            'off, quitting to install and relaunch');
+            'off, quitting to install and relaunch, '
+            '${shortFingerprint(updateFingerprint)}');
+        _logSessionEnd('update-install');
         diag.flush();
         await Process.start('cmd', ['/C', bat.path],
             mode: ProcessStartMode.detached);
@@ -2673,7 +2694,9 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
         updateStatus = updateStage!;
       });
       diag.log('update install: macOS bundle swap handed off, '
-          'quitting to install and relaunch');
+          'quitting to install and relaunch, '
+          '${shortFingerprint(updateFingerprint)}');
+      _logSessionEnd('update-install');
       diag.flush();
       await Process.start(
         '/bin/sh',

@@ -133,4 +133,21 @@ void main() {
       expect(Uri.decodeQueryComponent(url), contains('log was empty'));
     });
   });
+
+  group('instrumentation helpers', () {
+    test('shortFingerprint trims the digest', () {
+      expect(
+          shortFingerprint(
+              'App-Setup-1.0.exe|12345|2026-12-27T00:00:00Z|sha256:abcdef0123456789'),
+          'fp=abcdef012345 size=12345');
+      expect(shortFingerprint(''), 'fp=none');
+    });
+
+    test('errorCodeOf carries type and OS code', () {
+      final e = FileSystemException(
+          'nope', 'x', const OSError('denied', 5));
+      expect(errorCodeOf(e), contains('os_error=5'));
+      expect(errorCodeOf(StateError('x')), contains('StateError'));
+    });
+  });
 }
