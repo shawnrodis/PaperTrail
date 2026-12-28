@@ -2135,8 +2135,8 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
           exePath: exePath,
           backupDir: pending.backupPath,
         ));
-        final helperPid = RustBridge.spawnHiddenBat(bat.path);
-        diag.log('update rollback: helper spawned pid=$helperPid '
+        final batPid = RustBridge.spawnHiddenBat(bat.path);
+        diag.log('update rollback: helper spawned pid=$batPid '
             'mode=create_no_window bat=${p.basename(bat.path)}');
         diag.flush();
         exit(0);
@@ -2653,8 +2653,8 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
         _logSessionEnd('update-install');
         _unloadModel();
         diag.flush();
-        final helperPid = RustBridge.spawnHiddenBat(bat.path);
-        diag.log('update install: helper spawned pid=$helperPid '
+        final batPid = RustBridge.spawnHiddenBat(bat.path);
+        diag.log('update install: helper spawned pid=$batPid '
             'mode=create_no_window bat=${p.basename(bat.path)}');
         diag.flush();
         exit(0);
