@@ -314,6 +314,7 @@ void main() {
         installedMarker: r'C:\Temp\installed.txt',
         backupDir: r'C:\Temp\PaperTrail-rollback',
         expectedVersion: '0.3.0',
+        logPath: r'C:\Temp\papertrail-update-helper.log',
       );
       expect(bat, contains(r'del "%PT_INSTDIR%\version.txt"'));
       // No content-change requirement: reinstalling the
