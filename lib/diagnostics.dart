@@ -110,7 +110,7 @@ String sanitizeSpawnArg(String arg) {
   }
   // key=value / key:path forms: sanitize the value half.
   final eq = a.indexOf('=');
-  if (eq > 0 && !a.startsWith('/')) {
+  if (eq > 0 && !a.substring(0, eq).contains(RegExp(r'[\\\s]'))) {
     return '${a.substring(0, eq + 1)}${sanitizeSpawnArg(a.substring(eq + 1))}';
   }
   if (a.contains('\n') || a.length > 120) {
