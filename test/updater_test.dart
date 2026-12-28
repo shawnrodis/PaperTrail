@@ -99,8 +99,12 @@ void main() {
         installedMarker: r'C:\i.txt',
         backupDir: r'C:\Temp\PaperTrail-rollback',
         expectedVersion: '0.2.0',
+        logPath: r'C:\Temp\papertrail-update-helper.log',
       );
       expect(bat, contains('start /wait'));
+      expect(bat, contains('/R:1 /W:1'));
+      expect(bat, contains('bat-fallback start'));
+      expect(bat, contains('exe=robocopy.exe'));
       expect(bat, contains('/S /D='));
       expect(bat, contains('Wait-Process'));
       // Backup before install, marker proof, rollback on failure.
@@ -141,6 +145,7 @@ void main() {
         installDir: r'C:\Users\x\AppData\Local\PaperTrail',
         exePath: r'C:\Users\x\AppData\Local\PaperTrail\papertrail_flutter.exe',
         backupDir: r'C:\Temp\PaperTrail-rollback',
+        logPath: r'C:\Temp\papertrail-update-helper.log',
       );
       expect(bat, contains('Wait-Process'));
       expect(bat,

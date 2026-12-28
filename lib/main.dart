@@ -55,6 +55,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -163,6 +164,123 @@ Future<void> saveSettings(Settings s) async {
 
 final DiagnosticsLog diag = DiagnosticsLog();
 
+/// Spawn logging: every process this app starts gets one
+/// diagnostics line (app, child pid, parent pid, exe basename,
+/// sanitized args, creation flags/mode, trigger) so a stray
+/// empty console window can be pinned to its spawn. Logged
+/// before exit paths too (flush), never throws.
+void _logSpawn(String trigger, String exe, List<String> args,
+    String flags, int? childPid) {
+  try {
+    diag.log(spawnLogLine(
+      app: 'PaperTrail',
+      childPid: childPid,
+      parentPid: pid,
+      exe: exe,
+      args: args,
+      flags: flags,
+      trigger: trigger,
+    ));
+    diag.flush();
+  } catch (_) {}
+}
+
+String _modeName(ProcessStartMode mode) => switch (mode) {
+      ProcessStartMode.normal => 'normal',
+      ProcessStartMode.detached => 'detached',
+      ProcessStartMode.detachedWithStdio => 'detachedWithStdio',
+      ProcessStartMode.inheritStdio => 'inheritStdio',
+    };
+
+Future<Process> _spawnLogged(String trigger, String exe,
+    List<String> args,
+    {ProcessStartMode mode = ProcessStartMode.normal}) async {
+  try {
+    final proc = await Process.start(exe, args, mode: mode);
+    _logSpawn(trigger, exe, args, 'dart-start:${_modeName(mode)}', proc.pid);
+    return proc;
+  } catch (e) {
+    _logSpawn(trigger, exe, args,
+        'dart-start:${_modeName(mode)} FAILED ${errorCodeOf(e)}', null);
+    rethrow;
+  }
+}
+
+/// Process.run equivalent that knows the child pid (start +
+/// collect), so the spawn line carries it; exit also logged.
+Future<ProcessResult> _runLogged(
+    String trigger, String exe, List<String> args) async {
+  final proc = await _spawnLogged(trigger, exe, args);
+  final outF = proc.stdout.transform(utf8.decoder).join();
+  final errF = proc.stderr.transform(utf8.decoder).join();
+  final code = await proc.exitCode;
+  final out = await outF;
+  final err = await errF;
+  _logSpawn('$trigger:exit', exe, args, 'exit_code=$code', proc.pid);
+  return ProcessResult(proc.pid, code, out, err);
+}
+
+/// Hidden console tool via the Rust core (CREATE_NO_WINDOW);
+/// the core returns the child pid for the spawn line.
+(int, String, String) _runHiddenLogged(
+    String trigger, String program, List<String> args) {
+  try {
+    final r = RustBridge.runHiddenSync(program, args);
+    _logSpawn(trigger, program, args,
+        'create_no_window exit_code=${r.$1}', r.$4);
+    return (r.$1, r.$2, r.$3);
+  } catch (e) {
+    _logSpawn(trigger, program, args,
+        'create_no_window FAILED ${errorCodeOf(e)}', null);
+    rethrow;
+  }
+}
+
+/// Async hidden run for long console tools (winget): the FFI
+/// call blocks, so it runs in an isolate; spawn line logs on
+/// completion with the child pid the core captured.
+Future<(int, String, String)> _runHiddenLoggedAsync(
+    String trigger, String program, List<String> args) async {
+  try {
+    final r = await Isolate.run(
+        () => RustBridge.runHiddenSync(program, args));
+    _logSpawn(trigger, program, args,
+        'create_no_window exit_code=${r.$1}', r.$4);
+    return (r.$1, r.$2, r.$3);
+  } catch (e) {
+    _logSpawn(trigger, program, args,
+        'create_no_window FAILED ${errorCodeOf(e)}', null);
+    rethrow;
+  }
+}
+
+int _spawnHiddenExeLogged(
+    String trigger, String program, String arg) {
+  try {
+    final childPid = RustBridge.spawnHiddenExe(program, arg);
+    _logSpawn(trigger, program, [arg],
+        'create_no_window|detached', childPid);
+    return childPid;
+  } catch (e) {
+    _logSpawn(trigger, program, [arg],
+        'create_no_window|detached FAILED ${errorCodeOf(e)}', null);
+    rethrow;
+  }
+}
+
+int _spawnHiddenBatLogged(String trigger, String batPath) {
+  try {
+    final childPid = RustBridge.spawnHiddenBat(batPath);
+    _logSpawn(trigger, 'cmd.exe', ['/C', batPath],
+        'create_no_window', childPid);
+    return childPid;
+  } catch (e) {
+    _logSpawn(trigger, 'cmd.exe', ['/C', batPath],
+        'create_no_window FAILED ${errorCodeOf(e)}', null);
+    rethrow;
+  }
+}
+
 Future<File> _diagnosticsFile() async {
   try {
     final dir = await getApplicationSupportDirectory();
@@ -193,7 +311,7 @@ Future<void> _initDiagnostics(Settings s) async {
 Directory downloadsDir() {
   if (Platform.isWindows) {
     try {
-      final (code, out, _) = RustBridge.runHiddenSync('reg', [
+      final (code, out, _) = _runHiddenLogged('downloads-folder-lookup', 'reg', [
         'query',
         r'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders',
         '/v',
@@ -1289,9 +1407,9 @@ class _HomePageState extends State<HomePage>
     }
     try {
       final (code, out) = Platform.isWindows
-          ? () { final r = RustBridge.runHiddenSync('where', ['ollama']);
+          ? () { final r = _runHiddenLogged('ollama-detect', 'where', ['ollama']);
               return (r.$1, r.$2); }()
-          : await Process.run('which', ['ollama'])
+          : await _runLogged('ollama-detect', 'which', ['ollama'])
               .then((r) => (r.exitCode, r.stdout as String));
       if (code == 0) {
         final first = out.trim().split('\n').first.trim();
@@ -1370,22 +1488,28 @@ class _HomePageState extends State<HomePage>
       if (Platform.isMacOS &&
           installed != null &&
           installed.endsWith('.app')) {
-        await Process.start('open', ['-a', 'Ollama']);
+        await _spawnLogged('ollama-start', 'open', ['-a', 'Ollama']);
       } else if (Platform.isWindows &&
           installed != null &&
           installed.toLowerCase().endsWith('ollama app.exe')) {
-        await Process.start(installed, [],
+        await _spawnLogged('ollama-start', installed, [],
             mode: ProcessStartMode.detached);
       } else {
         // `ollama serve` on PATH (or the detected binary directly).
-        await Process.start(
-          (installed != null && installed.endsWith('ollama.exe')) ||
-                  (installed != null && p.basename(installed) == 'ollama')
-              ? installed
-              : 'ollama',
-          ['serve'],
-          mode: ProcessStartMode.detached,
-        );
+        // Windows: ollama.exe is a console app, and a Dart detached
+        // spawn hands it a fresh visible console (empty CMD window
+        // for as long as it serves) — spawn it hidden instead.
+        final serveExe =
+            (installed != null && installed.endsWith('ollama.exe')) ||
+                    (installed != null && p.basename(installed) == 'ollama')
+                ? installed
+                : 'ollama';
+        if (Platform.isWindows) {
+          _spawnHiddenExeLogged('ollama-serve', serveExe, 'serve');
+        } else {
+          await _spawnLogged('ollama-serve', serveExe, ['serve'],
+              mode: ProcessStartMode.detached);
+        }
       }
     } catch (e) {
       _ollamaLog('Could not start Ollama automatically ($e). '
@@ -1447,7 +1571,8 @@ class _HomePageState extends State<HomePage>
       await dest.writeAsBytes(chunks);
       _ollamaLog('Launching the Ollama installer — complete its '
           'steps, then come back here and press Check again.');
-      await Process.start(dest.path, [], mode: ProcessStartMode.detached);
+      await _spawnLogged('ollama-installer', dest.path, [],
+          mode: ProcessStartMode.detached);
     } catch (e) {
       _ollamaLog('Automatic download failed ($e). Use the '
           'winget button or the manual steps below.');
@@ -1485,7 +1610,13 @@ class _HomePageState extends State<HomePage>
     _ollamaLog('Running: $program ${args.join(' ')} '
         '(this can take a few minutes)…');
     try {
-      final r = await Process.run(program, args);
+      // winget is a console app: Dart Process.run flashes its
+      // console on Windows, so run it hidden via the core.
+      final r = isWindows
+          ? await _runHiddenLoggedAsync(
+                  'ollama-package-install', program, args)
+              .then((h) => ProcessResult(0, h.$1, h.$2, h.$3))
+          : await _runLogged('ollama-package-install', program, args);
       final out = '${r.stdout}\n${r.stderr}'.trim();
       final tail =
           out.length > 1500 ? out.substring(out.length - 1500) : out;
@@ -1515,7 +1646,9 @@ class _HomePageState extends State<HomePage>
       // Homebrew cask when brew exists, else the official download.
       var hasBrew = false;
       try {
-        hasBrew = (await Process.run('which', ['brew'])).exitCode == 0;
+        hasBrew = (await _runLogged('ollama-install-brew-check', 'which', ['brew']))
+            .exitCode ==
+        0;
       } catch (_) {}
       if (hasBrew) {
         await _installOllamaPackageManager();
@@ -1786,7 +1919,7 @@ $i.Size=[System.Runtime.InteropServices.Marshal]::SizeOf($i)
 [void][PTWin]::GetMonitorInfo($m,[ref]$i)
 if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -and $r.B -ge $i.Monitor.B){'true'}else{'false'}
 ''';
-        final (_, out, _) = RustBridge.runHiddenSync(
+        final (_, out, _) = _runHiddenLogged('fullscreen-probe',
             'powershell', ['-NoProfile', '-Command', script]);
         return out.trim() == 'true';
       }
@@ -1800,7 +1933,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
             'if (item 3 of wb) >= (item 3 of db) and '
             '(item 4 of wb) >= (item 4 of db) then return "true"\n'
             'return "false"';
-        final r = await Process.run('osascript', ['-e', script])
+        final r = await _runLogged('fullscreen-probe', 'osascript', ['-e', script])
             .timeout(const Duration(seconds: 10));
         return r.stdout.toString().trim() == 'true';
       }
@@ -1928,8 +2061,8 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
       if (await helperLog.exists()) {
         final lines = (await helperLog.readAsString())
             .trim().split('\n');
-        for (final line in lines.length > 12
-            ? lines.sublist(lines.length - 12) : lines) {
+        for (final line in lines.length > 40
+            ? lines.sublist(lines.length - 40) : lines) {
           diag.log('update $line');
         }
         await helperLog.delete();
@@ -2083,7 +2216,8 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
     job['log'] = p.join(Directory.systemTemp.path,
         'papertrail-update-helper.log');
     await jobFile.writeAsString(jsonEncode(job));
-    return RustBridge.spawnHiddenExe(helperCopy.path, jobFile.path);
+    return _spawnHiddenExeLogged(
+        'update-helper-${job['mode']}', helperCopy.path, jobFile.path);
   }
 
   Future<void> _rollbackPending(PendingUpdate pending) async {
@@ -2095,9 +2229,10 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
             'papertrail-rollback-helper.sh'));
         await helper.writeAsString(macRollbackHelperScript);
         try {
-          await Process.run('chmod', ['755', helper.path]);
+          await _runLogged('update-rollback-mac-chmod', 'chmod', ['755', helper.path]);
         } catch (_) {}
-        await Process.start(
+        await _spawnLogged(
+          'update-rollback-mac-helper',
           '/bin/sh',
           [
             helper.path,
@@ -2134,8 +2269,10 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
           installDir: installDir,
           exePath: exePath,
           backupDir: pending.backupPath,
+          logPath: p.join(Directory.systemTemp.path,
+              'papertrail-update-helper.log'),
         ));
-        final batPid = RustBridge.spawnHiddenBat(bat.path);
+        final batPid = _spawnHiddenBatLogged('update-rollback-bat-fallback', bat.path);
         diag.log('update rollback: helper spawned pid=$batPid '
             'mode=create_no_window bat=${p.basename(bat.path)}');
         diag.flush();
@@ -2639,6 +2776,8 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
           installedMarker: marker.path,
           backupDir: backupDir,
           expectedVersion: updateTag ?? '',
+          logPath: p.join(Directory.systemTemp.path,
+              'papertrail-update-helper.log'),
         ));
         if (!mounted) return;
         setState(() {
@@ -2653,7 +2792,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
         _logSessionEnd('update-install');
         _unloadModel();
         diag.flush();
-        final batPid = RustBridge.spawnHiddenBat(bat.path);
+        final batPid = _spawnHiddenBatLogged('update-install-bat-fallback', bat.path);
         diag.log('update install: helper spawned pid=$batPid '
             'mode=create_no_window bat=${p.basename(bat.path)}');
         diag.flush();
@@ -2673,7 +2812,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
     diag.log('update install: falling back to manual installer');
     diag.flush();
     try {
-      await Process.start(installer.path, [],
+      await _spawnLogged('update-manual-installer', installer.path, [],
           mode: ProcessStartMode.detached);
       exit(0);
     } catch (_) {
@@ -2685,7 +2824,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
   }
 
   Future<void> _runChecked(String program, List<String> args) async {
-    final result = await Process.run(program, args);
+    final result = await _runLogged('update-mac-stage', program, args);
     if (result.exitCode != 0) {
       final err = (result.stderr as String).trim();
       throw StateError(
@@ -2695,7 +2834,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
 
   Future<String> _plistValue(File plist, String key) async {
     try {
-      final result = await Process.run(
+      final result = await _runLogged('update-mac-plist',
           '/usr/libexec/PlistBuddy', ['-c', 'Print :$key', plist.path]);
       if (result.exitCode != 0) return '';
       return (result.stdout as String).trim();
@@ -2773,21 +2912,21 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
         await _runChecked('ditto', [src.path, stagedApp.path]);
       } finally {
         try {
-          await Process.run('hdiutil', ['detach', mount.path]);
+          await _runLogged('update-mac-detach', 'hdiutil', ['detach', mount.path]);
         } catch (_) {}
       }
       // Downloaded in-app, so normally no quarantine flag; strip
       // defensively (the helper strips again after the swap).
       try {
-        await Process.run(
-            'xattr', ['-dr', 'com.apple.quarantine', stagedApp.path]);
+        await _runLogged('update-mac-quarantine-strip', 'xattr',
+            ['-dr', 'com.apple.quarantine', stagedApp.path]);
       } catch (_) {}
       final backup =
           p.join(p.dirname(bundle), '.PaperTrail.app.update-backup');
       final helper = File(p.join(staging.path, 'papertrail-update-helper.sh'));
       await helper.writeAsString(macUpdateHelperScript);
       try {
-        await Process.run('chmod', ['755', helper.path]);
+        await _runLogged('update-mac-chmod', 'chmod', ['755', helper.path]);
       } catch (_) {}
       final pending = await _pendingMarkerFile();
       final marker = await _installedMarkerFile();
@@ -2803,7 +2942,8 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
       _logSessionEnd('update-install');
       _unloadModel();
       diag.flush();
-      await Process.start(
+      await _spawnLogged(
+        'update-mac-helper',
         '/bin/sh',
         [
           helper.path,
@@ -2845,13 +2985,14 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
     try {
       if (Platform.isMacOS) {
         final cmd = macOpenCommand(path);
-        await Process.start(cmd[0], cmd.sublist(1));
+        await _spawnLogged('update-open-manual', cmd[0], cmd.sublist(1));
         if (mounted) {
           setState(() => updateStatus =
               'Disk image opened — drag PaperTrail into Applications to update, then relaunch it.');
         }
       } else {
-        await Process.start(path, [], mode: ProcessStartMode.detached);
+        await _spawnLogged('update-open-manual', path, [],
+            mode: ProcessStartMode.detached);
         exit(0);
       }
     } catch (_) {
@@ -2867,12 +3008,12 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
       if (Platform.isWindows) {
         // rundll32, not cmd /c start: a query string's & must
         // not split the command (Send log issue URL).
-        await Process.start(
-            'rundll32', ['url.dll,FileProtocolHandler', url]);
+        await _spawnLogged('open-url', 'rundll32',
+            ['url.dll,FileProtocolHandler', url]);
       } else if (Platform.isMacOS) {
-        await Process.start('open', [url]);
+        await _spawnLogged('open-url', 'open', [url]);
       } else {
-        await Process.start('xdg-open', [url]);
+        await _spawnLogged('open-url', 'xdg-open', [url]);
       }
     } catch (_) {}
   }
@@ -2941,11 +3082,12 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
         await file.writeAsString('');
       }
       if (Platform.isWindows) {
-        await Process.start('explorer.exe', ['/select,${diag.path}']);
+        await _spawnLogged(
+            'open-diagnostics-log', 'explorer.exe', ['/select,${diag.path}']);
       } else if (Platform.isMacOS) {
-        await Process.start('open', [diag.path]);
+        await _spawnLogged('open-diagnostics-log', 'open', [diag.path]);
       } else {
-        await Process.start('xdg-open', [diag.path]);
+        await _spawnLogged('open-diagnostics-log', 'xdg-open', [diag.path]);
       }
       if (mounted) setState(() => _diagStatus = 'Opened ${diag.path}');
     } catch (e) {
@@ -2968,7 +3110,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
     final dir = _screenshotDir();
     try {
       await dir.create(recursive: true);
-      await Process.start(
+      await _spawnLogged('open-screenshot-folder',
           Platform.isWindows ? 'explorer.exe' : 'open', [dir.path]);
     } catch (e) {
       if (mounted) {

@@ -54,6 +54,7 @@ mod progress;
 mod rebuild;
 mod repair;
 mod selftest;
+mod spawnlog;
 mod staged;
 pub use staged::helper_main as staged_helper_main;
 mod training;
@@ -162,19 +163,24 @@ fn spawn_hidden_exe(program: &str, arg: &str) -> Result<u32, String> {
 /// CREATE_NO_WINDOW so Dart's Process.run console flash never
 /// happens. Returns (code, stdout, stderr, pid).
 fn run_hidden(program: &str, args: &[String])
-    -> Result<(i32, String, String), String> {
+    -> Result<(i32, String, String, u32), String> {
     let mut cmd = std::process::Command::new(program);
-    cmd.args(args);
+    cmd.args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let out = cmd.output()
+    let child = cmd.spawn()
+        .map_err(|e| format!("could not run {program}: {e}"))?;
+    let pid = child.id();
+    let out = child.wait_with_output()
         .map_err(|e| format!("could not run {program}: {e}"))?;
     Ok((out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned()))
+        String::from_utf8_lossy(&out.stderr).into_owned(), pid))
 }
 
 fn norm_url(url: Option<String>) -> String {
@@ -1154,8 +1160,8 @@ pub extern "C" fn pt_run_hidden(program: *const c_char,
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
         match run_hidden(&program, &args) {
-            Ok((code, stdout, stderr)) => json_string(
-                &serde_json::json!({"ok": true, "code": code,
+            Ok((code, stdout, stderr, pid)) => json_string(
+                &serde_json::json!({"ok": true, "code": code, "pid": pid,
                     "stdout": stdout, "stderr": stderr,
                     "mode": "create_no_window"})),
             Err(e) => json_string(&serde_json::json!(

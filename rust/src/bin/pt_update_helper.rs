@@ -27,11 +27,27 @@ struct Job {
 fn log(job: &Job, msg: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true).append(true).open(&job.log) {
-        let _ = writeln!(f, "helper: {msg}");
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs()).unwrap_or(0);
+        let _ = writeln!(f, "epoch={secs} helper: {msg}");
     }
 }
 
-fn wait_pid(pid: u32) {
+fn base(path: &str) -> String {
+    let b = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    b.chars().filter(|c| c.is_ascii_alphanumeric()
+        || matches!(c, '.' | '_' | '+' | '@' | '-')).collect()
+}
+
+fn wait_pid(job: &Job, pid: u32) {
+    // One spawn line for the poller (it respawns every 100ms;
+    // logging each would bury the log).
+    log(job, &format!(
+        "spawn app=PaperTrail pid=unknown parent_pid={} exe=tasklist.exe \
+         args=[/FI PID-eq-{pid} /NH] flags=create_no_window \
+         trigger=helper-wait-for-app-exit repeats=polled",
+        std::process::id()));
     // Poll existence via tasklist-free approach: OpenProcess
     // would need windows-sys; use `tasklist` hidden instead.
     for _ in 0..600 {
@@ -78,7 +94,10 @@ fn relaunch(job: &Job) {
         cmd.creation_flags(0x0800_0000 | 0x0000_0008);
     }
     match cmd.spawn() {
-        Ok(c) => log(job, &format!("relaunched pid={}", c.id())),
+        Ok(c) => log(job, &format!(
+            "spawn app=PaperTrail pid={} parent_pid={} exe={} args=[] \
+             flags=create_no_window|detached trigger=helper-relaunch",
+            c.id(), std::process::id(), base(&job.exe))),
         Err(e) => log(job, &format!("relaunch failed: {e}")),
     }
 }
@@ -87,9 +106,11 @@ fn main() {
     let Some(job_path) = std::env::args().nth(1) else { return };
     let Ok(text) = std::fs::read_to_string(&job_path) else { return };
     let Ok(job) = serde_json::from_str::<Job>(&text) else { return };
-    log(&job, &format!("start mode={} pid={} flags=create_no_window|detached",
-        job.mode, job.pid));
-    wait_pid(job.pid);
+    log(&job, &format!(
+        "start app=PaperTrail pid={} parent_pid={} exe=pt_update_helper.exe \
+         mode={} flags=create_no_window|detached trigger=update-helper-{}",
+        std::process::id(), job.pid, job.mode, job.mode));
+    wait_pid(&job, job.pid);
     std::thread::sleep(std::time::Duration::from_secs(1));
     let install_dir = PathBuf::from(&job.install_dir);
     let backup = PathBuf::from(&job.backup_dir);
@@ -103,6 +124,8 @@ fn main() {
             log(&job, "rollback: no backup exe, nothing restored");
         }
         relaunch(&job);
+        log(&job, &format!("exit app=PaperTrail pid={} mode=rollback",
+            std::process::id()));
         return;
     }
     // update
@@ -121,19 +144,50 @@ fn main() {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let status = cmd.output();
+    cmd.stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let status = match cmd.spawn() {
+        Ok(mut child) => {
+            log(&job, &format!(
+                "spawn app=PaperTrail pid={} parent_pid={} exe={} \
+                 args=[/S /D=<path>] flags=create_no_window \
+                 trigger=helper-installer",
+                child.id(), std::process::id(), base(&installer)));
+            // Heartbeat while the installer runs: a hang shows
+            // as heartbeats with no exit line, naming the pid.
+            let started = std::time::Instant::now();
+            let mut last_beat = started;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => break Ok(st),
+                    Ok(None) => {
+                        if last_beat.elapsed().as_secs() >= 15 {
+                            last_beat = std::time::Instant::now();
+                            log(&job, &format!(
+                                "heartbeat installer pid={} elapsed_s={}",
+                                child.id(), started.elapsed().as_secs()));
+                        }
+                        std::thread::sleep(
+                            std::time::Duration::from_millis(200));
+                    }
+                    Err(e) => break Err(e),
+                }
+            }
+        }
+        Err(e) => Err(e),
+    };
     let mut landed = false;
     match &status {
-        Ok(out) => {
-            log(&job, &format!("installer exit={:?} code={:?}",
-                out.status, out.status.code()));
+        Ok(st) => {
+            log(&job, &format!("installer exit={st:?} code={:?}",
+                st.code()));
             let new_mark = std::fs::read_to_string(
                 install_dir.join("version.txt")).unwrap_or_default();
             let new_ver = new_mark.split_whitespace().next()
                 .unwrap_or("").to_string();
             log(&job, &format!(
                 "proof old_mark={old_mark:?} new_mark={new_mark:?}"));
-            landed = out.status.success()
+            landed = st.success()
                 && Path::new(&job.exe).exists()
                 && Some(&new_ver) == job.expected_version.as_ref()
                 && (old_mark.trim().is_empty()
@@ -161,5 +215,7 @@ fn main() {
         }
     }
     relaunch(&job);
+    log(&job, &format!("exit app=PaperTrail pid={} mode=update landed={landed}",
+        std::process::id()));
     let _ = std::fs::remove_file(&job_path);
 }

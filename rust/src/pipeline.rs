@@ -310,7 +310,14 @@ fn sample_nvidia_smi() -> Option<(f32, Option<u64>)> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let out = cmd.output().ok()?;
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let child = cmd.spawn().ok()?;
+    crate::spawnlog::log_spawn(Some(child.id()), "nvidia-smi",
+        &["--query-gpu=utilization.gpu,memory.used",
+          "--format=csv,noheader,nounits"],
+        "create_no_window", "gpu-probe", true);
+    let out = child.wait_with_output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -357,10 +364,16 @@ fn sample_amd_sysfs(device: &std::path::Path) -> Option<(f32, Option<u64>)> {
 }
 
 fn sample_macos_ioreg() -> Option<f32> {
-    let out = std::process::Command::new("ioreg")
+    let child = std::process::Command::new("ioreg")
         .args(["-r", "-c", "IOAccelerator", "-d", "1"])
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
         .ok()?;
+    crate::spawnlog::log_spawn(Some(child.id()), "ioreg",
+        &["-r", "-c", "IOAccelerator", "-d", "1"],
+        "none", "gpu-probe", true);
+    let out = child.wait_with_output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -393,11 +406,17 @@ fn parse_ioreg_utilization(text: &str) -> Option<f32> {
 #[cfg(windows)]
 fn sample_windows_pdh() -> Option<f32> {
     use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new("typeperf")
+    let child = std::process::Command::new("typeperf")
         .args(["\\GPU Engine(*)\\Utilization Percentage", "-sc", "1"])
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
         .ok()?;
+    crate::spawnlog::log_spawn(Some(child.id()), "typeperf",
+        &["GPU-Engine-Utilization", "-sc", "1"],
+        "create_no_window", "gpu-probe", true);
+    let out = child.wait_with_output().ok()?;
     if !out.status.success() { return None; }
     parse_typeperf_gpu(&String::from_utf8_lossy(&out.stdout))
 }
@@ -456,6 +475,10 @@ pub fn sample_live_gpu() -> Option<(f32, Option<u64>, Option<u64>)> {
                 cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
             }
             let mut child = cmd.spawn().ok()?;
+            crate::spawnlog::log_spawn(Some(child.id()), "nvidia-smi",
+                &["--query-gpu=utilization.gpu,memory.used,memory.total",
+                  "--format=csv,noheader,nounits"],
+                "create_no_window", "gpu-live-probe", true);
             let t = Instant::now();
             let out = loop {
                 match child.try_wait() {

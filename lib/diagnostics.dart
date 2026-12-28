@@ -91,6 +91,62 @@ String redactLogPaths(String message) {
   return out;
 }
 
+
+/// Sanitize one spawn argument for the log: paths keep only
+/// their basename, URLs and scripts collapse to a marker,
+/// secret-shaped values are redacted, long values truncate.
+/// Pure, unit-testable.
+String sanitizeSpawnArg(String arg) {
+  var a = arg.trim();
+  if (a.isEmpty) return "''";
+  final lower = a.toLowerCase();
+  if (lower.startsWith('http://') || lower.startsWith('https://')) {
+    return '<url>';
+  }
+  if (RegExp(r'(password|passwd|token|secret|api[_-]?key|authorization)',
+          caseSensitive: false)
+      .hasMatch(a)) {
+    return '<redacted>';
+  }
+  // key=value / key:path forms: sanitize the value half.
+  final eq = a.indexOf('=');
+  if (eq > 0 && !a.startsWith('/')) {
+    return '${a.substring(0, eq + 1)}${sanitizeSpawnArg(a.substring(eq + 1))}';
+  }
+  if (a.contains('\n') || a.length > 120) {
+    return '<script len=${a.length}>';
+  }
+  if (a.contains('\\') || a.contains('/')) {
+    final base = a.split(RegExp(r'[\\/]')).last;
+    final clean = base.replaceAll(RegExp(r'[^A-Za-z0-9._+@-]'), '');
+    return clean.isEmpty ? '<path>' : '<path>/$clean';
+  }
+  return a.replaceAll(RegExp(r'\s+'), '_');
+}
+
+/// One spawn log line naming app, child pid, parent pid, exe
+/// basename, sanitized args, creation flags/mode, and the
+/// trigger (parent context) — enough to pin a stray console
+/// window to the exact spawn that made it. The diagnostics
+/// timestamp prefixes it when logged. Pure, unit-testable.
+String spawnLogLine({
+  required String app,
+  required int? childPid,
+  required int parentPid,
+  required String exe,
+  required List<String> args,
+  required String flags,
+  required String trigger,
+}) {
+  final base = exe.split(RegExp(r'[\\/]')).last;
+  final cleanBase =
+      base.replaceAll(RegExp(r'[^A-Za-z0-9._+@-]'), '');
+  final shownArgs = args.map(sanitizeSpawnArg).join(' ');
+  return 'spawn app=$app pid=${childPid ?? 'unknown'} '
+      'parent_pid=$parentPid exe=${cleanBase.isEmpty ? '<exe>' : cleanBase} '
+      'args=[$shownArgs] flags=$flags trigger=$trigger';
+}
+
 /// Last [maxLines] lines of [text], capped at [maxBytes]
 /// characters from the end. Pure, unit-testable.
 String logTail(String text, {int maxLines = 200, int maxBytes = 32768}) {

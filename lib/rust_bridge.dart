@@ -214,8 +214,9 @@ class RustBridge {
 
   /// Run a console tool hidden, capturing output. Windows
   /// Dart Process.run flashes a console; this never does.
-  /// Returns (exitCode, stdout, stderr); throws on spawn fail.
-  static (int, String, String) runHiddenSync(
+  /// Returns (exitCode, stdout, stderr, childPid) — the pid
+  /// lands in the caller's spawn log line; throws on spawn fail.
+  static (int, String, String, int) runHiddenSync(
       String program, List<String> args) {
     final lib = _open();
     final fn = lib.lookupFunction<
@@ -232,7 +233,8 @@ class RustBridge {
       }
       return ((result['code'] as num?)?.toInt() ?? -1,
           (result['stdout'] as String?) ?? '',
-          (result['stderr'] as String?) ?? '');
+          (result['stderr'] as String?) ?? '',
+          (result['pid'] as num?)?.toInt() ?? 0);
     } finally {
       calloc.free(p1);
       calloc.free(p2);

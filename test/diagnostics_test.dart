@@ -134,6 +134,36 @@ void main() {
     });
   });
 
+  group('spawn logging', () {
+    test('sanitizeSpawnArg hides paths, urls, secrets, scripts', () {
+      expect(sanitizeSpawnArg(r'C:\Users\someone\ollama.exe'),
+          '<path>/ollama.exe');
+      expect(sanitizeSpawnArg('https://example.com/x?token=1'), '<url>');
+      expect(sanitizeSpawnArg('token=abc'), '<redacted>');
+      expect(sanitizeSpawnArg('/D=C:\\Users\\someone\\PaperTrail'),
+          '/D=<path>/PaperTrail');
+      expect(sanitizeSpawnArg('x' * 200), '<script len=200>');
+      expect(sanitizeSpawnArg('serve'), 'serve');
+    });
+
+    test('spawnLogLine names app pid exe args flags trigger', () {
+      final line = spawnLogLine(
+        app: 'PaperTrail',
+        childPid: 42,
+        parentPid: 7,
+        exe: r'C:\Users\someone\ollama.exe',
+        args: ['serve'],
+        flags: 'create_no_window|detached',
+        trigger: 'ollama-serve',
+      );
+      expect(line, contains('spawn app=PaperTrail pid=42 parent_pid=7'));
+      expect(line, contains('exe=ollama.exe args=[serve]'));
+      expect(line, contains('flags=create_no_window|detached'));
+      expect(line, contains('trigger=ollama-serve'));
+      expect(line, isNot(contains('someone')));
+    });
+  });
+
   group('instrumentation helpers', () {
     test('shortFingerprint trims the digest', () {
       expect(

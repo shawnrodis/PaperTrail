@@ -192,6 +192,7 @@ const String macUpdateHelperScript = r'''#!/bin/sh
 PID="$1"; TARGET="$2"; STAGED="$3"; BACKUP="$4"; LOG="$5"; DMG="$6"
 EXE_NAME="$7"; PENDING="$8"; MARKER="$9"
 exec >>"$LOG" 2>&1
+echo "helper: start app=PaperTrail pid=$$ parent_pid=$PID exe=sh args=[<path>/papertrail-update-helper.sh] flags=detached trigger=update-mac-helper"
 echo "helper: waiting for pid $PID"
 i=0
 while kill -0 "$PID" 2>/dev/null; do
@@ -235,7 +236,9 @@ if ! open "$TARGET"; then
   rollback
   exit 1
 fi
+echo "spawn app=PaperTrail pid=unknown parent_pid=$$ exe=open args=[<path>/PaperTrail.app] flags=none trigger=helper-relaunch"
 echo "helper: update installed and relaunched"
+echo "helper: exit app=PaperTrail pid=$$ mode=update"
 # Backup bundle is kept until the new build proves its first
 # launch (crash-on-first-launch guard in the app deletes it).
 rm -f "$DMG"
@@ -279,6 +282,7 @@ String windowsUpdateBatScript({
   required String installedMarker,
   required String backupDir,
   required String expectedVersion,
+  required String logPath,
 }) {
   return '@echo off\r\n'
       'setlocal\r\n'
@@ -290,13 +294,20 @@ String windowsUpdateBatScript({
       'set "PT_MARKER=$installedMarker"\r\n'
       'set "PT_BACKUP=$backupDir"\r\n'
       'set "PT_VERSION=$expectedVersion"\r\n'
+      'set "PT_LOG=$logPath"\r\n'
+      'echo %DATE% %TIME% helper: bat-fallback start mode=update parent_pid=%PT_PID% flags=create_no_window trigger=update-install-bat-fallback >>"%PT_LOG%"\r\n'
+      'echo %DATE% %TIME% spawn app=PaperTrail pid=unknown parent_pid=%PT_PID% exe=powershell.exe args=[-NoProfile -Command Wait-Process] flags=inherit-hidden-console trigger=bat-wait-for-app-exit >>"%PT_LOG%"\r\n'
       'powershell -NoProfile -Command "try { Wait-Process -Id %PT_PID% -Timeout 60 -ErrorAction Stop } catch {}" >nul 2>&1\r\n'
+      'echo %DATE% %TIME% spawn app=PaperTrail pid=unknown exe=timeout.exe args=[/t 1 /nobreak] flags=inherit-hidden-console trigger=bat-settle >>"%PT_LOG%"\r\n'
       'timeout /t 1 /nobreak >nul\r\n'
       'set "PT_OLDMARK="\r\n'
       'if exist "%PT_INSTDIR%\\version.txt" set /p PT_OLDMARK=<"%PT_INSTDIR%\\version.txt"\r\n'
       'if exist "%PT_BACKUP%" rmdir /s /q "%PT_BACKUP%" >nul 2>&1\r\n'
-      'robocopy "%PT_INSTDIR%" "%PT_BACKUP%" /E /NFL /NDL /NJH /NJS /NP >nul 2>&1\r\n'
+      'echo %DATE% %TIME% spawn app=PaperTrail pid=unknown exe=robocopy.exe args=[<path> <path> /E /R:1 /W:1] flags=inherit-hidden-console trigger=bat-backup >>"%PT_LOG%"\r\n'
+      'robocopy "%PT_INSTDIR%" "%PT_BACKUP%" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP >nul 2>&1\r\n'
+      'echo %DATE% %TIME% spawn app=PaperTrail pid=unknown exe=PaperTrail-Setup.exe args=[/S /D=<path>] flags=start-wait trigger=bat-installer heartbeat=waiting >>"%PT_LOG%"\r\n'
       'start /wait "" "%PT_INSTALLER%" /S /D=%PT_INSTDIR%\r\n'
+      'echo %DATE% %TIME% helper: installer exited rc=%ERRORLEVEL% >>"%PT_LOG%"\r\n'
       'set PT_RC=%ERRORLEVEL%\r\n'
       'if not "%PT_RC%"=="0" goto failed\r\n'
       'if not exist "%PT_EXE%" goto failed\r\n'
@@ -311,9 +322,12 @@ String windowsUpdateBatScript({
       'goto relaunch\r\n'
       ':failed\r\n'
       'del "%PT_PENDING%" >nul 2>&1\r\n'
-      'if exist "%PT_BACKUP%\\papertrail_flutter.exe" robocopy "%PT_BACKUP%" "%PT_INSTDIR%" /MIR /NFL /NDL /NJH /NJS /NP >nul 2>&1\r\n'
+      'echo %DATE% %TIME% spawn app=PaperTrail pid=unknown exe=robocopy.exe args=[<path> <path> /MIR /R:1 /W:1] flags=inherit-hidden-console trigger=bat-rollback-restore >>"%PT_LOG%"\r\n'
+      'if exist "%PT_BACKUP%\\papertrail_flutter.exe" robocopy "%PT_BACKUP%" "%PT_INSTDIR%" /MIR /R:1 /W:1 /NFL /NDL /NJH /NJS /NP >nul 2>&1\r\n'
       ':relaunch\r\n'
+      'echo %DATE% %TIME% spawn app=PaperTrail pid=unknown exe=papertrail_flutter.exe args=[] flags=start trigger=bat-relaunch >>"%PT_LOG%"\r\n'
       'start "" "%PT_EXE%"\r\n'
+      'echo %DATE% %TIME% helper: bat-fallback exit mode=update >>"%PT_LOG%"\r\n'
       'del "%~f0"\r\n';
 }
 
@@ -327,6 +341,7 @@ String windowsRollbackBatScript({
   required String installDir,
   required String exePath,
   required String backupDir,
+  required String logPath,
 }) {
   return '@echo off\r\n'
       'setlocal\r\n'
@@ -334,10 +349,17 @@ String windowsRollbackBatScript({
       'set "PT_INSTDIR=$installDir"\r\n'
       'set "PT_EXE=$exePath"\r\n'
       'set "PT_BACKUP=$backupDir"\r\n'
+      'set "PT_LOG=$logPath"\r\n'
+      'echo %DATE% %TIME% helper: bat-fallback start mode=rollback parent_pid=%PT_PID% flags=create_no_window trigger=update-rollback-bat-fallback >>"%PT_LOG%"\r\n'
+      'echo %DATE% %TIME% spawn app=PaperTrail pid=unknown parent_pid=%PT_PID% exe=powershell.exe args=[-NoProfile -Command Wait-Process] flags=inherit-hidden-console trigger=bat-wait-for-app-exit >>"%PT_LOG%"\r\n'
       'powershell -NoProfile -Command "try { Wait-Process -Id %PT_PID% -Timeout 60 -ErrorAction Stop } catch {}" >nul 2>&1\r\n'
+      'echo %DATE% %TIME% spawn app=PaperTrail pid=unknown exe=timeout.exe args=[/t 1 /nobreak] flags=inherit-hidden-console trigger=bat-settle >>"%PT_LOG%"\r\n'
       'timeout /t 1 /nobreak >nul\r\n'
-      'if exist "%PT_BACKUP%\\papertrail_flutter.exe" robocopy "%PT_BACKUP%" "%PT_INSTDIR%" /MIR /NFL /NDL /NJH /NJS /NP >nul 2>&1\r\n'
+      'echo %DATE% %TIME% spawn app=PaperTrail pid=unknown exe=robocopy.exe args=[<path> <path> /MIR /R:1 /W:1] flags=inherit-hidden-console trigger=bat-rollback-restore >>"%PT_LOG%"\r\n'
+      'if exist "%PT_BACKUP%\\papertrail_flutter.exe" robocopy "%PT_BACKUP%" "%PT_INSTDIR%" /MIR /R:1 /W:1 /NFL /NDL /NJH /NJS /NP >nul 2>&1\r\n'
+      'echo %DATE% %TIME% spawn app=PaperTrail pid=unknown exe=papertrail_flutter.exe args=[] flags=start trigger=bat-relaunch >>"%PT_LOG%"\r\n'
       'start "" "%PT_EXE%"\r\n'
+      'echo %DATE% %TIME% helper: bat-fallback exit mode=rollback >>"%PT_LOG%"\r\n'
       'del "%~f0"\r\n';
 }
 
@@ -349,6 +371,7 @@ const String macRollbackHelperScript = r'''#!/bin/sh
 # argv: pid target backup log
 PID="$1"; TARGET="$2"; BACKUP="$3"; LOG="$4"
 exec >>"$LOG" 2>&1
+echo "helper: start app=PaperTrail pid=$$ parent_pid=$PID exe=sh args=[<path>/papertrail-rollback-helper.sh] flags=detached trigger=update-rollback-mac-helper"
 echo "rollback: waiting for pid $PID"
 i=0
 while kill -0 "$PID" 2>/dev/null; do
@@ -360,8 +383,10 @@ if [ ! -e "$BACKUP" ]; then echo "rollback: no backup bundle"; open "$TARGET"; e
 rm -rf "$TARGET"
 mv "$BACKUP" "$TARGET"
 xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null
+echo "spawn app=PaperTrail pid=unknown parent_pid=$$ exe=open args=[<path>/PaperTrail.app] flags=none trigger=helper-relaunch"
 open "$TARGET"
 echo "rollback: old build restored and relaunched"
+echo "helper: exit app=PaperTrail pid=$$ mode=rollback"
 exit 0
 ''';
 

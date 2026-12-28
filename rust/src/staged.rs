@@ -266,6 +266,9 @@ fn spawn_helper() -> Result<HelperProc, String> {
     let stdin = child.stdin.take().ok_or("staged helper: no stdin")?;
     let stdout = BufReader::new(
         child.stdout.take().ok_or("staged helper: no stdout")?);
+    crate::spawnlog::log_spawn(Some(child.id()),
+        &helper.to_string_lossy(), &["--serve"], "none",
+        "staged-helper-start", false);
     crate::progress::log_line(
         "staged: helper started (ONNX sessions load once, reused per page)".into());
     Ok(HelperProc { child, stdin, stdout, served: 0 })
@@ -370,8 +373,14 @@ fn unload_helper() -> String {
                         Err(_) => break,
                     }
                 }
+                let helper_pid = proc_.child.id();
                 let _ = proc_.child.kill();
-                let _ = proc_.child.wait();
+                let status = proc_.child.wait().ok();
+                crate::spawnlog::log_spawn(Some(helper_pid),
+                    "papertrail-staged-helper", &["--serve"],
+                    &format!("exit_status={:?}",
+                        status.and_then(|s| s.code())),
+                    "staged-helper-exit", false);
                 format!("staged helper unloaded (pages_served={served})")
             }
             None => "staged helper not running".into(),
