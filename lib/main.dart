@@ -193,15 +193,15 @@ Future<void> _initDiagnostics(Settings s) async {
 Directory downloadsDir() {
   if (Platform.isWindows) {
     try {
-      final r = Process.runSync('reg', [
+      final (code, out, _) = RustBridge.runHiddenSync('reg', [
         'query',
         r'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders',
         '/v',
         '{374DE290-123F-4565-9164-39C4925E467B}',
       ]);
-      if (r.exitCode == 0) {
+      if (code == 0) {
         final m = RegExp(r'REG_(?:EXPAND_)?SZ\s+(.+)$', multiLine: true)
-            .firstMatch(r.stdout.toString());
+            .firstMatch(out);
         var path = m?.group(1)?.trim() ?? '';
         path = path.replaceAllMapped(RegExp(r'%([^%]+)%'), (mm) {
           return Platform.environment[mm.group(1)] ?? mm.group(0)!;
@@ -299,6 +299,7 @@ class UpdateState {
   String etag;
   String failedFingerprint;
   int failedCount;
+  int failedAtMs; // last failure; quarantine expires, never permanent
   // Version whose post-update changelog note is pending, and
   // whether it was dismissed. Set when a self-update lands.
   String changelogVersion;
@@ -309,6 +310,7 @@ class UpdateState {
     this.etag = '',
     this.failedFingerprint = '',
     this.failedCount = 0,
+    this.failedAtMs = 0,
     this.changelogVersion = '',
     this.changelogDismissed = false,
   });
@@ -404,6 +406,7 @@ Future<UpdateState> loadUpdateState() async {
       state.failedFingerprint =
           (j['failedFingerprint'] as String?) ?? '';
       state.failedCount = (j['failedCount'] as int?) ?? 0;
+      state.failedAtMs = (j['failedAtMs'] as int?) ?? 0;
       state.changelogVersion = (j['changelogVersion'] as String?) ?? '';
       state.changelogDismissed = j['changelogDismissed'] as bool? ?? false;
     }
@@ -420,6 +423,7 @@ Future<void> saveUpdateState(UpdateState state) async {
       'etag': state.etag,
       'failedFingerprint': state.failedFingerprint,
       'failedCount': state.failedCount,
+      'failedAtMs': state.failedAtMs,
       'changelogVersion': state.changelogVersion,
       'changelogDismissed': state.changelogDismissed,
     }));
@@ -1284,10 +1288,13 @@ class _HomePageState extends State<HomePage>
       if (File(c).existsSync() || Directory(c).existsSync()) return c;
     }
     try {
-      final r = await Process.run(
-          Platform.isWindows ? 'where' : 'which', ['ollama']);
-      if (r.exitCode == 0) {
-        final first = (r.stdout as String).trim().split('\n').first.trim();
+      final (code, out) = Platform.isWindows
+          ? () { final r = RustBridge.runHiddenSync('where', ['ollama']);
+              return (r.$1, r.$2); }()
+          : await Process.run('which', ['ollama'])
+              .then((r) => (r.exitCode, r.stdout as String));
+      if (code == 0) {
+        final first = out.trim().split('\n').first.trim();
         if (first.isNotEmpty) return first;
       }
     } catch (_) {}
@@ -1779,10 +1786,9 @@ $i.Size=[System.Runtime.InteropServices.Marshal]::SizeOf($i)
 [void][PTWin]::GetMonitorInfo($m,[ref]$i)
 if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -and $r.B -ge $i.Monitor.B){'true'}else{'false'}
 ''';
-        final r = await Process.run(
-                'powershell', ['-NoProfile', '-Command', script])
-            .timeout(const Duration(seconds: 10));
-        return r.stdout.toString().trim() == 'true';
+        final (_, out, _) = RustBridge.runHiddenSync(
+            'powershell', ['-NoProfile', '-Command', script]);
+        return out.trim() == 'true';
       }
       if (Platform.isMacOS) {
         const script = 'tell application "System Events" to set frontApp '
@@ -1916,6 +1922,19 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
   /// backup, block that build from auto-reinstalling, exit.
   /// Not landed: count the failure (auto-blocked after two).
   Future<void> _reconcilePendingUpdate() async {
+    try {
+      final helperLog = File(p.join(Directory.systemTemp.path,
+          'papertrail-update-helper.log'));
+      if (await helperLog.exists()) {
+        final lines = (await helperLog.readAsString())
+            .trim().split('\n');
+        for (final line in lines.length > 12
+            ? lines.sublist(lines.length - 12) : lines) {
+          diag.log('update $line');
+        }
+        await helperLog.delete();
+      }
+    } catch (_) {}
     final pending = await loadPendingUpdate();
     if (pending == null || pending.fingerprint.isEmpty) {
       // No pending record: an installed marker left by a build
@@ -1971,6 +1990,8 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
         diag.flush();
         _updateState.failedFingerprint = pending.fingerprint;
         _updateState.failedCount = 2;
+        _updateState.failedAtMs =
+            DateTime.now().millisecondsSinceEpoch;
         await saveUpdateState(_updateState);
         await clearPendingUpdate();
         try {
@@ -1992,12 +2013,17 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
     diag.log('update: v${pending.version} did not land; '
         'counting the failure');
     diag.flush();
-    if (_updateState.failedFingerprint == pending.fingerprint) {
+    final quarantineExpired = _updateState.failedAtMs > 0 &&
+        DateTime.now().millisecondsSinceEpoch - _updateState.failedAtMs >
+            const Duration(hours: 24).inMilliseconds;
+    if (_updateState.failedFingerprint == pending.fingerprint &&
+        !quarantineExpired) {
       _updateState.failedCount++;
     } else {
       _updateState.failedFingerprint = pending.fingerprint;
       _updateState.failedCount = 1;
     }
+    _updateState.failedAtMs = DateTime.now().millisecondsSinceEpoch;
     await saveUpdateState(_updateState);
     await clearPendingUpdate();
     try {
@@ -2014,6 +2040,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
     if (_updateState.failedFingerprint == pending.fingerprint) {
       _updateState.failedFingerprint = '';
       _updateState.failedCount = 0;
+      _updateState.failedAtMs = 0;
     }
     _updateState.changelogVersion = appVersion;
     _updateState.changelogDismissed = false;
@@ -2039,6 +2066,26 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
   /// exit; the helper restores the backup and relaunches the
   /// old build. If the helper cannot spawn, keep running the
   /// new build rather than stranding the user with nothing.
+  /// Spawn the GUI update helper (no console at all) from a
+  /// temp copy, so the installer can overwrite the install
+  /// folder. Returns pid, or null when the helper exe is not
+  /// present (build from before it shipped) — caller falls
+  /// back to the .bat for that one transition update.
+  Future<int?> _spawnUpdateHelper(Map<String, dynamic> job) async {
+    final helperSrc = File(p.join(p.dirname(Platform.resolvedExecutable),
+        'pt_update_helper.exe'));
+    if (!await helperSrc.exists()) return null;
+    final helperCopy = File(p.join(
+        Directory.systemTemp.path, 'pt_update_helper.exe'));
+    await helperSrc.copy(helperCopy.path);
+    final jobFile = File(p.join(
+        Directory.systemTemp.path, 'papertrail-update-job.json'));
+    job['log'] = p.join(Directory.systemTemp.path,
+        'papertrail-update-helper.log');
+    await jobFile.writeAsString(jsonEncode(job));
+    return RustBridge.spawnHiddenExe(helperCopy.path, jobFile.path);
+  }
+
   Future<void> _rollbackPending(PendingUpdate pending) async {
     try {
       if (Platform.isMacOS) {
@@ -2065,6 +2112,19 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
       } else {
         final exePath = Platform.resolvedExecutable;
         final installDir = p.dirname(exePath);
+        final helperPid = await _spawnUpdateHelper({
+          'mode': 'rollback',
+          'pid': pid,
+          'install_dir': installDir,
+          'exe': exePath,
+          'backup_dir': pending.backupPath,
+        });
+        if (helperPid != null) {
+          diag.log('update rollback: helper spawned pid=$helperPid '
+              'mode=create_no_window|detached exe=pt_update_helper.exe');
+          diag.flush();
+          exit(0);
+        }
         final paths = [installDir, exePath, pending.backupPath];
         if (!paths.every(windowsPathSafeForBat)) return;
         final bat = File(
@@ -2141,9 +2201,17 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
       // A build that failed to land / crashed on first launch
       // is not auto-retried; manual Check/Reinstall still
       // installs it.
+      // Quarantine is per-fingerprint and expires after 24h:
+      // a same-version patch that failed to land must not
+      // block auto-retry forever, and a new fingerprint is
+      // never blocked by an old one's failures.
       blocked = !manual &&
           _updateState.failedFingerprint == fingerprint &&
-          _updateState.failedCount >= 2;
+          _updateState.failedCount >= 2 &&
+          _updateState.failedAtMs > 0 &&
+          DateTime.now().millisecondsSinceEpoch -
+                  _updateState.failedAtMs <
+              const Duration(hours: 24).inMilliseconds;
       _updateFailures = 0;
       _setUpdateDiag('checked ${DateTime.now().toIso8601String()}, '
           'latest v$tag, running v$appVersion, '
@@ -2160,7 +2228,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
           _recordLatestAsset(tag, latest.asset, latest.expected);
           updateIsPatch = patched;
           updateStatus = blocked
-              ? 'Update v$tag failed before, so it will not auto-retry. Use Reinstall / patch to try again.'
+              ? 'Update v$tag failed before; auto-retry pauses for a day. Use Reinstall / patch to try now.'
               : updateIsPatch
                   ? 'Patched build available — v$tag was rebuilt since you installed it.'
                   : 'Update available: v$tag (you have v$appVersion).';
@@ -2531,6 +2599,35 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
     ];
     if (paths.every(windowsPathSafeForBat)) {
       try {
+        final helperPid = await _spawnUpdateHelper({
+          'mode': 'update',
+          'pid': pid,
+          'installer': installer.path,
+          'install_dir': installDir,
+          'exe': exePath,
+          'pending_marker': pending.path,
+          'installed_marker': marker.path,
+          'backup_dir': backupDir,
+          'expected_version': updateTag ?? '',
+        });
+        if (helperPid != null) {
+          if (!mounted) return;
+          setState(() {
+            updateDownloading = false;
+            updateStage =
+                'Installing — PaperTrail will quit, update silently, and relaunch…';
+            updateStatus = updateStage!;
+          });
+          diag.log('update install: silent Windows installer handed '
+              'off, quitting to install and relaunch, '
+              '${shortFingerprint(updateFingerprint)}');
+          _logSessionEnd('update-install');
+          _unloadModel();
+          diag.log('update install: helper spawned pid=$helperPid '
+              'mode=create_no_window|detached exe=pt_update_helper.exe');
+          diag.flush();
+          exit(0);
+        }
         final bat =
             File(p.join(Directory.systemTemp.path, 'PaperTrail-update.bat'));
         await bat.writeAsString(windowsUpdateBatScript(
@@ -2787,15 +2884,21 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
 
   Future<void> _copyDiagnosticsLog() async {
     try {
-      final text = diag.readAll();
+      final text = diag.copyText();
       if (text.isEmpty) {
         setState(() => _diagStatus = 'Log is empty — nothing to copy yet.');
         return;
       }
       await Clipboard.setData(ClipboardData(text: text));
+      final back = await Clipboard.getData(Clipboard.kTextPlain);
+      final ok = back?.text == text;
+      diag.log('diagnostics copy: chars=${text.length} '
+          'readback=${back?.text?.length ?? 0} ok=$ok');
       if (!mounted) return;
-      setState(() => _diagStatus =
-          'Log copied (${text.length} characters). Paste it wherever it was asked for.');
+      setState(() => _diagStatus = ok
+          ? 'Log copied (${text.length} characters, newest lines). '
+              'Paste it wherever it was asked for.'
+          : 'Copy may not have landed — clipboard readback differed.');
     } catch (e) {
       if (mounted) {
         setState(() => _diagStatus = 'Could not copy log: $e');
@@ -2838,7 +2941,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
         await file.writeAsString('');
       }
       if (Platform.isWindows) {
-        await Process.start('cmd', ['/c', 'start', '', diag.path]);
+        await Process.start('explorer.exe', ['/select,${diag.path}']);
       } else if (Platform.isMacOS) {
         await Process.start('open', [diag.path]);
       } else {

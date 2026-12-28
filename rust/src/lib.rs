@@ -131,6 +131,52 @@ fn spawn_hidden_bat(bat_path: &str) -> Result<u32, String> {
     }
 }
 
+/// Spawn a GUI exe (the update helper temp copy) with no
+/// console: CREATE_NO_WINDOW | DETACHED_PROCESS. No cmd, no
+/// bat — nothing that can show an empty console window.
+fn spawn_hidden_exe(program: &str, arg: &str) -> Result<u32, String> {
+    if program.trim().is_empty() {
+        return Err("empty program path".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let child = std::process::Command::new(program)
+            .arg(arg)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000 | 0x0000_0008)
+            .spawn()
+            .map_err(|e| format!("could not spawn helper: {e}"))?;
+        Ok(child.id())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = arg;
+        Err("hidden exe spawn is Windows-only".into())
+    }
+}
+
+/// Run a console tool (reg/where/powershell) capturing output,
+/// CREATE_NO_WINDOW so Dart's Process.run console flash never
+/// happens. Returns (code, stdout, stderr, pid).
+fn run_hidden(program: &str, args: &[String])
+    -> Result<(i32, String, String), String> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output()
+        .map_err(|e| format!("could not run {program}: {e}"))?;
+    Ok((out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned()))
+}
+
 fn norm_url(url: Option<String>) -> String {
     url.unwrap_or_else(|| DEFAULT_OLLAMA_URL.to_string())
         .trim_end_matches('/')
@@ -1074,6 +1120,50 @@ pub extern "C" fn pt_spawn_hidden_bat(bat_path: *const c_char) -> *mut c_char {
     });
     to_c_string(result.unwrap_or_else(|_| {
         "{\"ok\":false,\"error\":\"internal panic in pt_spawn_hidden_bat\"}"
+            .to_string()
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn pt_spawn_hidden_exe(program: *const c_char,
+                                      arg: *const c_char) -> *mut c_char {
+    let result = std::panic::catch_unwind(|| {
+        let program = cstr_to_string(program).unwrap_or_default();
+        let arg = cstr_to_string(arg).unwrap_or_default();
+        match spawn_hidden_exe(&program, &arg) {
+            Ok(pid) => json_string(&serde_json::json!(
+                {"ok": true, "pid": pid,
+                 "mode": "create_no_window|detached"})),
+            Err(e) => json_string(&serde_json::json!(
+                {"ok": false, "error": e})),
+        }
+    });
+    to_c_string(result.unwrap_or_else(|_| {
+        "{\"ok\":false,\"error\":\"internal panic in pt_spawn_hidden_exe\"}"
+            .to_string()
+    }))
+}
+
+/// args_json: JSON array of strings.
+#[no_mangle]
+pub extern "C" fn pt_run_hidden(program: *const c_char,
+                                args_json: *const c_char) -> *mut c_char {
+    let result = std::panic::catch_unwind(|| {
+        let program = cstr_to_string(program).unwrap_or_default();
+        let args: Vec<String> = cstr_to_string(args_json)
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        match run_hidden(&program, &args) {
+            Ok((code, stdout, stderr)) => json_string(
+                &serde_json::json!({"ok": true, "code": code,
+                    "stdout": stdout, "stderr": stderr,
+                    "mode": "create_no_window"})),
+            Err(e) => json_string(&serde_json::json!(
+                {"ok": false, "error": e})),
+        }
+    });
+    to_c_string(result.unwrap_or_else(|_| {
+        "{\"ok\":false,\"error\":\"internal panic in pt_run_hidden\"}"
             .to_string()
     }))
 }

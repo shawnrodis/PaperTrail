@@ -258,7 +258,27 @@ class DiagnosticsLog {
   /// Recent log tail for crash reports. Never throws.
   String tail({int maxLines = 200}) => logTail(readAll(), maxLines: maxLines);
 
-  /// Whole current log (buffer flushed first), for Copy log.
+  /// Newest ~24k chars for Copy log, whole lines, with a
+  /// copied-at header. Copying the whole log put the newest
+  /// lines at the tail, where paste targets truncate — every
+  /// paste showed the oldest head (same bug Companion had).
+  String copyText() {
+    final all = readAll();
+    if (all.isEmpty) return '';
+    final lines = all.split('\n');
+    var start = lines.length;
+    var chars = 0;
+    while (start > 0 && chars + lines[start - 1].length + 1 <= 24000) {
+      start--;
+      chars += lines[start].length + 1;
+    }
+    final kept = lines.length - start;
+    return 'PaperTrail diagnostics (copied '
+        '${DateTime.now().toIso8601String()}, newest $kept of '
+        '${lines.length} lines)\n${lines.sublist(start).join('\n')}';
+  }
+
+  /// Whole current log (buffer flushed first).
   /// Returns '' when there is nothing yet. Never throws.
   String readAll() {
     try {

@@ -189,6 +189,56 @@ class RustBridge {
     }
   }
 
+  /// Spawn the update helper exe copy with no console
+  /// (CREATE_NO_WINDOW|DETACHED). Returns helper pid.
+  static int spawnHiddenExe(String program, String arg) {
+    final lib = _open();
+    final fn = lib.lookupFunction<
+        ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>, ffi.Pointer<Utf8>),
+        ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>, ffi.Pointer<Utf8>)>(
+        'pt_spawn_hidden_exe');
+    final p1 = program.toNativeUtf8();
+    final p2 = arg.toNativeUtf8();
+    try {
+      final result = _decode(_readAndFree(lib, fn(p1, p2)));
+      if (result['ok'] != true) {
+        throw StateError(
+            (result['error'] as String?) ?? 'helper spawn failed');
+      }
+      return (result['pid'] as num?)?.toInt() ?? 0;
+    } finally {
+      calloc.free(p1);
+      calloc.free(p2);
+    }
+  }
+
+  /// Run a console tool hidden, capturing output. Windows
+  /// Dart Process.run flashes a console; this never does.
+  /// Returns (exitCode, stdout, stderr); throws on spawn fail.
+  static (int, String, String) runHiddenSync(
+      String program, List<String> args) {
+    final lib = _open();
+    final fn = lib.lookupFunction<
+        ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>, ffi.Pointer<Utf8>),
+        ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>, ffi.Pointer<Utf8>)>(
+        'pt_run_hidden');
+    final p1 = program.toNativeUtf8();
+    final p2 = jsonEncode(args).toNativeUtf8();
+    try {
+      final result = _decode(_readAndFree(lib, fn(p1, p2)));
+      if (result['ok'] != true) {
+        throw StateError(
+            (result['error'] as String?) ?? 'run hidden failed');
+      }
+      return ((result['code'] as num?)?.toInt() ?? -1,
+          (result['stdout'] as String?) ?? '',
+          (result['stderr'] as String?) ?? '');
+    } finally {
+      calloc.free(p1);
+      calloc.free(p2);
+    }
+  }
+
   /// Request cancellation (pt_cancel).
   static void cancel() {
     try {
