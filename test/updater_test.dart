@@ -302,4 +302,50 @@ void main() {
           isFalse);
     });
   });
+
+  group('landed proof and auto-retry backoff', () {
+    test('bat fallback clears proof mark, identical stamp can land', () {
+      final bat = windowsUpdateBatScript(
+        pid: 1,
+        installerPath: r'C:\Temp\PaperTrail-Setup-v0.3.0.exe',
+        installDir: r'C:\Users\x\AppData\Local\PaperTrail',
+        exePath: r'C:\Users\x\AppData\Local\PaperTrail\papertrail_flutter.exe',
+        pendingMarker: r'C:\Temp\pending.txt',
+        installedMarker: r'C:\Temp\installed.txt',
+        backupDir: r'C:\Temp\PaperTrail-rollback',
+        expectedVersion: '0.3.0',
+      );
+      expect(bat, contains(r'del "%PT_INSTDIR%\version.txt"'));
+      // No content-change requirement: reinstalling the
+      // identical build rewrites the identical stamp.
+      expect(bat, isNot(contains('PT_NEWMARK%"=="%PT_OLDMARK')));
+    });
+    test('per-fingerprint backoff: 1h then 24h, manual bypasses', () {
+      const now = 100000000000;
+      bool blocked(int count, int ageMs, {bool manual = false}) =>
+          autoRetryBlocked(
+            manual: manual,
+            fingerprint: 'fp-a',
+            failedFingerprint: 'fp-a',
+            failedCount: count,
+            failedAtMs: now - ageMs,
+            nowMs: now,
+          );
+      expect(blocked(1, 30 * 60 * 1000), isTrue);
+      expect(blocked(1, 2 * 60 * 60 * 1000), isFalse);
+      expect(blocked(2, 2 * 60 * 60 * 1000), isTrue);
+      expect(blocked(2, 25 * 60 * 60 * 1000), isFalse);
+      expect(blocked(2, 1000, manual: true), isFalse);
+      expect(
+          autoRetryBlocked(
+            manual: false,
+            fingerprint: 'fp-b',
+            failedFingerprint: 'fp-a',
+            failedCount: 5,
+            failedAtMs: now,
+            nowMs: now,
+          ),
+          isFalse);
+    });
+  });
 }

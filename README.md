@@ -15,6 +15,16 @@ copy from, not just look at.
 
 ## What's new in v0.3.0
 
+Patched (2026-12-28): fixed a self-update loop. Reinstalling
+the identical build rewrote the identical version marker, so
+the landed proof could never pass and the update installed,
+rolled back, and repeated. The helper now clears the marker
+before installing, so a recreated marker proves the install
+landed; version.txt also carries the build stamp now.
+Automatic retry after a failed landing backs off per build
+(1 hour, then a day); manual Check/Reinstall still retries
+right away. Same v0.3.0, rebuilt in place.
+
 Patched (2026-12-28): diagnostics and update-check hardening.
 The log now carries arch/pid/hidden at startup, update check
 start/result with catalog age and last successful check, a

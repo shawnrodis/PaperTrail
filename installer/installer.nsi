@@ -10,6 +10,13 @@
 
 !define APP_NAME "PaperTrail"
 !define APP_VERSION "0.3.0"
+; Build stamp (git sha) passed by CI: makensis /DBUILD_STAMP=<sha>.
+; version.txt carries it so a same-version patch mark names
+; the exact build, not only a second-resolution compile time
+; in the runner timezone.
+!ifndef BUILD_STAMP
+  !define BUILD_STAMP "dev"
+!endif
 !define APP_PUBLISHER "Shawn Rodis"
 !define APP_URL "https://github.com/shawnrodis/PaperTrail"
 
@@ -69,9 +76,11 @@ Section "PaperTrail" SecApp
   Delete "$INSTDIR\data\app.so.old"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   ; Build marker the updater uses to prove a new build landed
-  ; (version + compile date/time; a same-version patch changes it).
+  ; (version + build stamp + compile date/time). The helper
+  ; clears it before installing, so a recreated mark proves
+  ; the install even when reinstalling the identical build.
   FileOpen $0 "$INSTDIR\version.txt" w
-  FileWrite $0 "${APP_VERSION} ${__DATE__} ${__TIME__}"
+  FileWrite $0 "${APP_VERSION} ${BUILD_STAMP} ${__DATE__} ${__TIME__}"
   FileClose $0
 
   ; Add/Remove Programs entry (per-user).

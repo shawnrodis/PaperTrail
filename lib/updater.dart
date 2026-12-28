@@ -305,6 +305,13 @@ String windowsUpdateBatScript({
       'if exist "%PT_BACKUP%" rmdir /s /q "%PT_BACKUP%" >nul 2>&1\r\n'
       'echo %DATE% %TIME% spawn app=PaperTrail pid=unknown exe=robocopy.exe args=[<path> <path> /E /R:2 /W:2] flags=inherit-hidden-console trigger=bat-backup >>"%PT_LOG%"\r\n'
       'robocopy "%PT_INSTDIR%" "%PT_BACKUP%" /E /R:2 /W:2 /NFL /NDL /NJH /NJS /NP >nul 2>&1\r\n'
+      // Clear the proof mark after backup: a recreated
+      // version.txt proves the installer wrote into this
+      // dir even when its content is identical (reinstalling
+      // the same build rewrites the same compile stamp, and
+      // requiring a content change looped forever).
+      'del "%PT_INSTDIR%\\version.txt" >nul 2>&1\r\n'
+      'echo %DATE% %TIME% helper: proof mark cleared old_mark=%PT_OLDMARK% >>"%PT_LOG%"\r\n'
       'echo %DATE% %TIME% spawn app=PaperTrail pid=unknown exe=PaperTrail-Setup.exe args=[/S /D=<path>] flags=bounded-wait-300s trigger=bat-installer heartbeat=waiting >>"%PT_LOG%"\r\n'
       // Bounded installer wait (5 min, then kill + rc 124 ->
       // rollback): an unbounded start /wait left a hung bat
@@ -321,7 +328,7 @@ String windowsUpdateBatScript({
       'set "PT_NEWVER="\r\n'
       'for /f "tokens=1" %%V in ("%PT_NEWMARK%") do set "PT_NEWVER=%%V"\r\n'
       'if not "%PT_NEWVER%"=="%PT_VERSION%" goto failed\r\n'
-      'if not "%PT_OLDMARK%"=="" if "%PT_NEWMARK%"=="%PT_OLDMARK%" goto failed\r\n'
+      'echo %DATE% %TIME% helper: proof old_mark=%PT_OLDMARK% new_mark=%PT_NEWMARK% >>"%PT_LOG%"\r\n'
       'move /Y "%PT_PENDING%" "%PT_MARKER%" >nul 2>&1\r\n'
       'del "%PT_INSTALLER%" >nul 2>&1\r\n'
       'goto relaunch\r\n'
@@ -515,6 +522,27 @@ bool shouldRebaselineInstalled({
     return true;
   }
   return false;
+}
+
+/// Persisted per-fingerprint auto-retry backoff: after one
+/// failed landing, automatic retry waits 1h; after two or
+/// more, 24h. Manual Check/Reinstall always retries. A new
+/// fingerprint is never blocked by an old one's failures,
+/// and a legacy failure with no timestamp retries. Pure.
+bool autoRetryBlocked({
+  required bool manual,
+  required String fingerprint,
+  required String failedFingerprint,
+  required int failedCount,
+  required int failedAtMs,
+  required int nowMs,
+}) {
+  if (manual || fingerprint != failedFingerprint) return false;
+  if (failedCount <= 0 || failedAtMs <= 0) return false;
+  final windowMs = failedCount >= 2
+      ? const Duration(hours: 24).inMilliseconds
+      : const Duration(hours: 1).inMilliseconds;
+  return nowMs - failedAtMs < windowMs;
 }
 
 /// Machine role for the diagnostics line: a hostname

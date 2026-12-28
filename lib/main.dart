@@ -2476,13 +2476,14 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
       // a same-version patch that failed to land must not
       // block auto-retry forever, and a new fingerprint is
       // never blocked by an old one's failures.
-      blocked = !manual &&
-          _updateState.failedFingerprint == fingerprint &&
-          _updateState.failedCount >= 2 &&
-          _updateState.failedAtMs > 0 &&
-          DateTime.now().millisecondsSinceEpoch -
-                  _updateState.failedAtMs <
-              const Duration(hours: 24).inMilliseconds;
+      blocked = autoRetryBlocked(
+        manual: manual,
+        fingerprint: fingerprint,
+        failedFingerprint: _updateState.failedFingerprint,
+        failedCount: _updateState.failedCount,
+        failedAtMs: _updateState.failedAtMs,
+        nowMs: DateTime.now().millisecondsSinceEpoch,
+      );
       _updateFailures = 0;
       _updateState.lastSuccessfulCheckMs =
           DateTime.now().millisecondsSinceEpoch;
