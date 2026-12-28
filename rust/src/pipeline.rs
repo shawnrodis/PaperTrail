@@ -299,13 +299,18 @@ impl Nvml {
 }
 
 fn sample_nvidia_smi() -> Option<(f32, Option<u64>)> {
-    let out = std::process::Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=utilization.gpu,memory.used",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-        .ok()?;
+    let mut cmd = std::process::Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=utilization.gpu,memory.used",
+        "--format=csv,noheader,nounits",
+    ]);
+    // No console flash from the GUI app (same as typeperf).
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -440,11 +445,17 @@ pub fn sample_live_gpu() -> Option<(f32, Option<u64>, Option<u64>)> {
         GpuBackend::NvidiaSmi => {
             // Timeout-bounded: a wedged driver query must not
             // stall the progress poll / live stats.
-            let mut child = std::process::Command::new("nvidia-smi")
-                .args(["--query-gpu=utilization.gpu,memory.used,memory.total",
-                       "--format=csv,noheader,nounits"])
-                .stdout(std::process::Stdio::piped())
-                .spawn().ok()?;
+            let mut cmd = std::process::Command::new("nvidia-smi");
+            cmd.args(["--query-gpu=utilization.gpu,memory.used,memory.total",
+                      "--format=csv,noheader,nounits"])
+                .stdout(std::process::Stdio::piped());
+            // Polled while converting: never flash a console.
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            }
+            let mut child = cmd.spawn().ok()?;
             let t = Instant::now();
             let out = loop {
                 match child.try_wait() {

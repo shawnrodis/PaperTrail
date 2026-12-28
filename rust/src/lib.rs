@@ -95,6 +95,42 @@ fn json_string<T: Serialize>(v: &T) -> String {
         .unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":\"json: {e}\"}}"))
 }
 
+/// Spawn a Windows update/rollback .bat helper with NO console
+/// window, returning the cmd pid. Dart's Process.start with
+/// ProcessStartMode.detached is DETACHED_PROCESS: cmd gets
+/// NO console at all, so every console child the .bat runs
+/// (powershell Wait-Process, timeout, robocopy) allocates
+/// its own visible console — the stray empty window that
+/// sat on screen for the whole install. CREATE_NO_WINDOW
+/// gives cmd a hidden console its children inherit; it is the same spawn
+/// UtilityCloset/Picket use for their .bat/helper. The .bat
+/// itself is unchanged: it still waits for this app to exit,
+/// installs/rolls back, and relaunches. Dropping the Child
+/// handle does not kill it, so the helper outlives us.
+fn spawn_hidden_bat(bat_path: &str) -> Result<u32, String> {
+    if bat_path.trim().is_empty() {
+        return Err("empty .bat path".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let child = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg(bat_path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .spawn()
+            .map_err(|e| format!("could not spawn update helper: {e}"))?;
+        Ok(child.id())
+    }
+    #[cfg(not(windows))]
+    {
+        Err("hidden .bat spawn is Windows-only".into())
+    }
+}
+
 fn norm_url(url: Option<String>) -> String {
     url.unwrap_or_else(|| DEFAULT_OLLAMA_URL.to_string())
         .trim_end_matches('/')
@@ -1023,6 +1059,25 @@ pub extern "C" fn pt_ollama_check(url: *const c_char, model: *const c_char) -> *
     }))
 }
 
+/// JSON: {"ok": true, "pid": n, "mode": "create_no_window"} or
+/// {"ok": false, "error": "..."}. See spawn_hidden_bat.
+#[no_mangle]
+pub extern "C" fn pt_spawn_hidden_bat(bat_path: *const c_char) -> *mut c_char {
+    let result = std::panic::catch_unwind(|| {
+        let path = cstr_to_string(bat_path).unwrap_or_default();
+        match spawn_hidden_bat(&path) {
+            Ok(pid) => json_string(&serde_json::json!(
+                {"ok": true, "pid": pid, "mode": "create_no_window"})),
+            Err(e) => json_string(&serde_json::json!(
+                {"ok": false, "error": e})),
+        }
+    });
+    to_c_string(result.unwrap_or_else(|_| {
+        "{\"ok\":false,\"error\":\"internal panic in pt_spawn_hidden_bat\"}"
+            .to_string()
+    }))
+}
+
 /// Request cancellation of the running conversion/retry.
 #[no_mangle]
 pub extern "C" fn pt_cancel() { progress::request_cancel(); }
@@ -1614,6 +1669,40 @@ pub extern "C" fn pt_self_test_last(out_dir: *const c_char) -> *mut c_char {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spawn_hidden_bat_rejects_empty_path() {
+        assert!(spawn_hidden_bat("").is_err());
+        assert!(spawn_hidden_bat("   ").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn spawn_hidden_bat_runs_the_bat() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-hidden-bat-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("ran.txt");
+        let bat = dir.join("helper.bat");
+        std::fs::write(
+            &bat,
+            format!("@echo off\r\necho ok> \"{}\"\r\n", marker.display()),
+        )
+        .unwrap();
+        let pid = spawn_hidden_bat(&bat.to_string_lossy()).unwrap();
+        assert!(pid > 0);
+        for _ in 0..100 {
+            if marker.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(marker.exists(), "hidden .bat helper never ran");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn missing_input_is_json_error_not_panic() {

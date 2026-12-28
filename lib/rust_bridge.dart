@@ -163,6 +163,32 @@ class RustBridge {
     }
   }
 
+  /// Spawn a Windows update/rollback .bat helper with no
+  /// console window (Rust CREATE_NO_WINDOW), returning the
+  /// cmd pid. Dart's Process.start detached gives cmd no
+  /// console, so the .bat's console children (powershell,
+  /// timeout, robocopy) each opened a visible empty window
+  /// for the whole install. Throws on failure so the caller keeps
+  /// its existing fallback (manual installer / keep running).
+  static int spawnHiddenBat(String batPath) {
+    final lib = _open();
+    final fn = lib.lookupFunction<
+        ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>),
+        ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>)>(
+        'pt_spawn_hidden_bat');
+    final ptr = batPath.toNativeUtf8();
+    try {
+      final result = _decode(_readAndFree(lib, fn(ptr)));
+      if (result['ok'] != true) {
+        throw StateError(
+            (result['error'] as String?) ?? 'helper spawn failed');
+      }
+      return (result['pid'] as num?)?.toInt() ?? 0;
+    } finally {
+      calloc.free(ptr);
+    }
+  }
+
   /// Request cancellation (pt_cancel).
   static void cancel() {
     try {

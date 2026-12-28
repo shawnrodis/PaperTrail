@@ -2075,8 +2075,10 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
           exePath: exePath,
           backupDir: pending.backupPath,
         ));
-        await Process.start('cmd', ['/C', bat.path],
-            mode: ProcessStartMode.detached);
+        final helperPid = RustBridge.spawnHiddenBat(bat.path);
+        diag.log('update rollback: helper spawned pid=$helperPid '
+            'mode=create_no_window bat=${p.basename(bat.path)}');
+        diag.flush();
         exit(0);
       }
     } catch (e) {
@@ -2554,8 +2556,10 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
         _logSessionEnd('update-install');
         _unloadModel();
         diag.flush();
-        await Process.start('cmd', ['/C', bat.path],
-            mode: ProcessStartMode.detached);
+        final helperPid = RustBridge.spawnHiddenBat(bat.path);
+        diag.log('update install: helper spawned pid=$helperPid '
+            'mode=create_no_window bat=${p.basename(bat.path)}');
+        diag.flush();
         exit(0);
       } catch (_) {
         // Fall through to the manual installer below.
