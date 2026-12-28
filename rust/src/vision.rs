@@ -532,8 +532,10 @@ impl VisionClient {
                 scanned page. Transcribe EVERY printed word visible in \
                 this strip, verbatim: accents, punctuation and spelling \
                 exactly as printed — never add an accent, diacritic or \
-                letter the source does not print (garantia stays \
-                garantia), and never fix a printed typo. \
+                letter the source does not print, and never fix a \
+                printed typo. A strip with no printed words (barcode \
+                bars, blank margin, artwork) returns an empty blocks \
+                list. \
                 Reply with ONLY a JSON object {\"blocks\":[...]}. One block \
                 per paragraph, heading, list, or filled section bar — \
                 NEVER one block per line. Each block: {\"kind\":\"text\" \

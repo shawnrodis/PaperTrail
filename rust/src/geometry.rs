@@ -172,10 +172,10 @@ fn upright_evidence(img: &RgbImage) -> (f64, usize) {
         rows[bin] += 1;
     }
     // Line bands: contiguous ink rows, merging 1-bin gaps
-    // (dotted i's, accents).
-    let mut centroid_sum = 0.0f64;
-    let mut centroid_weight = 0.0f64;
-    let mut bands = 0usize;
+    // (dotted i's, accents). Every band is recorded; which
+    // bands count as text is decided below.
+    // (start, last, height, ink, centroid fraction)
+    let mut all_bands: Vec<(usize, usize, usize, u32, f64)> = Vec::new();
     let mut i = 0;
     while i < h_bins {
         if rows[i] == 0 {
@@ -199,32 +199,81 @@ fn upright_evidence(img: &RgbImage) -> (f64, usize) {
         }
         let band_h = last_ink + 1 - start;
         let ink: u32 = rows[start..=last_ink].iter().sum();
-        if (3..=60).contains(&band_h) && ink >= 20 {
-            bands += 1;
+        if band_h >= 3 && ink >= 20 {
             let centroid: f64 = rows[start..=last_ink]
                 .iter()
                 .enumerate()
                 .map(|(j, &c)| (j as f64 + 0.5) * c as f64)
                 .sum::<f64>()
                 / ink as f64;
-            let frac = centroid / band_h as f64;
-            centroid_sum += (frac - 0.5) * ink as f64;
-            centroid_weight += ink as f64;
+            all_bands.push((start, last_ink, band_h, ink,
+                            centroid / band_h as f64));
         }
     }
+    // Text bands: line-height bands, excluding outliers far
+    // taller than the median line — a barcode at a receipt's
+    // foot is one tall dense band, and counting it as text
+    // (centroid weight plus footer ink) flipped an upright
+    // narrow receipt 180 degrees (2026-12-28 self-test:
+    // score -0.19 over 22 bands, barcode band 58 bins tall
+    // against 11-15 bin text lines).
+    let mut text_bands: Vec<_> = all_bands.iter()
+        .filter(|b| b.2 <= 60).copied().collect();
+    if !text_bands.is_empty() {
+        let mut heights: Vec<usize> =
+            text_bands.iter().map(|b| b.2).collect();
+        heights.sort_unstable();
+        let median_h = heights[heights.len() / 2] as f64;
+        let cap = (median_h * 2.5).max(median_h + 6.0);
+        text_bands.retain(|b| b.2 as f64 <= cap);
+    }
+    let bands = text_bands.len();
+    let centroid_weight: f64 =
+        text_bands.iter().map(|b| b.3 as f64).sum();
     let centroid_signal = if centroid_weight > 0.0 {
-        centroid_sum / centroid_weight * 4.0
+        text_bands.iter()
+            .map(|b| (b.4 - 0.5) * b.3 as f64).sum::<f64>()
+            / centroid_weight * 4.0
     } else {
         0.0
     };
-    // Header/footer ink balance.
+    // Header/footer ink balance. With text bands to judge
+    // by, every band (banner, photo, barcode included)
+    // contributes at most a few text lines' worth of ink,
+    // so one heavy graphic at the foot cannot outweigh a
+    // page of header text. Without text bands (merged
+    // columns/banners) the raw strip balance stands; the
+    // band-count gate keeps it from flipping a page alone.
     let strip = (h_bins / 8).max(1);
-    let top: u32 = rows[..strip.min(h_bins)].iter().sum();
-    let bottom: u32 = rows[h_bins.saturating_sub(strip)..].iter().sum();
-    let header_signal = if top + bottom > 0 {
-        (top as f64 - bottom as f64) / (top + bottom) as f64 * 0.5
+    let header_signal = if text_bands.is_empty() {
+        let top: u32 = rows[..strip.min(h_bins)].iter().sum();
+        let bottom: u32 =
+            rows[h_bins.saturating_sub(strip)..].iter().sum();
+        if top + bottom > 0 {
+            (top as f64 - bottom as f64) / (top + bottom) as f64 * 0.5
+        } else {
+            0.0
+        }
     } else {
-        0.0
+        let mut inks: Vec<u32> =
+            text_bands.iter().map(|b| b.3).collect();
+        inks.sort_unstable();
+        let cap = inks[inks.len() / 2] as f64 * 3.0;
+        let (mut top, mut bottom) = (0.0f64, 0.0f64);
+        for b in &all_bands {
+            let centre = (b.0 + b.1) as f64 / 2.0;
+            let ink = (b.3 as f64).min(cap);
+            if centre < strip as f64 {
+                top += ink;
+            } else if centre >= (h_bins - strip) as f64 {
+                bottom += ink;
+            }
+        }
+        if top + bottom > 0.0 {
+            (top - bottom) / (top + bottom) * 0.5
+        } else {
+            0.0
+        }
     };
     (centroid_signal + header_signal, bands)
 }
@@ -670,5 +719,46 @@ mod tests {
         image::imageops::overlay(&mut half, &text_page(760, 500), 20, 20);
         let (out3, cropped3) = auto_crop(&half);
         assert!(!cropped3 && out3.width() == 800 && out3.height() == 1000);
+    }
+    #[test]
+    fn narrow_receipt_with_foot_barcode_is_not_flipped() {
+        // 2026-12-28 self-test narrow-receipt-long: text in
+        // the top half, a heavy barcode at the foot. The
+        // barcode band counted as a text band and as footer
+        // ink, scored the upright page -0.19, and flipped it
+        // 180 degrees; OCR then read it upside down.
+        let mut img = RgbImage::from_pixel(500, 2000, Rgb([255, 255, 255]));
+        let mut y = 60;
+        while y < 900 {
+            let mut x = 90;
+            while x < 380 {
+                for yy in y..y + 12 { for xx in x..x + 30 {
+                    img.put_pixel(xx, yy, Rgb([0, 0, 0]));
+                } }
+                x += 42;
+            }
+            y += 44;
+        }
+        // Barcode: tall dense bars near the foot + digits.
+        let mut x = 110;
+        while x < 400 {
+            for yy in 1700..1900 { for xx in x..x + 5 {
+                img.put_pixel(xx, yy, Rgb([0, 0, 0]));
+            } }
+            x += 11;
+        }
+        let mut x = 130;
+        while x < 380 {
+            for yy in 1920..1934 { for xx in x..x + 16 {
+                img.put_pixel(xx, yy, Rgb([0, 0, 0]));
+            } }
+            x += 26;
+        }
+        let (score, bands) = upright_evidence(&img);
+        assert!(bands >= 8, "bands {bands}");
+        assert!(score > -0.12, "upright receipt score {score}");
+        let (_, fix) = correct_geometry(&img);
+        assert!(!fix.notes.iter().any(|n| n.contains("upside-down")),
+            "{:?}", fix.notes);
     }
 }

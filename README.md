@@ -15,6 +15,22 @@ copy from, not just look at.
 
 ## What's new in v0.3.0
 
+Patched (2026-12-28): facsimile fixes from the deep
+self-test. A long narrow receipt is no longer flipped
+upside down — its foot barcode counted as footer ink and
+fooled the orientation check. An invoice table's borders
+no longer read as text columns, so recovery stops
+re-asking the page as column strips and duplicating the
+header and amounts (a spacing-collapsed duplicate header
+is also recognised now). A photo caption whose words occur
+in the article above it is kept instead of dropping as a
+duplicate. Faded low-contrast lines snap at full size,
+a bold capital at a label's start is not read as a printed
+bullet, barcode digits under a barcode are regrouped as
+printed, a "2 Ib" unit reads as "2 lb", and the recovery
+prompt no longer carries an example word that leaked into
+barcode strips. Same v0.3.0, rebuilt in place.
+
 Patched (2026-12-27): the staged layout models now stay
 loaded for the whole session on Mac too — the bundled helper
 used to restart and reload every model for each page; it now

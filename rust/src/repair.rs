@@ -458,7 +458,22 @@ fn dedupe_blocks(layout: &mut PageLayout, notes: &mut Vec<String>) {
                         == norm_text(&texts[j])
                     && ((a.bbox.y0 + a.bbox.y1) / 2.0
                         - (b.bbox.y0 + b.bbox.y1) / 2.0).abs() < 0.03;
-                if token_sets[i].len() > token_sets[j].len()
+                // A spacing-collapsed copy has FEWER tokens
+                // than the spaced original ("EXAMPLESERVICESLLC"
+                // is one token), so the smaller-copy guard
+                // must let a squash-contained, shorter block
+                // through to the containment check below.
+                let squash_contained = {
+                    let squash = |t: &str| -> String {
+                        t.to_lowercase().chars()
+                            .filter(|c| c.is_alphanumeric()).collect()
+                    };
+                    let (si, sj) = (squash(&texts[i]), squash(&texts[j]));
+                    si.len() >= 8 && si.len() < sj.len()
+                        && sj.contains(&si)
+                };
+                if (token_sets[i].len() > token_sets[j].len()
+                        && !squash_contained)
                     || (token_sets[i].len() == token_sets[j].len() && i > j
                         && !(a.kind == BlockKind::SectionBar
                              && b.kind == BlockKind::Text)
@@ -473,10 +488,29 @@ fn dedupe_blocks(layout: &mut PageLayout, notes: &mut Vec<String>) {
                     && b.kind == BlockKind::SectionBar {
                     continue;
                 }
-                let contained = token_containment(
+                let mut contained = token_containment(
                     &token_sets[i], &token_sets[j]);
                 if contained < 0.85 {
-                    continue;
+                    // Spacing-collapsed copy: a recovery strip
+                    // returned the invoice header as
+                    // "EXAMPLESERVICESLLC / Invoice1042", so
+                    // token containment against the staged
+                    // "EXAMPLE SERVICES LLC / Invoice 1042"
+                    // stopped at 4/5 and both headers stayed
+                    // (2026-12-28 self-test). Alphanumeric-only
+                    // containment sees through the lost spaces;
+                    // the position/scale guards below still
+                    // decide whether it is really a copy.
+                    let squash = |t: &str| -> String {
+                        t.to_lowercase().chars()
+                            .filter(|c| c.is_alphanumeric()).collect()
+                    };
+                    let (si, sj) = (squash(&texts[i]), squash(&texts[j]));
+                    if si.len() >= 8 && sj.contains(&si) {
+                        contained = 1.0;
+                    } else {
+                        continue;
+                    }
                 }
                 // A section bar / badge whose title words also
                 // occur in the body text below it is printed
@@ -585,11 +619,20 @@ fn dedupe_blocks(layout: &mut PageLayout, notes: &mut Vec<String>) {
                 // paragraph contained in a combined block at
                 // larger area is legit structure, not a copy.
                 if heading_prefix { continue; }
+                // Area ratio alone is not scale evidence: a
+                // caption under a photo is a small box whose
+                // words mostly occur in the article above it
+                // ("The new reading room on opening day." —
+                // 6 of 7 tokens in the body), and dropping it
+                // on area ratio lost the caption entirely
+                // (2026-12-28 self-test newsletter). A real
+                // miniature/fragment copy is at a wildly
+                // different font size, or short.
                 let scale_dup = !heading_prefix
                     && texts[i].trim().chars().count() >= 4
-                    && (token_sets[i].len() <= 6
-                        || a.bbox.area() < b.bbox.area() / 3.0)
-                    && (font_ratio > 1.7 || area_ratio > 3.0);
+                    && (font_ratio > 1.7
+                        || (token_sets[i].len() <= 6
+                            && area_ratio > 3.0));
                 if inter > 0.10 * smaller_area || y_band || near_band
                     || (!single_fuzzy && (table_copy
                         || same_band_exact || column_tail
@@ -836,6 +879,57 @@ pub fn repair_layout_page(layout: &mut PageLayout, page_h_pt: f32) -> Vec<String
                     block.text = lines.join("\n");
                     notes.push(
                         "auto-repair: stripped transcribed form-field underscores (the rule block draws the line)".into());
+                }
+            }
+        }
+    }
+
+    // 0c. Barcode digit caption + unit confusable.
+    //     EAN-13 human-readable digits print grouped
+    //     ("8 901234 567890"); OCR joins them into one
+    //     13-digit token, which is neither the printed text
+    //     nor searchable as printed (2026-12-28 thermal /
+    //     narrow receipts). Only a standalone 13-digit block
+    //     directly under a crop (the barcode) is regrouped —
+    //     a 13-digit number in prose is left alone. And a
+    //     standalone "Ib" after a number is the OCR reading
+    //     of "lb" (shipping label "2 Ib").
+    {
+        let crop_boxes: Vec<crate::layout::BBox> = layout.blocks.iter()
+            .filter(|b| b.kind.is_crop()).map(|b| b.bbox).collect();
+        for block in layout.blocks.iter_mut() {
+            if block.kind != BlockKind::Text { continue; }
+            let t = block.text.trim();
+            if t.len() == 13 && t.chars().all(|c| c.is_ascii_digit()) {
+                let under_crop = crop_boxes.iter().any(|c| {
+                    block.bbox.y0 >= c.y1 - 0.01
+                        && block.bbox.y0 - c.y1 < 0.06
+                        && block.bbox.x1 > c.x0
+                        && block.bbox.x0 < c.x1
+                });
+                if under_crop {
+                    block.text = format!(
+                        "{} {} {}", &t[..1], &t[1..7], &t[7..]);
+                    notes.push(
+                        "auto-repair: regrouped EAN-13 barcode digits as printed (1-6-6)".into());
+                }
+            }
+            if block.text.contains(" Ib") {
+                let mut toks: Vec<&str> =
+                    block.text.split(' ').collect();
+                let mut changed = false;
+                for i in 1..toks.len() {
+                    if toks[i] == "Ib"
+                        && toks[i - 1].chars().last()
+                            .is_some_and(|c| c.is_ascii_digit()) {
+                        toks[i] = "lb";
+                        changed = true;
+                    }
+                }
+                if changed {
+                    block.text = toks.join(" ");
+                    notes.push(
+                        "auto-repair: read unit \"Ib\" after a number as \"lb\"".into());
                 }
             }
         }
@@ -1501,7 +1595,22 @@ fn regions_from_boundaries(bounds: &[f32]) -> Option<Vec<BBox>> {
 /// clusters (equal columns — model x is often compressed).
 fn column_regions(img: &RgbImage, layout: &PageLayout) -> Option<Vec<BBox>> {
     let mut bounds: Vec<f32> = line_positions(img, true, 0.22)
-        .into_iter().filter(|x| (0.15..=0.85).contains(x)).collect();
+        .into_iter().filter(|x| (0.15..=0.85).contains(x))
+        // A data table's vertical borders are long lines too:
+        // the invoice table (borders spanning 28% of the page
+        // height) read as four text columns, recovery then
+        // re-asked the page as four column strips and merged
+        // duplicated header/table fragments back in
+        // (2026-12-28 self-test, 60s page). Bounds inside a
+        // short table's span are its cell borders, not column
+        // dividers; a tall table keeps them (it may BE the
+        // column structure).
+        .filter(|x| !layout.blocks.iter().any(|b| {
+            b.kind == BlockKind::Table
+                && b.bbox.height() < 0.55
+                && *x > b.bbox.x0 && *x < b.bbox.x1
+        }))
+        .collect();
     bounds.dedup_by(|a, b| (*a - *b).abs() < 0.15);
     if let Some(r) = regions_from_boundaries(&bounds) { return Some(r); }
     // Narrow panel = one column; tile it across the page.
@@ -1958,6 +2067,23 @@ fn segment_starts_with_bullet(img: &RgbImage, seg: Band) -> bool {
     if dense_cols as f32 / blob_w < 0.55 {
         return false;
     }
+    // A bullet disc/square is about as wide as it is tall;
+    // a bold capital blob (the S of "SHIP TO:" on a
+    // shipping label, 2026-12-28 self-test: 35px wide,
+    // 48px tall) is markedly narrower than tall.
+    let (mut ink_top, mut ink_bot) = (y_hi, y_lo);
+    for x in blob_start..=blob_end {
+        for y in y_lo..y_hi {
+            if is_dark(img.get_pixel(x, y).0) {
+                ink_top = ink_top.min(y);
+                ink_bot = ink_bot.max(y);
+            }
+        }
+    }
+    if ink_bot >= ink_top
+        && blob_w < (ink_bot + 1 - ink_top) as f32 * 0.85 {
+        return false;
+    }
     // Clear gap (sparse anti-aliasing allowed), then the
     // heading text itself.
     let need_gap = ((w * 0.004) as u32).max(3);
@@ -2106,7 +2232,14 @@ fn text_segments_masked(img: &RgbImage, region: BBox,
     };
     let candidate = |x: u32, y: u32| -> bool {
         let p = img.get_pixel(x, y).0;
-        (is_dark(p) || (is_coloured(p) && lum(p) < 175))
+        // Faded print sits at lum 130-165: the old is_dark
+        // (<130) candidate saw only glyph cores, the last
+        // body line fragmented into 2px bands, snap gave the
+        // paragraph a 4-line box for 5 lines and rebuild
+        // shrank it to fit (2026-12-28 self-test
+        // noisy-low-contrast, ink ratio 0.77). The row-hit
+        // minimum below keeps speckle noise out.
+        (lum(p) < 165 || (is_coloured(p) && lum(p) < 175))
             && !masked(x as f32 / iw, y as f32 / ih)
     };
     let (x_lo, x_hi) = ((rx0 * iw) as u32, ((rx1 * iw) as u32).min(img.width()));
@@ -5581,9 +5714,21 @@ pub fn merge_region_recovery(original: &PageLayout,
             }
             // Original text the recovered strips already carry
             // (wherever it was centred) is a duplicate copy.
+            // Spacing-collapsed strip text ("EXAMPLESERVICESLLC")
+            // defeats token containment, so alphanumeric-only
+            // containment counts too (2026-12-28 invoice).
             let toks = word_tokens(&b.text);
+            let squash = |t: &str| -> String {
+                t.to_lowercase().chars()
+                    .filter(|c| c.is_alphanumeric()).collect()
+            };
+            let recovered_squash: String = recovered.iter()
+                .map(|r| squash(&r.text)).collect::<Vec<_>>().join(" ");
+            let own_squash = squash(&b.text);
             if toks.len() >= 3
-                && token_containment(&toks, &recovered_tokens) >= 0.85 {
+                && (token_containment(&toks, &recovered_tokens) >= 0.85
+                    || (own_squash.len() >= 8
+                        && recovered_squash.contains(&own_squash))) {
                 continue;
             }
         }
@@ -5967,7 +6112,7 @@ mod snap_tests {
         text_line(&mut img, 60, 550, 600, black);      // prose
         text_line(&mut img, 60, 550, 630, black);
         text_line(&mut img, 700, 1050, 160, black);    // thank-you
-        rect(&mut img, 660, 198, 675, 217, black);     // bullet
+        rect(&mut img, 660, 199, 677, 216, black);     // bullet (square disc)
         text_line(&mut img, 685, 880, 200, red);       // red heading
         text_line(&mut img, 660, 1120, 240, black);    // prose
         text_line(&mut img, 660, 1120, 270, black);
@@ -6064,7 +6209,7 @@ mod snap_tests {
         text_line(&mut img, 90, 240, 330, black);      // caption
         text_line(&mut img, 60, 550, 600, black);      // prose
         text_line(&mut img, 60, 550, 630, black);
-        rect(&mut img, 640, 168, 655, 187, black);     // bullet
+        rect(&mut img, 638, 169, 655, 186, black);     // bullet (square disc)
         text_line(&mut img, 660, 850, 170, red);       // red heading
         text_line(&mut img, 660, 1120, 210, black);    // prose
         text_line(&mut img, 660, 1120, 240, black);
@@ -6208,6 +6353,130 @@ mod snap_tests {
         assert!(masked.y1 < 440.0 / 800.0,
             "mask trimmed above digits: {masked:?}");
         assert!(masked.y1 > 0.45, "artwork still masked: {masked:?}");
+    }
+
+
+
+    #[test]
+    fn invoice_table_borders_are_not_columns() {
+        // 2026-12-28 self-test invoice: the table's vertical
+        // borders read as four text columns and recovery
+        // re-asked the page as column strips, duplicating
+        // the header and table amounts.
+        let mut img = RgbImage::from_pixel(1200, 1500, Rgb([255, 255, 255]));
+        let black = Rgb([0, 0, 0]);
+        dash_line(&mut img, 72, 360, 90, 18);
+        // Table x 72..1128, y 300..720 (28% of height).
+        for x in [72u32, 336, 600, 864, 1124] {
+            rect(&mut img, x, 300, x + 4, 720, black);
+        }
+        for y in [300u32, 405, 510, 615, 716] {
+            rect(&mut img, 72, y, 1128, y + 4, black);
+        }
+        dash_line(&mut img, 72, 700, 1080, 16);
+        let l = parse_layout(r##"{"blocks":[
+          {"kind":"text","bbox":[60,50,300,90],"text":"EXAMPLE SERVICES LLC","font_size_pt":13},
+          {"kind":"table","bbox":[60,200,940,480],"grid":true,"rows":[["Item","Hours","Rate","Amount"],["Consulting","6","$95","$570"]]},
+          {"kind":"text","bbox":[60,700,600,730],"text":"Payment due within thirty days.","font_size_pt":11}
+        ]}"##).unwrap();
+        assert!(column_regions(&img, &l).is_none(),
+            "table borders must not become columns: {:?}",
+            column_regions(&img, &l));
+    }
+
+    #[test]
+    fn newsletter_caption_survives_dedupe() {
+        // 2026-12-28 self-test newsletter: the caption's
+        // words mostly occur in the article above it, and
+        // area-ratio scale dedupe dropped it (coverage 87%).
+        let mut l = parse_layout(r##"{"blocks":[
+          {"kind":"section_bar","bbox":[40,40,960,110],"text":"THE SAMPLE GAZETTE","fill":"#7a1f24","color":"#ffffff","font_size_pt":28},
+          {"kind":"text","bbox":[40,140,600,250],"text":"Local library opens new reading room this spring, with evening hours on Thursdays and a community archive of photographs dating back to 1912. Residents are invited to bring documents for scanning during the opening week.","font_size_pt":12},
+          {"kind":"diagram","bbox":[620,140,950,430]},
+          {"kind":"text","bbox":[620,440,950,465],"text":"The new reading room on opening day.","font_size_pt":10,"italic":true}
+        ]}"##).unwrap();
+        repair_layout_page(&mut l, 792.0);
+        assert!(l.blocks.iter()
+            .any(|b| b.text.contains("opening day")),
+            "caption kept: {:?}",
+            l.blocks.iter().map(|b| &b.text).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn spacing_collapsed_header_duplicate_drops() {
+        // 2026-12-28 invoice: recovery header lost its
+        // spaces, token containment stopped at 4/5, and both
+        // headers stayed. The miniature staged copy drops.
+        let mut l = parse_layout(r##"{"blocks":[
+          {"kind":"text","bbox":[120,20,200,40],"text":"EXAMPLE SERVICES LLC\nInvoice 1042","font_size_pt":7},
+          {"kind":"text","bbox":[40,45,320,110],"text":"EXAMPLESERVICESLLC\nInvoice1042\nIssued January 3","font_size_pt":20}
+        ]}"##).unwrap();
+        repair_layout_page(&mut l, 792.0);
+        let headers: Vec<_> = l.blocks.iter()
+            .filter(|b| b.text.contains("EXAMPLE")).collect();
+        assert_eq!(headers.len(), 1, "{:?}",
+            l.blocks.iter().map(|b| &b.text).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn bold_capital_is_not_a_bullet() {
+        // 2026-12-28 shipping label: the bold S of "SHIP TO:"
+        // read as a printed bullet and a disc was prepended.
+        let mut img = RgbImage::from_pixel(800, 200, Rgb([255, 255, 255]));
+        let black = Rgb([0, 0, 0]);
+        // Full-height dense capital blob + gap + text dashes.
+        rect(&mut img, 80, 60, 118, 110, black);
+        dash_line(&mut img, 150, 500, 60, 50);
+        let seg = Band { x0: 0.09, x1: 0.65, y0: 0.28, y1: 0.57 };
+        assert!(!segment_starts_with_bullet(&img, seg),
+            "full-height capital is not a bullet");
+        // A real bullet: short disc centred in the band.
+        let mut img = RgbImage::from_pixel(800, 200, Rgb([255, 255, 255]));
+        rect(&mut img, 84, 70, 112, 100, black);
+        dash_line(&mut img, 150, 500, 60, 50);
+        assert!(segment_starts_with_bullet(&img, seg),
+            "centred disc is a bullet");
+    }
+
+    #[test]
+    fn ean_digits_and_lb_unit_repaired() {
+        let mut l = parse_layout(r##"{"blocks":[
+          {"kind":"diagram","bbox":[200,600,800,820]},
+          {"kind":"text","bbox":[300,830,700,860],"text":"8901234567890","font_size_pt":13},
+          {"kind":"text","bbox":[60,100,500,140],"text":"Priority Mail - 2 Ib","font_size_pt":16},
+          {"kind":"text","bbox":[60,200,700,240],"text":"Reference 8901234567890 for the order","font_size_pt":11}
+        ]}"##).unwrap();
+        repair_layout_page(&mut l, 792.0);
+        assert!(l.blocks.iter()
+            .any(|b| b.text == "8 901234 567890"),
+            "{:?}", l.blocks.iter().map(|b| &b.text).collect::<Vec<_>>());
+        assert!(l.blocks.iter()
+            .any(|b| b.text == "Priority Mail - 2 lb"));
+        assert!(l.blocks.iter()
+            .any(|b| b.text.contains("Reference 8901234567890")),
+            "prose digits untouched");
+    }
+
+    #[test]
+    fn faded_lines_snap_as_segments() {
+        // 2026-12-28 noisy-low-contrast: faded gray lines
+        // (lum ~150) fragmented under the is_dark candidate
+        // and the paragraph snapped to a short box.
+        let mut img = RgbImage::from_pixel(1200, 1500, Rgb([255, 255, 255]));
+        let gray = Rgb([150, 150, 150]);
+        for i in 0..5u32 {
+            let y = 300 + i * 52;
+            let mut x = 72;
+            while x < 1080 {
+                rect(&mut img, x, y, x + 42, y + 30, gray);
+                x += 58;
+            }
+        }
+        let segs = text_segments_masked(&img,
+            BBox { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 },
+            &[], &[], &[], 792.0);
+        assert_eq!(segs.len(), 5,
+            "all five faded lines are segments");
     }
 
 }

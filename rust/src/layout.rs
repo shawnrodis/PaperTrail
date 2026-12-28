@@ -1182,9 +1182,9 @@ pub fn vision_prompt_preset(
          capitalisation, units, or punctuation, and do not add bold/italic \
          the source does not have. Printed errors stay printed errors. \
          Wording is VERBATIM, typos included. Never add accents or \
-         diacritics the source does not print: if a Spanish/French column \
-         prints garantia / garantie limitee without accents, copy it \
-         without accents; a semicolon stays a semicolon, never a comma. \
+         diacritics the source does not print: an unaccented word in a \
+         Spanish/French column stays unaccented; a semicolon stays a \
+         semicolon, never a comma. \
          Copy titles letter by letter.\n\
          - ZERO added content: never add footnotes, asterisks, tip boxes, \
          labels, badges, footers, callouts, page numbers, or explanations \
