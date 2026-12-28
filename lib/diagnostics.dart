@@ -437,6 +437,40 @@ int pruneCrashLogs(Directory dir, String prefix, {int keep = 10}) {
   }
 }
 
+/// Sanitize a navigation/action name for the log: lowercase
+/// slug, no paths, URLs, or free text. Pure.
+String sanitizeActionName(String name) {
+  final slug = name
+      .toLowerCase()
+      .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
+      .replaceAll(RegExp(r'^-+|-+$'), '');
+  return slug.isEmpty ? 'unknown' : slug;
+}
+
+/// Throttle for navigation/action lines: the same action
+/// again inside [window] is suppressed (a held button or a
+/// tab swipe must not flood the log); a different action or
+/// a later repeat logs. Pure, clock injectable.
+class ActionLogThrottle {
+  ActionLogThrottle({this.window = const Duration(seconds: 2)});
+  final Duration window;
+  String? _last;
+  DateTime? _lastAt;
+  int suppressed = 0;
+
+  bool allow(String action, DateTime now) {
+    if (action == _last &&
+        _lastAt != null &&
+        now.difference(_lastAt!) < window) {
+      suppressed++;
+      return false;
+    }
+    _last = action;
+    _lastAt = now;
+    return true;
+  }
+}
+
 // ---- Instrumentation helpers ----
 
 /// Short form of an update asset fingerprint

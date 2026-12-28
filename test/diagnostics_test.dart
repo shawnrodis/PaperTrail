@@ -231,4 +231,31 @@ void main() {
           isFalse);
     });
   });
+
+  test('action names sanitize to slugs', () {
+    expect(sanitizeActionName('Check for updates!'),
+        'check-for-updates');
+    expect(sanitizeActionName(r'C:\Users\x\file.pdf'),
+        'c-users-x-file-pdf');
+    expect(sanitizeActionName(''), 'unknown');
+    expect(sanitizeActionName('---'), 'unknown');
+  });
+
+  test('action throttle suppresses rapid repeats only', () {
+    final t = ActionLogThrottle();
+    final now = DateTime(2026, 12, 28, 17);
+    expect(t.allow('nav:settings', now), isTrue);
+    expect(
+        t.allow('nav:settings',
+            now.add(const Duration(milliseconds: 500))),
+        isFalse);
+    expect(t.suppressed, 1);
+    expect(
+        t.allow('nav:about',
+            now.add(const Duration(milliseconds: 600))),
+        isTrue);
+    expect(
+        t.allow('nav:about', now.add(const Duration(seconds: 5))),
+        isTrue);
+  });
 }

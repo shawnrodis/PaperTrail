@@ -25,7 +25,7 @@ Automatic retry after a failed landing backs off per build
 (1 hour, then a day); manual Check/Reinstall still retries
 right away. Updater buttons lock with progress once pressed
 or updating, so a double-click cannot retrigger them, and
-unlock at the terminal state. Same v0.3.0, rebuilt in place.
+unlock at the terminal state. Screen-enter and major button hit/outcome lines are logged (throttled, sanitized) so a tab mismatch or dead button shows in the log. Same v0.3.0, rebuilt in place.
 
 Patched (2026-12-28): diagnostics and update-check hardening.
 The log now carries arch/pid/hidden at startup, update check

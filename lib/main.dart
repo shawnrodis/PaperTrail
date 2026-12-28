@@ -1096,6 +1096,8 @@ class _HomePageState extends State<HomePage>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _tabs = TabController(length: 3, vsync: this);
+    _tabs.addListener(
+        () => _onTabChanged(const ['Convert', 'Settings', 'About']));
     coreVersion = RustBridge.tryVersion();
     loadSettings().then((s) async {
       await _initDiagnostics(s);
@@ -1115,6 +1117,8 @@ class _HomePageState extends State<HomePage>
           'exe=${p.basename(Platform.resolvedExecutable)}, '
           'gpu=not-exposed-by-flutter');
       diag.flush();
+      _lastTabLogged = 0;
+      _logNav('Convert');
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) didChangeMetrics();
       });
@@ -1175,6 +1179,7 @@ class _HomePageState extends State<HomePage>
   Future<void> _save() => saveSettings(settings);
 
   Future<void> _resetSettings() async {
+    _logAction('reset-settings', 'hit');
     setState(() {
       settings = Settings();
       _settingsVersion++;
@@ -1231,23 +1236,27 @@ class _HomePageState extends State<HomePage>
   }
 
   Future<void> _pickPdf() async {
+    _logAction('pick-pdf', 'hit');
     final result = await FilePicker.platform.pickFiles(
       type: FileType.custom,
       allowedExtensions: ['pdf'],
     );
     final path = result?.files.single.path;
+    _logAction('pick-pdf', path == null ? 'cancelled' : 'ok');
     if (path != null) _setInput(path);
   }
 
   /// Output filename always matches the input exactly; the
   /// only choice is which folder it lands in.
   Future<void> _pickOutput() async {
+    _logAction('pick-output', 'hit');
     final input = inputPath;
     if (input == null) return;
     final dir = await FilePicker.platform.getDirectoryPath(
       dialogTitle: 'Choose output folder (filename stays '
           '${p.basename(input)})',
     );
+    _logAction('pick-output', dir == null ? 'cancelled' : 'ok');
     if (dir != null) {
       setState(() =>
           _outputController.text = p.join(dir, p.basename(input)));
@@ -1298,6 +1307,7 @@ class _HomePageState extends State<HomePage>
   }
 
   Future<void> _convert() async {
+    _logAction('convert', 'hit');
     final input = inputPath;
     var output = _outputController.text.trim();
     if (input == null || converting) return;
@@ -1458,6 +1468,7 @@ class _HomePageState extends State<HomePage>
   }
 
   Future<void> _checkOllama() async {
+    _logAction('check-ollama', 'hit');
     if (mounted) {
       setState(() {
         ollamaBusy = true;
@@ -2362,6 +2373,38 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
   DateTime? _lastCheckAttemptAt;
   Timer? _heartbeatTimer;
 
+  final ActionLogThrottle _actionThrottle = ActionLogThrottle();
+  int _lastTabLogged = -1;
+
+  /// Screen-enter line (tab mismatch diagnosis): which
+  /// screen the user is actually on, throttled/sanitized.
+  void _logNav(String screen) {
+    final name = sanitizeActionName(screen);
+    if (!_actionThrottle.allow('nav:$name', DateTime.now())) return;
+    diag.log('nav enter: screen=$name');
+    diag.flush();
+  }
+
+  /// Button hit + outcome. [result] is a short outcome slug
+  /// (started/ok/failed/skipped), never user content.
+  void _logAction(String action, String result) {
+    final name = sanitizeActionName(action);
+    if (!_actionThrottle.allow('action:$name:$result', DateTime.now())) {
+      return;
+    }
+    diag.log('action: $name result=${sanitizeActionName(result)}');
+    diag.flush();
+  }
+
+  void _onTabChanged(List<String> names) {
+    if (_tabs.indexIsChanging) return;
+    final i = _tabs.index;
+    if (i == _lastTabLogged || i < 0 || i >= names.length) return;
+    _lastTabLogged = i;
+    _logNav(names[i]);
+  }
+
+
   // Button lock: set synchronously on press / update start,
   // before any await, so a double-click in the same frame
   // cannot retrigger. Cleared only at a terminal state,
@@ -2593,6 +2636,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
   }
 
   Future<void> _dismissChangelog() async {
+    _logAction('dismiss-changelog', 'hit');
     _updateState.changelogDismissed = true;
     await saveUpdateState(_updateState);
     if (mounted) setState(() {});
@@ -3236,6 +3280,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
   // ------------------------------------------------------- diagnostics UI
 
   Future<void> _copyDiagnosticsLog() async {
+    _logAction('copy-log', 'hit');
     try {
       final text = diag.copyText();
       if (text.isEmpty) {
@@ -3263,6 +3308,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
   /// Nothing is sent by the app (no token, no API call): the
   /// user reviews/edits the form in the browser and submits.
   Future<void> _sendDiagnosticsLog() async {
+    _logAction('send-log', 'hit');
     try {
       final url = buildSendLogIssueUrl(
         repo: 'shawnrodis/PaperTrail',
@@ -3286,6 +3332,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
   }
 
   Future<void> _openDiagnosticsLog() async {
+    _logAction('open-log', 'hit');
     try {
       diag.flush();
       final file = File(diag.path);
@@ -3319,6 +3366,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
   Directory _screenshotDir() => downloadsDir();
 
   Future<void> _openScreenshotFolder() async {
+    _logAction('open-screenshot-folder', 'hit');
     final dir = _screenshotDir();
     try {
       await dir.create(recursive: true);
@@ -3332,6 +3380,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
   }
 
   Future<void> _captureAllTabs() async {
+    _logAction('capture-all', 'hit');
     if (_capturing) return;
     setState(() {
       _capturing = true;
@@ -3906,6 +3955,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
   }
 
   Future<void> _retryCurrentPage() async {
+    _logAction('retry-page', 'hit');
     final input = inputPath;
     final output = _outputController.text.trim();
     if (input == null || output.isEmpty || converting) return;
@@ -3948,6 +3998,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
   }
 
   Future<void> _undoCurrentPage() async {
+    _logAction('undo-page', 'hit');
     final output = _outputController.text.trim();
     if (output.isEmpty) return;
     try {
@@ -3970,6 +4021,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
   }
 
   Future<void> _exportBundle() async {
+    _logAction('export-bundle', 'hit');
     final input = inputPath;
     final output = _outputController.text.trim();
     if (input == null || output.isEmpty) return;
@@ -4007,6 +4059,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
   }
 
   Future<void> _runBenchmark() async {
+    _logAction('benchmark', 'hit');
     final picked = await FilePicker.platform.pickFiles(
       dialogTitle: 'Pick benchmark manifest JSON',
       type: FileType.custom,
@@ -4106,6 +4159,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
   /// queue is the bottleneck), state persisted after each item so
   /// an overnight run can resume where it stopped.
   Future<void> _runBatch() async {
+    _logAction('batch-convert', 'hit');
     if (batchRunning) return;
     // Outputs keep original filenames: ask once whether the
     // batch overwrites originals or lands in a chosen folder.
