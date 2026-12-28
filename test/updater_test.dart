@@ -101,8 +101,9 @@ void main() {
         expectedVersion: '0.2.0',
         logPath: r'C:\Temp\papertrail-update-helper.log',
       );
-      expect(bat, contains('start /wait'));
-      expect(bat, contains('/R:1 /W:1'));
+      expect(bat, contains('WaitForExit(300000)'));
+      expect(bat, isNot(contains('start /wait')));
+      expect(bat, contains('/R:2 /W:2'));
       expect(bat, contains('bat-fallback start'));
       expect(bat, contains('exe=robocopy.exe'));
       expect(bat, contains('/S /D='));
