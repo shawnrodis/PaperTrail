@@ -2067,6 +2067,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
           await _installDownloaded(File(pendingPath));
         } catch (e) {
           _setUpdateDiag('pending install failed: $e');
+          _unlockUpdater('pending install failed');
           if (mounted) {
             setState(() {
               updateDownloading = false;
@@ -2361,6 +2362,52 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
   DateTime? _lastCheckAttemptAt;
   Timer? _heartbeatTimer;
 
+  // Button lock: set synchronously on press / update start,
+  // before any await, so a double-click in the same frame
+  // cannot retrigger. Cleared only at a terminal state,
+  // with the reason logged.
+  bool _updatePressed = false;
+  bool get _updaterLocked => updateActionLocked(
+        pressed: _updatePressed,
+        checking: updateChecking,
+        downloading: updateDownloading,
+        installing: updateStage != null,
+      );
+  void _lockUpdater(String reason) {
+    if (_updatePressed) return;
+    _updatePressed = true;
+    diag.log('updater buttons locked: $reason');
+    diag.flush();
+    if (mounted) setState(() {});
+  }
+
+  void _unlockUpdater(String reason) {
+    if (!_updatePressed) return;
+    _updatePressed = false;
+    diag.log('updater buttons unlocked: $reason');
+    diag.flush();
+    if (mounted) setState(() {});
+  }
+
+  Widget _updaterButtonChild(String label) {
+    if (!_updaterLocked) return Text(label);
+    return Row(mainAxisSize: MainAxisSize.min, children: [
+      const SizedBox(
+        width: 14,
+        height: 14,
+        child: CircularProgressIndicator(strokeWidth: 2),
+      ),
+      const SizedBox(width: 8),
+      Text(updateLockedLabel(
+        checking: updateChecking,
+        downloading: updateDownloading,
+        installing: updateStage != null,
+        progress: updateProgress,
+      )),
+    ]);
+  }
+
+
   /// Idle heartbeat every 10 min: proves the hidden/tray app
   /// is alive and carries update-catalog freshness, so a log
   /// gap means sleep/hang, not quiet success.
@@ -2393,6 +2440,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
       _scheduleNextCheck();
       return;
     }
+    if (manual) _lockUpdater('check pressed');
     _lastCheckAttemptAt = DateTime.now();
     diag.log('update check started: trigger=${manual ? 'manual' : trigger} '
         'fresh=${manual || fresh} '
@@ -2428,6 +2476,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
           });
         }
         _scheduleNextCheck();
+        _unlockUpdater('up to date (ETag unchanged)');
         return;
       }
       final tag = latest.tag;
@@ -2523,13 +2572,17 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
         setState(() => updateStatus = 'Could not check for updates ($msg).');
       }
       if (mounted) setState(() => updateChecking = false);
+      _unlockUpdater('check failed');
       _scheduleNextCheck(_rateLimitWait);
       _rateLimitWait = null;
       return;
     }
     if (mounted) setState(() => updateChecking = false);
     _scheduleNextCheck();
-    if (!available || blocked) return;
+    if (!available || blocked) {
+      _unlockUpdater(blocked ? 'update blocked after failures' : 'up to date');
+      return;
+    }
     // Manual Check installs right away (busy work still defers,
     // keeping the bypass); automatic installs at a safe moment.
     if (manual) {
@@ -2557,6 +2610,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
       diag.flush();
       return;
     }
+    _lockUpdater('reinstall pressed');
     diag.log('reinstall started: trigger=manual');
     diag.flush();
     setState(() {
@@ -2576,6 +2630,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
           setState(() => updateStatus =
               'Latest release is v$tag, older than your v$appVersion — reinstall skipped so it cannot downgrade you.');
         }
+        _unlockUpdater('reinstall skipped, latest is older');
       } else {
         if (!mounted) return;
         setState(() {
@@ -2598,6 +2653,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
       if (mounted) {
         setState(() => updateStatus = 'Could not prepare reinstall ($msg).');
       }
+      _unlockUpdater('reinstall prepare failed');
     }
     if (mounted) setState(() => updateChecking = false);
   }
@@ -2637,7 +2693,11 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
   /// List<int> (the old flow) held the whole file in memory
   /// several times over before writing it out.
   Future<void> _downloadAndInstallUpdate({bool manual = false}) async {
-    if (updateDownloading) return;
+    if (updateDownloading) {
+      diag.log('update download skipped: already downloading (deduped)');
+      return;
+    }
+    _lockUpdater(manual ? 'update now pressed' : 'automatic update');
     if (_updateBusy) {
       // Busy always defers, manual included; the manual bypass
       // is remembered and honored when work finishes.
@@ -2666,6 +2726,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
           await _installDownloaded(File(pendingPath));
         } catch (e) {
           _setUpdateDiag('pending install failed: $e');
+          _unlockUpdater('pending install failed');
           if (mounted) {
             setState(() {
               updateDownloading = false;
@@ -2789,6 +2850,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
             });
           }
           _scheduleDeferRecheck();
+          _unlockUpdater('restart deferred: ${decision.reason}');
           return;
         }
       }
@@ -2809,6 +2871,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
         _updateFailures++;
         _scheduleNextCheck();
       }
+      _unlockUpdater('download/install failed');
       if (!mounted) return;
       setState(() {
         updateDownloading = false;
@@ -2958,6 +3021,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
     });
     diag.log('update install: falling back to manual installer');
     diag.flush();
+    _unlockUpdater('manual installer fallback');
     try {
       await _spawnLogged('update-manual-installer', installer.path, [],
           mode: ProcessStartMode.detached);
@@ -3111,6 +3175,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
       final msg = e is StateError ? e.message : '$e';
       diag.log('update install failed (macOS staging): $msg');
       diag.flush();
+      _unlockUpdater('macOS staging failed, manual fallback');
       // Manual fallback: keep the downloaded .dmg, drop the
       // pending record so the update is offered again if the
       // manual install does not happen, and keep running.
@@ -3496,10 +3561,11 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
                         style: const TextStyle(fontWeight: FontWeight.bold),
                       ),
                     ),
-                    if (!updateDownloading && updateStage == null)
-                      ElevatedButton(
-                          onPressed: () => _downloadAndInstallUpdate(manual: true),
-                          child: const Text('Update now')),
+                    ElevatedButton(
+                        onPressed: _updaterLocked
+                            ? null
+                            : () => _downloadAndInstallUpdate(manual: true),
+                        child: _updaterButtonChild('Update now')),
                   ]),
                   if (_updateDeferReason.isNotEmpty &&
                       !updateDownloading) ...[
@@ -4936,19 +5002,17 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
         Row(children: [
           Expanded(
             child: ElevatedButton(
-              onPressed: (updateChecking || updateDownloading)
+              onPressed: _updaterLocked
                   ? null
                   : () => _checkUpdates(manual: true),
-              child: const Text('Check for updates'),
+              child: _updaterButtonChild('Check for updates'),
             ),
           ),
           const SizedBox(width: 8),
           Expanded(
             child: ElevatedButton(
-              onPressed: (updateChecking || updateDownloading)
-                  ? null
-                  : _reinstallPatch,
-              child: const Text('Reinstall / patch'),
+              onPressed: _updaterLocked ? null : _reinstallPatch,
+              child: _updaterButtonChild('Reinstall / patch'),
             ),
           ),
         ]),
@@ -4972,10 +5036,10 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
             'update fails.'),
         if (updateTag != null)
           ElevatedButton(
-            onPressed: (updateDownloading || updateStage != null)
+            onPressed: _updaterLocked
                 ? null
                 : () => _downloadAndInstallUpdate(manual: true),
-            child: const Text('Update now'),
+            child: _updaterButtonChild('Update now'),
           ),
         if (updateManualPath != null)
           Wrap(spacing: 8, children: [

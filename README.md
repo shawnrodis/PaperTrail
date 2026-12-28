@@ -23,7 +23,9 @@ before installing, so a recreated marker proves the install
 landed; version.txt also carries the build stamp now.
 Automatic retry after a failed landing backs off per build
 (1 hour, then a day); manual Check/Reinstall still retries
-right away. Same v0.3.0, rebuilt in place.
+right away. Updater buttons lock with progress once pressed
+or updating, so a double-click cannot retrigger them, and
+unlock at the terminal state. Same v0.3.0, rebuilt in place.
 
 Patched (2026-12-28): diagnostics and update-check hardening.
 The log now carries arch/pid/hidden at startup, update check

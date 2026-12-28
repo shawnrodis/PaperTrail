@@ -349,4 +349,47 @@ void main() {
           isFalse);
     });
   });
+
+  group('updater button lock', () {
+    test('locked while pressed/checking/downloading/installing', () {
+      bool locked(
+              {bool pressed = false,
+              bool checking = false,
+              bool downloading = false,
+              bool installing = false}) =>
+          updateActionLocked(
+              pressed: pressed,
+              checking: checking,
+              downloading: downloading,
+              installing: installing);
+      expect(locked(), isFalse);
+      expect(locked(pressed: true), isTrue);
+      expect(locked(checking: true), isTrue);
+      expect(locked(downloading: true), isTrue);
+      expect(locked(installing: true), isTrue);
+    });
+    test('locked label carries progress', () {
+      expect(
+          updateLockedLabel(
+              checking: false,
+              downloading: true,
+              installing: false,
+              progress: 0.42),
+          'Downloading 42%');
+      expect(
+          updateLockedLabel(
+              checking: true,
+              downloading: false,
+              installing: false,
+              progress: 0),
+          'Checking…');
+      expect(
+          updateLockedLabel(
+              checking: false,
+              downloading: false,
+              installing: true,
+              progress: 1),
+          'Installing…');
+    });
+  });
 }

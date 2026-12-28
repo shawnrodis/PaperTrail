@@ -545,6 +545,34 @@ bool autoRetryBlocked({
   return nowMs - failedAtMs < windowMs;
 }
 
+/// Updater buttons lock once pressed or once an update is
+/// in flight, until a terminal state (up to date, failed,
+/// deferred, manual fallback, or install handoff/exit).
+/// Double-clicks must never retrigger a check/download.
+/// Pure.
+bool updateActionLocked({
+  required bool pressed,
+  required bool checking,
+  required bool downloading,
+  required bool installing,
+}) =>
+    pressed || checking || downloading || installing;
+
+/// Label for a locked updater button, with progress.
+String updateLockedLabel({
+  required bool checking,
+  required bool downloading,
+  required bool installing,
+  required double progress,
+}) {
+  if (downloading) {
+    return 'Downloading ${(progress * 100).toStringAsFixed(0)}%';
+  }
+  if (installing) return 'Installing…';
+  if (checking) return 'Checking…';
+  return 'Working…';
+}
+
 /// Machine role for the diagnostics line: a hostname
 /// containing SERVER is the server copy.
 String machineRole(String hostname) =>
