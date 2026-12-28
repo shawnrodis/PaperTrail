@@ -311,7 +311,7 @@ String windowsUpdateBatScript({
       // console on screen. Arguments stays one raw string so
       // NSIS /D= takes the rest of the line, spaces included,
       // exactly as start /wait passed it.
-      'powershell -NoProfile -Command "$psi=[Diagnostics.ProcessStartInfo]::new(\$env:PT_INSTALLER); \$psi.Arguments=\'/S /D=\'+\$env:PT_INSTDIR; \$psi.UseShellExecute=\$false; \$p=[Diagnostics.Process]::Start(\$psi); if(-not \$p.WaitForExit(300000)){ \$p.Kill(); exit 124 }; exit \$p.ExitCode" >nul 2>&1\r\n'
+      'powershell -NoProfile -Command "\$psi=[Diagnostics.ProcessStartInfo]::new(\$env:PT_INSTALLER); \$psi.Arguments=\'/S /D=\'+\$env:PT_INSTDIR; \$psi.UseShellExecute=\$false; \$p=[Diagnostics.Process]::Start(\$psi); if(-not \$p.WaitForExit(300000)){ \$p.Kill(); exit 124 }; exit \$p.ExitCode" >nul 2>&1\r\n'
       'set PT_RC=%ERRORLEVEL%\r\n'
       'echo %DATE% %TIME% helper: installer exited rc=%PT_RC% >>"%PT_LOG%"\r\n'
       'if not "%PT_RC%"=="0" goto failed\r\n'
