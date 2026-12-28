@@ -185,12 +185,8 @@ void _logSpawn(String trigger, String exe, List<String> args,
   } catch (_) {}
 }
 
-String _modeName(ProcessStartMode mode) => switch (mode) {
-      ProcessStartMode.normal => 'normal',
-      ProcessStartMode.detached => 'detached',
-      ProcessStartMode.detachedWithStdio => 'detachedWithStdio',
-      ProcessStartMode.inheritStdio => 'inheritStdio',
-    };
+String _modeName(ProcessStartMode mode) =>
+    mode.toString().split('.').last;
 
 Future<Process> _spawnLogged(String trigger, String exe,
     List<String> args,
