@@ -180,4 +180,55 @@ void main() {
       expect(errorCodeOf(StateError('x')), contains('StateError'));
     });
   });
+
+  group('repeat throttle and helpers', () {
+    test('identical repeats within 60s are suppressed with a summary',
+        () async {
+      final dir = await Directory.systemTemp.createTemp('diag-throttle-');
+      addTearDown(() => dir.delete(recursive: true));
+      final log = DiagnosticsLog()
+        ..init(File('${dir.path}/diag.log'), loggingEnabled: true);
+      final t0 = DateTime(2026, 12, 28, 12);
+      log.log('same error', now: t0);
+      log.log('same error', now: t0.add(const Duration(seconds: 5)));
+      log.log('same error', now: t0.add(const Duration(seconds: 9)));
+      log.log('different', now: t0.add(const Duration(seconds: 10)));
+      log.flush();
+      final text = log.readAll();
+      expect('same error'.allMatches(text), hasLength(1));
+      expect(text, contains('repeated 2 more time(s)'));
+      expect(text, contains('different'));
+    });
+
+    test('arch and age labels', () {
+      expect(archFromDartVersion('3.5.0 on windows_x64'), 'x64');
+      expect(archFromDartVersion('3.5.0 on macos_arm64'), 'arm64');
+      expect(archFromDartVersion('nope'), 'unknown');
+      final now = DateTime(2026, 12, 28, 12);
+      expect(ageLabel(null, now), 'unknown');
+      expect(ageLabel(now.subtract(const Duration(seconds: 45)), now), '45s');
+      expect(ageLabel(now.subtract(const Duration(minutes: 12)), now), '12m');
+    });
+
+    test('pruneCrashLogs keeps newest 10, leaves other files', () async {
+      final dir = await Directory.systemTemp.createTemp('diag-prune-');
+      addTearDown(() => dir.delete(recursive: true));
+      for (var i = 0; i < 13; i++) {
+        final f = File('${dir.path}/App-crash-20261228-1200${i.toString().padLeft(2, '0')}.log');
+        f.writeAsStringSync('x');
+        f.setLastModifiedSync(DateTime(2026, 12, 28, 12, i));
+      }
+      File('${dir.path}/keep-me.txt').writeAsStringSync('x');
+      expect(pruneCrashLogs(dir, 'App-crash-'), 3);
+      final left = dir.listSync().whereType<File>().toList();
+      expect(left.where((f) => f.path.contains('App-crash-')), hasLength(10));
+      expect(File('${dir.path}/keep-me.txt').existsSync(), isTrue);
+      expect(
+          File('${dir.path}/App-crash-20261228-120012.log').existsSync(),
+          isTrue);
+      expect(
+          File('${dir.path}/App-crash-20261228-120000.log').existsSync(),
+          isFalse);
+    });
+  });
 }

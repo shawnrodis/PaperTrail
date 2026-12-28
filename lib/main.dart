@@ -296,6 +296,12 @@ Future<void> _initDiagnostics(Settings s) async {
     // diagnostics tail. Downloads is the resolved Known
     // Folder (may be redirected, e.g. D:\Downloads).
     RustBridge.setDiagContext(downloadsDir().path, diag.path, appVersion);
+    final pruned = CrashLogWriter(downloadsDir()).prune();
+    if (pruned > 0) {
+      diag.log('crash logs pruned at startup: $pruned old file(s) '
+          'removed, newest 10 kept');
+      diag.flush();
+    }
   } catch (_) {}
 }
 
@@ -413,7 +419,13 @@ class UpdateState {
   String etag;
   String failedFingerprint;
   int failedCount;
-  int failedAtMs; // last failure; quarantine expires, never permanent
+  int failedAtMs;
+  // Last successful update check / last fresh catalog fetch
+  // (epoch ms, 0 = never / unknown) and the tag it saw, so a
+  // stale catalog is visible in the log instead of silent.
+  int lastSuccessfulCheckMs;
+  int lastCatalogFetchMs;
+  String lastCatalogTag;
   // Version whose post-update changelog note is pending, and
   // whether it was dismissed. Set when a self-update lands.
   String changelogVersion;
@@ -425,6 +437,9 @@ class UpdateState {
     this.failedFingerprint = '',
     this.failedCount = 0,
     this.failedAtMs = 0,
+    this.lastSuccessfulCheckMs = 0,
+    this.lastCatalogFetchMs = 0,
+    this.lastCatalogTag = '',
     this.changelogVersion = '',
     this.changelogDismissed = false,
   });
@@ -521,6 +536,10 @@ Future<UpdateState> loadUpdateState() async {
           (j['failedFingerprint'] as String?) ?? '';
       state.failedCount = (j['failedCount'] as int?) ?? 0;
       state.failedAtMs = (j['failedAtMs'] as int?) ?? 0;
+      state.lastSuccessfulCheckMs =
+          (j['lastSuccessfulCheckMs'] as int?) ?? 0;
+      state.lastCatalogFetchMs = (j['lastCatalogFetchMs'] as int?) ?? 0;
+      state.lastCatalogTag = (j['lastCatalogTag'] as String?) ?? '';
       state.changelogVersion = (j['changelogVersion'] as String?) ?? '';
       state.changelogDismissed = j['changelogDismissed'] as bool? ?? false;
     }
@@ -538,6 +557,9 @@ Future<void> saveUpdateState(UpdateState state) async {
       'failedFingerprint': state.failedFingerprint,
       'failedCount': state.failedCount,
       'failedAtMs': state.failedAtMs,
+      'lastSuccessfulCheckMs': state.lastSuccessfulCheckMs,
+      'lastCatalogFetchMs': state.lastCatalogFetchMs,
+      'lastCatalogTag': state.lastCatalogTag,
       'changelogVersion': state.changelogVersion,
       'changelogDismissed': state.changelogDismissed,
     }));
@@ -1026,6 +1048,20 @@ class _HomePageState extends State<HomePage>
       }
     }
     diag.flush();
+    if (state == AppLifecycleState.resumed) {
+      // Timers can stall while hidden/asleep: if the last
+      // check attempt is old, check now instead of waiting
+      // out a hidden interval.
+      final last = _lastCheckAttemptAt;
+      if (last != null &&
+          DateTime.now().difference(last) >
+              const Duration(minutes: 15)) {
+        diag.log('update check: resumed with stale check '
+            '(last attempt ${ageLabel(last, DateTime.now())} ago), checking now');
+        diag.flush();
+        _checkUpdates(trigger: 'resumed');
+      }
+    }
     if (state == AppLifecycleState.detached) {
       _logSessionEnd('lifecycle-detached');
       _unloadModel();
@@ -1073,6 +1109,10 @@ class _HomePageState extends State<HomePage>
           'model=${s.model}, preset=${s.preset}, '
           'ollama=${Uri.tryParse(s.ollamaUrl)?.authority ?? 'custom'}, '
           'diagnostics=${s.diagnosticsLogging ? 'on' : 'off'}, '
+          'build=${coreVersion ?? 'unknown'}, '
+          'arch=${archFromDartVersion(Platform.version)}, '
+          'pid=$pid, elevated=unknown, hidden=false, '
+          'exe=${p.basename(Platform.resolvedExecutable)}, '
           'gpu=not-exposed-by-flutter');
       diag.flush();
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1095,7 +1135,8 @@ class _HomePageState extends State<HomePage>
       if (!mounted) return;
       // Opening check now, then periodic checks while open
       // (backoff + jitter on failure, see _scheduleNextCheck).
-      _checkUpdates(fresh: true);
+      _checkUpdates(fresh: true, trigger: 'opening');
+      _startHeartbeat();
       _scheduleNextCheck();
       // First-launch proof: the window is up and settings
       // loaded, so this build works. Arm the changelog note,
@@ -1119,6 +1160,7 @@ class _HomePageState extends State<HomePage>
     _logSessionEnd('dispose');
     _updateCheckTimer?.cancel();
     _updateDeferTimer?.cancel();
+    _heartbeatTimer?.cancel();
     _unloadModel();
     WidgetsBinding.instance.removeObserver(this);
     _tabs.dispose();
@@ -1800,23 +1842,41 @@ class _HomePageState extends State<HomePage>
         )
         .timeout(const Duration(seconds: 15));
     if (resp.statusCode == 304) return null;
-    if (resp.statusCode == 403 || resp.statusCode == 429) {
+    if (isRateLimitResponse(
+      statusCode: resp.statusCode,
+      remaining: resp.headers['x-ratelimit-remaining'],
+      retryAfter: resp.headers['retry-after'],
+    )) {
       _rateLimitWait = rateLimitDelay(
         retryAfterSeconds: resp.headers['retry-after'],
         resetEpochSeconds: resp.headers['x-ratelimit-reset'],
         nowUtc: DateTime.now().toUtc(),
       );
+      diag.log('update check: GitHub rate limit '
+          '(HTTP ${resp.statusCode}, '
+          'remaining=${resp.headers['x-ratelimit-remaining'] ?? 'unknown'}, '
+          'catalog stale since '
+          '${_updateState.lastCatalogFetchMs > 0 ? DateTime.fromMillisecondsSinceEpoch(_updateState.lastCatalogFetchMs).toIso8601String() : 'unknown'}, '
+          'last successful check '
+          '${_updateState.lastSuccessfulCheckMs > 0 ? DateTime.fromMillisecondsSinceEpoch(_updateState.lastSuccessfulCheckMs).toIso8601String() : 'unknown'})');
+      diag.flush();
       throw StateError('GitHub rate limit (HTTP ${resp.statusCode})');
     }
     if (resp.statusCode != 200) {
       throw StateError('HTTP ${resp.statusCode}');
     }
-    final etag = resp.headers['etag'] ?? '';
-    if (etag.isNotEmpty && etag != _updateState.etag) {
-      _updateState.etag = etag;
-      await saveUpdateState(_updateState);
-    }
     final body = jsonDecode(resp.body) as Map<String, dynamic>;
+    if (!releaseIsUsable(
+      draft: body['draft'] == true,
+      prerelease: body['prerelease'] == true,
+    )) {
+      // Never install a draft/prerelease; drop the ETag so
+      // the next periodic check fetches fresh instead of
+      // 304-hiding a later stable release behind this one.
+      _updateState.etag = '';
+      await saveUpdateState(_updateState);
+      throw StateError('latest release is a draft/prerelease, skipped');
+    }
     final tag =
         ((body['tag_name'] as String?) ?? '').replaceAll(RegExp(r'^v'), '');
     if (tag.isEmpty) throw StateError('no releases found');
@@ -1827,8 +1887,26 @@ class _HomePageState extends State<HomePage>
     final assetUrl =
         asset == null ? '' : (asset['browser_download_url'] as String?) ?? '';
     if (asset == null || assetUrl.isEmpty) {
+      // The ETag must not be kept here: a 304 on the next
+      // periodic check would hide this asset appearing later
+      // (for example the Mac DMG still uploading). Clear it
+      // so the next check fetches fresh.
+      _updateState.etag = '';
+      await saveUpdateState(_updateState);
+      diag.log('update check: asset $expected missing on '
+          'v$tag; ETag cleared so the next check refetches');
+      diag.flush();
       throw StateError('update file $expected not found on the releases page');
     }
+    // ETag is stored only after tag + exact asset validated.
+    final etag = resp.headers['etag'] ?? '';
+    if (etag.isNotEmpty && etag != _updateState.etag) {
+      _updateState.etag = etag;
+    }
+    _updateState.lastCatalogFetchMs =
+        DateTime.now().millisecondsSinceEpoch;
+    _updateState.lastCatalogTag = tag;
+    await saveUpdateState(_updateState);
     return (
       tag: tag,
       asset: asset,
@@ -2280,12 +2358,47 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
     }
   }
 
-  Future<void> _checkUpdates({bool manual = false, bool fresh = false}) async {
+  DateTime? _lastCheckAttemptAt;
+  Timer? _heartbeatTimer;
+
+  /// Idle heartbeat every 10 min: proves the hidden/tray app
+  /// is alive and carries update-catalog freshness, so a log
+  /// gap means sleep/hang, not quiet success.
+  void _startHeartbeat() {
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = Timer.periodic(const Duration(minutes: 10), (_) {
+      if (!mounted) return;
+      diag.log('heartbeat uptime='
+          '${DateTime.now().difference(_sessionStart).inMinutes}m '
+          'busy=$_updateBusy checking=$updateChecking '
+          'downloading=$updateDownloading '
+          'last_successful_check_age='
+          '${ageLabel(_updateState.lastSuccessfulCheckMs > 0 ? DateTime.fromMillisecondsSinceEpoch(_updateState.lastSuccessfulCheckMs) : null, DateTime.now())} '
+          'catalog_age='
+          '${ageLabel(_updateState.lastCatalogFetchMs > 0 ? DateTime.fromMillisecondsSinceEpoch(_updateState.lastCatalogFetchMs) : null, DateTime.now())} '
+          'catalog_tag=${_updateState.lastCatalogTag.isEmpty ? 'unknown' : 'v${_updateState.lastCatalogTag}'}');
+      diag.flush();
+    });
+  }
+
+  Future<void> _checkUpdates(
+      {bool manual = false,
+      bool fresh = false,
+      String trigger = 'periodic'}) async {
     if (!mounted) return;
     if (updateChecking || updateDownloading) {
+      diag.log('update check skipped (${manual ? 'manual' : trigger}): '
+          '${updateDownloading ? 'download in progress' : 'check already running'} (deduped)');
+      diag.flush();
       _scheduleNextCheck();
       return;
     }
+    _lastCheckAttemptAt = DateTime.now();
+    diag.log('update check started: trigger=${manual ? 'manual' : trigger} '
+        'fresh=${manual || fresh} '
+        'catalog_age=${ageLabel(_updateState.lastCatalogFetchMs > 0 ? DateTime.fromMillisecondsSinceEpoch(_updateState.lastCatalogFetchMs) : null, DateTime.now())} '
+        'last_successful_check=${_updateState.lastSuccessfulCheckMs > 0 ? DateTime.fromMillisecondsSinceEpoch(_updateState.lastSuccessfulCheckMs).toIso8601String() : 'unknown'}');
+    diag.flush();
     setState(() {
       updateChecking = true;
       updateStatus = 'Checking…';
@@ -2300,7 +2413,12 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
         // 304: release unchanged since the last check. A deferred
         // install keeps its defer timer; nothing to redo.
         _updateFailures = 0;
-        _setUpdateDiag('checked, release unchanged (ETag)');
+        _updateState.lastSuccessfulCheckMs =
+            DateTime.now().millisecondsSinceEpoch;
+        await saveUpdateState(_updateState);
+        _setUpdateDiag('checked, release unchanged (ETag), '
+            'catalog_age=${ageLabel(_updateState.lastCatalogFetchMs > 0 ? DateTime.fromMillisecondsSinceEpoch(_updateState.lastCatalogFetchMs) : null, DateTime.now())} '
+            'catalog_tag=${_updateState.lastCatalogTag.isEmpty ? 'unknown' : 'v${_updateState.lastCatalogTag}'}');
         if (mounted) {
           setState(() {
             updateChecking = false;
@@ -2314,13 +2432,33 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
       }
       final tag = latest.tag;
       final fingerprint = fingerprintFromAsset(latest.asset);
-      // First check with patch detection on this version: the
-      // current release asset is the baseline, so only a later
-      // same-version re-upload counts as a patched build.
-      if (updateVersionSame(tag, appVersion) &&
-          (_updateState.installedFingerprint.isEmpty ||
-              !_updateState.installedFingerprint.startsWith(
-                  '${expectedUpdateAssetName(appVersion, Platform.isMacOS)}|'))) {
+      // Baseline: first sighting on this version, or this copy
+      // was installed after the asset was uploaded (manual
+      // install of the patched build) — re-baseline instead of
+      // reinstalling itself. version.txt beside the exe is
+      // written at install time; the exe time is the fallback.
+      DateTime? installMarkerTime;
+      try {
+        final marker =
+            File(p.join(p.dirname(Platform.resolvedExecutable), 'version.txt'));
+        installMarkerTime = marker.existsSync()
+            ? marker.statSync().modified
+            : File(Platform.resolvedExecutable).statSync().modified;
+      } catch (_) {}
+      if (shouldRebaselineInstalled(
+        sameVersion: updateVersionSame(tag, appVersion),
+        installedFingerprint: _updateState.installedFingerprint,
+        expectedAssetName:
+            expectedUpdateAssetName(appVersion, Platform.isMacOS),
+        installMarkerTime: installMarkerTime,
+        assetUpdatedAt:
+            DateTime.tryParse((latest.asset['updated_at'] as String?) ?? ''),
+      )) {
+        if (_updateState.installedFingerprint != fingerprint) {
+          diag.log('update check: installed baseline set to '
+              '${shortFingerprint(fingerprint)} '
+              '(first sighting or installed after upload)');
+        }
         _updateState.installedFingerprint = fingerprint;
         await saveUpdateState(_updateState);
       }
@@ -2346,6 +2484,9 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
                   _updateState.failedAtMs <
               const Duration(hours: 24).inMilliseconds;
       _updateFailures = 0;
+      _updateState.lastSuccessfulCheckMs =
+          DateTime.now().millisecondsSinceEpoch;
+      await saveUpdateState(_updateState);
       _setUpdateDiag('checked ${DateTime.now().toIso8601String()}, '
           'latest v$tag, running v$appVersion, '
           'latest ${shortFingerprint(fingerprint)}, '
@@ -2375,7 +2516,8 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
       final msg = e is StateError ? e.message : '$e';
       _updateFailures++;
       _setUpdateDiag(
-          'check failed ($msg) [${errorCodeOf(e)}], failure #$_updateFailures, backing off');
+          'check failed ($msg) [${errorCodeOf(e)}], failure #$_updateFailures, backing off, '
+          'catalog stale since ${_updateState.lastCatalogFetchMs > 0 ? DateTime.fromMillisecondsSinceEpoch(_updateState.lastCatalogFetchMs).toIso8601String() : 'unknown'}');
       if (mounted) {
         setState(() => updateStatus = 'Could not check for updates ($msg).');
       }
@@ -2408,6 +2550,14 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
   // automatic update fails. A newer release simply updates; an
   // older one is refused so a reinstall can never downgrade.
   Future<void> _reinstallPatch() async {
+    if (updateChecking || updateDownloading) {
+      diag.log('reinstall skipped: '
+          '${updateDownloading ? 'download in progress' : 'check already running'} (deduped)');
+      diag.flush();
+      return;
+    }
+    diag.log('reinstall started: trigger=manual');
+    diag.flush();
     setState(() {
       updateChecking = true;
       updateStatus = 'Preparing reinstall…';

@@ -15,6 +15,21 @@ copy from, not just look at.
 
 ## What's new in v0.3.0
 
+Patched (2026-12-28): diagnostics and update-check hardening.
+The log now carries arch/pid/hidden at startup, update check
+start/result with catalog age and last successful check, a
+10-minute heartbeat, and repeated identical lines are
+throttled with a summary instead of flooding the log. Crash
+logs in Downloads are pruned to the newest 10 across runs.
+Update checks no longer keep an ETag for a release whose
+installer is missing (a later upload could be hidden behind
+a 304), drafts/prereleases are refused, only a real GitHub
+rate limit is treated as one, a manual install of a patched
+build re-baselines instead of reinstalling itself, and
+resuming after sleep/hidden re-checks if the last check is
+stale. Same v0.3.0, rebuilt in place; the in-app update
+check offers it as a patched build.
+
 Patched (2026-12-28): facsimile fixes from the deep
 self-test. A long narrow receipt is no longer flipped
 upside down — its foot barcode counted as footer ink and

@@ -250,4 +250,56 @@ void main() {
       expect(progressShouldReport(1.0, 1.0), isFalse);
     });
   });
+
+  group('update-detection audit', () {
+    test('only a real rate limit counts as one', () {
+      expect(isRateLimitResponse(statusCode: 429), isTrue);
+      expect(
+          isRateLimitResponse(statusCode: 403, remaining: '0'), isTrue);
+      expect(
+          isRateLimitResponse(statusCode: 403, retryAfter: '60'), isTrue);
+      expect(
+          isRateLimitResponse(statusCode: 403, remaining: '57'), isFalse);
+      expect(isRateLimitResponse(statusCode: 403), isFalse);
+      expect(isRateLimitResponse(statusCode: 500), isFalse);
+    });
+    test('drafts and prereleases are never usable', () {
+      expect(releaseIsUsable(draft: false, prerelease: false), isTrue);
+      expect(releaseIsUsable(draft: true, prerelease: false), isFalse);
+      expect(releaseIsUsable(draft: false, prerelease: true), isFalse);
+    });
+    test('re-baseline: first sighting and installed-after-upload', () {
+      final assetAt = DateTime.utc(2026, 12, 28, 10);
+      bool check(String fp, DateTime? marker) => shouldRebaselineInstalled(
+            sameVersion: true,
+            installedFingerprint: fp,
+            expectedAssetName: 'App-Setup-v1.0.0.exe',
+            installMarkerTime: marker,
+            assetUpdatedAt: assetAt,
+          );
+      // First sighting / other version baseline.
+      expect(check('', null), isTrue);
+      expect(check('App-Setup-v0.9.0.exe|1|t|d', null), isTrue);
+      // Installed before the asset upload: patch is offered.
+      expect(
+          check('App-Setup-v1.0.0.exe|1|t|old',
+              DateTime.utc(2026, 12, 28, 9)),
+          isFalse);
+      // Manual install after upload: re-baseline, no self-reinstall.
+      expect(
+          check('App-Setup-v1.0.0.exe|1|t|old',
+              DateTime.utc(2026, 12, 28, 11)),
+          isTrue);
+      // Newer version never re-baselines.
+      expect(
+          shouldRebaselineInstalled(
+            sameVersion: false,
+            installedFingerprint: '',
+            expectedAssetName: 'App-Setup-v1.0.0.exe',
+            installMarkerTime: null,
+            assetUpdatedAt: assetAt,
+          ),
+          isFalse);
+    });
+  });
 }

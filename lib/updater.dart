@@ -463,6 +463,60 @@ Duration? rateLimitDelay({
   return null;
 }
 
+/// True only for a real GitHub rate limit: HTTP 429, or 403
+/// with x-ratelimit-remaining 0 / a Retry-After header. A
+/// plain 403 (abuse detection, bad request, blocked) is not
+/// a rate limit and must not be logged or backed off as one.
+/// Pure.
+bool isRateLimitResponse({
+  required int statusCode,
+  String? remaining,
+  String? retryAfter,
+}) {
+  if (statusCode == 429) return true;
+  if (statusCode != 403) return false;
+  return (remaining ?? '').trim() == '0' ||
+      (retryAfter ?? '').trim().isNotEmpty;
+}
+
+/// A release the updater may install from: never a draft,
+/// never a prerelease. /releases/latest already excludes
+/// both, but the flags are checked anyway so a changed API
+/// response can never push a prerelease as an update. Pure.
+bool releaseIsUsable({required bool draft, required bool prerelease}) =>
+    !draft && !prerelease;
+
+/// Should the current release asset become the installed
+/// baseline instead of counting as a same-version patch?
+/// Yes on first sighting (no baseline, or the baseline names
+/// another version/platform asset), and yes when this copy
+/// was installed after the asset was uploaded
+/// ([installMarkerTime] is version.txt beside the exe,
+/// written at install time, or the exe time as a fallback):
+/// a manual install of the patched build must re-baseline,
+/// not reinstall itself once. A copy installed before the
+/// asset upload keeps its baseline, so the patch is offered.
+/// Pure.
+bool shouldRebaselineInstalled({
+  required bool sameVersion,
+  required String installedFingerprint,
+  required String expectedAssetName,
+  required DateTime? installMarkerTime,
+  required DateTime? assetUpdatedAt,
+}) {
+  if (!sameVersion) return false;
+  if (installedFingerprint.isEmpty ||
+      !installedFingerprint.startsWith('$expectedAssetName|')) {
+    return true;
+  }
+  if (installMarkerTime != null &&
+      assetUpdatedAt != null &&
+      installMarkerTime.isAfter(assetUpdatedAt)) {
+    return true;
+  }
+  return false;
+}
+
 /// Machine role for the diagnostics line: a hostname
 /// containing SERVER is the server copy.
 String machineRole(String hostname) =>
