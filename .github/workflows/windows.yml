@@ -75,6 +75,25 @@ jobs:
           if (Test-Path $mainCpp) {
             (Get-Content $mainCpp -Raw) -replace 'papertrail_flutter', 'PaperTrail' | Set-Content $mainCpp
           }
+          # VERSIONINFO: flutter create ships CompanyName
+          # com.example / ProductName papertrail_flutter. An
+          # unsigned exe with template version info is a
+          # Defender false-positive shape — put the real
+          # publisher/product on it and fail if the patch
+          # did not take.
+          $rc = 'app/windows/runner/Runner.rc'
+          if (-not (Test-Path $rc)) { throw 'Runner.rc missing - cannot set VERSIONINFO' }
+          $rcText = Get-Content $rc -Raw
+          $rcText = $rcText -replace 'VALUE "CompanyName", "[^"]*"', 'VALUE "CompanyName", "Shawn Rodis"'
+          $rcText = $rcText -replace 'VALUE "FileDescription", "[^"]*"', 'VALUE "FileDescription", "PaperTrail - rebuild scanned documents into native PDFs"'
+          $rcText = $rcText -replace 'VALUE "InternalName", "[^"]*"', 'VALUE "InternalName", "papertrail_flutter"'
+          $rcText = $rcText -replace 'VALUE "LegalCopyright", "[^"]*"', 'VALUE "LegalCopyright", "Copyright (c) Shawn Rodis"'
+          $rcText = $rcText -replace 'VALUE "OriginalFilename", "[^"]*"', 'VALUE "OriginalFilename", "papertrail_flutter.exe"'
+          $rcText = $rcText -replace 'VALUE "ProductName", "[^"]*"', 'VALUE "ProductName", "PaperTrail"'
+          Set-Content $rc $rcText
+          if ($rcText -notmatch 'CompanyName", "Shawn Rodis"') { throw 'Runner.rc CompanyName patch failed' }
+          if ($rcText -notmatch 'ProductName", "PaperTrail"') { throw 'Runner.rc ProductName patch failed' }
+          Write-Host 'Runner.rc VERSIONINFO set'
       - name: Run unit tests (if the repo has any)
         run: |
           if (Test-Path test) {
@@ -95,7 +114,7 @@ jobs:
       - name: Copy Rust core + Pdfium DLLs into the Release folder
         run: |
           Copy-Item -Force rust/target/release/papertrail_core.dll app/build/windows/x64/runner/Release/
-          Copy-Item -Force rust/target/release/pt_update_helper.exe app/build/windows/x64/runner/Release/
+          Copy-Item -Force rust/target/release/PaperTrailUpdateHelper.exe app/build/windows/x64/runner/Release/
           Copy-Item -Force pdfium/bin/pdfium.dll app/build/windows/x64/runner/Release/
           Copy-Item -Force pdfium/LICENSE app/build/windows/x64/runner/Release/PDFium-LICENSE.txt
           Copy-Item -Force onnxruntime/onnxruntime-win-x64-1.24.2/lib/onnxruntime.dll app/build/windows/x64/runner/Release/
@@ -106,7 +125,7 @@ jobs:
           foreach ($f in 'NotoSansCJKsc-Regular.otf','NotoSerifCJKsc-Bold.otf','NotoSansArabic-Regular.ttf','NotoSansDevanagari-Regular.ttf','NotoSansThai-Regular.ttf','LiberationSerif-Regular.ttf','LiberationMono-Regular.ttf','NotoSans-Condensed.ttf','LICENSE-Noto.txt') {
             if (-not (Test-Path "app/build/windows/x64/runner/Release/fonts/$f")) { throw "font $f missing from Release/fonts — script/typeface glyphs would fail, do not ship" }
           }
-          if (-not (Test-Path 'app/build/windows/x64/runner/Release/pt_update_helper.exe')) { throw 'pt_update_helper.exe missing — update helper would fall back to .bat, do not ship' }
+          if (-not (Test-Path 'app/build/windows/x64/runner/Release/PaperTrailUpdateHelper.exe')) { throw 'PaperTrailUpdateHelper.exe missing — no update helper, do not ship' }
           if (-not (Test-Path 'app/build/windows/x64/runner/Release/papertrail_core.dll')) { throw 'papertrail_core.dll missing — Rust core build failed, do not ship a pure-Dart build' }
           if (-not (Test-Path 'app/build/windows/x64/runner/Release/pdfium.dll')) { throw 'pdfium.dll missing — facsimile renderer would not load, do not ship' }
           if (-not (Test-Path 'app/build/windows/x64/runner/Release/onnxruntime.dll')) { throw 'onnxruntime.dll missing — staged layout stage would not load, do not ship' }
@@ -121,6 +140,17 @@ jobs:
           Copy-Item -Recurse -Force app/build/windows/x64/runner/Release installer/staging
           cd installer
           makensis "/DBUILD_STAMP=${{ github.sha }}" installer.nsi
+      - name: Verify VERSIONINFO on exe, helper, installer
+        run: |
+          foreach ($f in 'app/build/windows/x64/runner/Release/papertrail_flutter.exe',
+                         'app/build/windows/x64/runner/Release/PaperTrailUpdateHelper.exe',
+                         'installer/PaperTrail-Setup-v0.3.0.exe') {
+            $vi = (Get-Item $f).VersionInfo
+            Write-Host "$f CompanyName=$($vi.CompanyName) ProductName=$($vi.ProductName) FileVersion=$($vi.FileVersion) OriginalFilename=$($vi.OriginalFilename)"
+            if ($vi.CompanyName -ne 'Shawn Rodis') { throw "$f CompanyName wrong: $($vi.CompanyName)" }
+            if ($vi.ProductName -ne 'PaperTrail') { throw "$f ProductName wrong: $($vi.ProductName)" }
+            if (-not $vi.FileVersion) { throw "$f FileVersion missing" }
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: papertrail-windows

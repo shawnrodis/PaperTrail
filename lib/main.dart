@@ -255,23 +255,10 @@ int _spawnHiddenExeLogged(
   try {
     final childPid = RustBridge.spawnHiddenExe(program, arg);
     _logSpawn(trigger, program, [arg],
-        'create_no_window|detached', childPid);
-    return childPid;
-  } catch (e) {
-    _logSpawn(trigger, program, [arg],
-        'create_no_window|detached FAILED ${errorCodeOf(e)}', null);
-    rethrow;
-  }
-}
-
-int _spawnHiddenBatLogged(String trigger, String batPath) {
-  try {
-    final childPid = RustBridge.spawnHiddenBat(batPath);
-    _logSpawn(trigger, 'cmd.exe', ['/C', batPath],
         'create_no_window', childPid);
     return childPid;
   } catch (e) {
-    _logSpawn(trigger, 'cmd.exe', ['/C', batPath],
+    _logSpawn(trigger, program, [arg],
         'create_no_window FAILED ${errorCodeOf(e)}', null);
     rethrow;
   }
@@ -307,30 +294,13 @@ Future<void> _initDiagnostics(Settings s) async {
 
 /// The real Downloads folder. On Windows it is often
 /// redirected (OneDrive, another drive), so USERPROFILE\Downloads
-/// can be the wrong place entirely; the shell records the
-/// actual path under User Shell Folders by its folder GUID.
-/// macOS: ~/Downloads.
+/// can be the wrong place entirely; the core resolves it via
+/// SHGetKnownFolderPath (never a reg.exe child reading User
+/// Shell Folders). macOS: ~/Downloads.
 Directory downloadsDir() {
   if (Platform.isWindows) {
-    try {
-      final (code, out, _) = _runHiddenLogged('downloads-folder-lookup', 'reg', [
-        'query',
-        r'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders',
-        '/v',
-        '{374DE290-123F-4565-9164-39C4925E467B}',
-      ]);
-      if (code == 0) {
-        final m = RegExp(r'REG_(?:EXPAND_)?SZ\s+(.+)$', multiLine: true)
-            .firstMatch(out);
-        var path = m?.group(1)?.trim() ?? '';
-        path = path.replaceAllMapped(RegExp(r'%([^%]+)%'), (mm) {
-          return Platform.environment[mm.group(1)] ?? mm.group(0)!;
-        });
-        if (path.isNotEmpty) return Directory(path);
-      }
-    } catch (_) {
-      // Fall through to the profile default below.
-    }
+    final known = RustBridge.downloadsDir();
+    if (known != null && known.isNotEmpty) return Directory(known);
   }
   final home =
       Platform.environment[Platform.isWindows ? 'USERPROFILE' : 'HOME'];
@@ -338,6 +308,23 @@ Directory downloadsDir() {
     return Directory(p.join(home, 'Downloads'));
   }
   return Directory(p.join(Directory.systemTemp.path, 'PaperTrail-downloads'));
+}
+
+/// Windows update cache: %LOCALAPPDATA%\PaperTrail\update-cache.
+/// The verified installer (real asset name), the helper copy
+/// (PaperTrailUpdateHelper.exe), its job/log, and the
+/// rollback backup live here — never Temp, never Documents:
+/// a downloaded exe executed from Temp is a Defender
+/// trigger shape. Falls back to temp only when LOCALAPPDATA
+/// is unset (broken profile), logged by callers via path.
+Directory updateCacheDir() {
+  if (Platform.isWindows) {
+    final local = Platform.environment['LOCALAPPDATA'];
+    if (local != null && local.isNotEmpty) {
+      return Directory(p.join(local, 'PaperTrail', 'update-cache'));
+    }
+  }
+  return Directory(p.join(Directory.systemTemp.path, 'PaperTrail-update'));
 }
 
 // ------------------------------------------------------------ crash logs
@@ -403,7 +390,7 @@ ${diag.tail()}
 // The pending record + marker files bridge the quit-and-relaunch
 // gap: before installing, the pending update (fingerprint,
 // version, backup path, first-launch attempts) is written; the
-// Windows .bat / macOS helper promotes the pending marker only
+// Windows helper / macOS helper promotes the pending marker only
 // after a proven install and deletes it on failure/rollback,
 // keeping the backup of the old build either way. On the next
 // start the app reconciles: landed + first start = proof once
@@ -1132,6 +1119,28 @@ class _HomePageState extends State<HomePage>
       // patch baseline is known before deciding.
       await _loadBatchQueue();
       _updateState = await loadUpdateState();
+      // Defender/instrumentation state: recorded fingerprint
+      // (latest-patch baseline), own exe + helper presence,
+      // update cache. A missing helper/exe is what a
+      // quarantine looks like from inside the app.
+      try {
+        final exeFile = File(Platform.resolvedExecutable);
+        final helperFile = File(p.join(
+            p.dirname(Platform.resolvedExecutable),
+            'PaperTrailUpdateHelper.exe'));
+        diag.log('startup state: '
+            'installed_fingerprint=${shortFingerprint(_updateState.installedFingerprint)} '
+            'exe_exists=${await exeFile.exists()} '
+            'exe_size=${await exeFile.exists() ? await exeFile.length() : 0} '
+            'helper_exists=${Platform.isWindows ? await helperFile.exists() : 'n/a'} '
+            'update_cache=${p.basename(updateCacheDir().path)} '
+            'autostart=none (no Run key, no Startup shortcut)');
+        if (Platform.isWindows && !await helperFile.exists()) {
+          diag.log('defender-check: PaperTrailUpdateHelper.exe '
+              'missing at startup quarantine_suspected=true');
+        }
+        diag.flush();
+      } catch (_) {}
       // Reconcile any pending update first (landed / crashed /
       // failed — may roll back and exit), then the on-opening
       // check; periodic checks follow while open.
@@ -1453,17 +1462,18 @@ class _HomePageState extends State<HomePage>
     for (final c in candidates) {
       if (File(c).existsSync() || Directory(c).existsSync()) return c;
     }
-    try {
-      final (code, out) = Platform.isWindows
-          ? () { final r = _runHiddenLogged('ollama-detect', 'where', ['ollama']);
-              return (r.$1, r.$2); }()
-          : await _runLogged('ollama-detect', 'which', ['ollama'])
-              .then((r) => (r.exitCode, r.stdout as String));
-      if (code == 0) {
-        final first = out.trim().split('\n').first.trim();
-        if (first.isNotEmpty) return first;
+    // PATH search in-process, never a `where`/`which` child.
+    final pathEnv = Platform.environment['PATH'] ?? '';
+    final names = Platform.isWindows
+        ? const ['ollama.exe']
+        : const ['ollama'];
+    for (final dir in pathEnv.split(Platform.isWindows ? ';' : ':')) {
+      if (dir.isEmpty) continue;
+      for (final name in names) {
+        final candidate = p.join(dir, name);
+        if (File(candidate).existsSync()) return candidate;
       }
-    } catch (_) {}
+    }
     return null;
   }
 
@@ -1616,7 +1626,13 @@ class _HomePageState extends State<HomePage>
       if (chunks.length < 2 || chunks[0] != 0x4D || chunks[1] != 0x5A) {
         throw StateError('downloaded file is not a Windows installer');
       }
-      final dest = File(p.join(Directory.systemTemp.path, 'OllamaSetup.exe'));
+      final cacheDir = updateCacheDir();
+      await cacheDir.create(recursive: true);
+      final dest = File(p.join(cacheDir.path, 'OllamaSetup.exe'));
+      diag.log('ollama installer downloaded to '
+          '${p.basename(dest.path)} in update cache '
+          '(${chunks.length} bytes, MZ header ok)');
+      diag.flush();
       await dest.writeAsBytes(chunks);
       _ollamaLog('Launching the Ollama installer — complete its '
           'steps, then come back here and press Check again.');
@@ -1982,31 +1998,9 @@ class _HomePageState extends State<HomePage>
   Future<bool> _isFullscreen() async {
     try {
       if (Platform.isWindows) {
-        const script = r'''
-Add-Type @"
-using System; using System.Runtime.InteropServices;
-public class PTWin {
- [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
- [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
- [DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr h, uint f);
- [DllImport("user32.dll")] public static extern bool GetMonitorInfo(IntPtr m, ref MONITORINFO i);
- [DllImport("user32.dll", CharSet=CharSet.Auto)] public static extern int GetClassName(IntPtr h, System.Text.StringBuilder s, int n);
- [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L,T,R,B; }
- [StructLayout(LayoutKind.Sequential)] public struct MONITORINFO { public int Size; public RECT Monitor; public RECT Work; public uint Flags; }
-}
-"@
-$h=[PTWin]::GetForegroundWindow(); if($h -eq [IntPtr]::Zero){'false';exit}
-$sb=New-Object System.Text.StringBuilder 64; [void][PTWin]::GetClassName($h,$sb,64)
-if($sb.ToString() -eq 'Progman' -or $sb.ToString() -eq 'WorkerW'){'false';exit}
-$r=New-Object PTWin+RECT; [void][PTWin]::GetWindowRect($h,[ref]$r)
-$m=[PTWin]::MonitorFromWindow($h,2); $i=New-Object PTWin+MONITORINFO
-$i.Size=[System.Runtime.InteropServices.Marshal]::SizeOf($i)
-[void][PTWin]::GetMonitorInfo($m,[ref]$i)
-if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -and $r.B -ge $i.Monitor.B){'true'}else{'false'}
-''';
-        final (_, out, _) = _runHiddenLogged('fullscreen-probe',
-            'powershell', ['-NoProfile', '-Command', script]);
-        return out.trim() == 'true';
+        // user32 probe in the core — never a hidden
+        // PowerShell Add-Type P/Invoke child.
+        return RustBridge.isFullscreen();
       }
       if (Platform.isMacOS) {
         const script = 'tell application "System Events" to set frontApp '
@@ -2142,7 +2136,10 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
   /// Not landed: count the failure (auto-blocked after two).
   Future<void> _reconcilePendingUpdate() async {
     try {
-      final helperLog = File(p.join(Directory.systemTemp.path,
+      final helperLog = File(p.join(updateCacheDir().path,
+          'papertrail-update-helper.log'));
+      // Legacy temp helper log from before the cache move.
+      final legacyHelperLog = File(p.join(Directory.systemTemp.path,
           'papertrail-update-helper.log'));
       if (await helperLog.exists()) {
         final lines = (await helperLog.readAsString())
@@ -2152,6 +2149,14 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
           diag.log('update $line');
         }
         await helperLog.delete();
+      } else if (await legacyHelperLog.exists()) {
+        final lines = (await legacyHelperLog.readAsString())
+            .trim().split('\n');
+        for (final line in lines.length > 40
+            ? lines.sublist(lines.length - 40) : lines) {
+          diag.log('update $line');
+        }
+        await legacyHelperLog.delete();
       }
     } catch (_) {}
     final pending = await loadPendingUpdate();
@@ -2281,27 +2286,35 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
     if (mounted) setState(() {});
   }
 
-  /// Spawn the rollback helper for a crashed first launch and
-  /// exit; the helper restores the backup and relaunches the
-  /// old build. If the helper cannot spawn, keep running the
-  /// new build rather than stranding the user with nothing.
   /// Spawn the GUI update helper (no console at all) from a
-  /// temp copy, so the installer can overwrite the install
-  /// folder. Returns pid, or null when the helper exe is not
-  /// present (build from before it shipped) — caller falls
-  /// back to the .bat for that one transition update.
+  /// copy in the LocalAppData update cache, so the
+  /// installer can overwrite the install folder. Returns
+  /// pid, or null when the helper exe is not present —
+  /// that absence is logged as quarantine-suspected and
+  /// the caller falls back to the manual installer GUI
+  /// (never a .bat).
   Future<int?> _spawnUpdateHelper(Map<String, dynamic> job) async {
     final helperSrc = File(p.join(p.dirname(Platform.resolvedExecutable),
-        'pt_update_helper.exe'));
-    if (!await helperSrc.exists()) return null;
-    final helperCopy = File(p.join(
-        Directory.systemTemp.path, 'pt_update_helper.exe'));
+        'PaperTrailUpdateHelper.exe'));
+    if (!await helperSrc.exists()) {
+      diag.log('defender-check: PaperTrailUpdateHelper.exe '
+          'missing beside the app exe '
+          'quarantine_suspected=true; manual installer fallback');
+      diag.flush();
+      return null;
+    }
+    final cacheDir = updateCacheDir();
+    await cacheDir.create(recursive: true);
+    final helperCopy =
+        File(p.join(cacheDir.path, 'PaperTrailUpdateHelper.exe'));
     await helperSrc.copy(helperCopy.path);
-    final jobFile = File(p.join(
-        Directory.systemTemp.path, 'papertrail-update-job.json'));
-    job['log'] = p.join(Directory.systemTemp.path,
-        'papertrail-update-helper.log');
+    final jobFile =
+        File(p.join(cacheDir.path, 'papertrail-update-job.json'));
+    job['log'] = p.join(cacheDir.path, 'papertrail-update-helper.log');
     await jobFile.writeAsString(jsonEncode(job));
+    diag.log('update helper staged: PaperTrailUpdateHelper.exe '
+        'in update cache, mode=${job['mode']}');
+    diag.flush();
     return _spawnHiddenExeLogged(
         'update-helper-${job['mode']}', helperCopy.path, jobFile.path);
   }
@@ -2342,28 +2355,14 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
         });
         if (helperPid != null) {
           diag.log('update rollback: helper spawned pid=$helperPid '
-              'mode=create_no_window|detached exe=pt_update_helper.exe');
+              'mode=create_no_window exe=PaperTrailUpdateHelper.exe');
           diag.flush();
           exit(0);
         }
-        final paths = [installDir, exePath, pending.backupPath];
-        if (!paths.every(windowsPathSafeForBat)) return;
-        final bat = File(
-            p.join(Directory.systemTemp.path, 'PaperTrail-rollback.bat'));
-        await bat.writeAsString(windowsRollbackBatScript(
-          pid: pid,
-          installDir: installDir,
-          exePath: exePath,
-          backupDir: pending.backupPath,
-          logPath: p.join(Directory.systemTemp.path,
-              'papertrail-update-helper.log'),
-        ));
-        final batPid = _spawnHiddenBatLogged('update-rollback-bat-fallback', bat.path);
-        diag.log('update rollback: helper spawned pid=$batPid '
-            'mode=create_no_window bat=${p.basename(bat.path)}');
+        diag.log('update rollback: helper unavailable '
+            '(quarantine_suspected=true); keeping the new '
+            'build running instead of stranding the user');
         diag.flush();
-        exit(0);
-      }
     } catch (e) {
       diag.log('update rollback failed to spawn: $e [${errorCodeOf(e)}]');
       diag.flush();
@@ -2797,7 +2796,12 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
       updateManualPath = null;
       _updateDeferReason = '';
     });
-    final dest = File(p.join(Directory.systemTemp.path, updateAssetName));
+    final cacheDir = updateCacheDir();
+    await cacheDir.create(recursive: true);
+    final dest = File(p.join(cacheDir.path, updateAssetName));
+    diag.log('update download: $updateAssetName to update '
+        'cache (real asset name, verified before it runs)');
+    diag.flush();
     final client = http.Client();
     try {
       final req =
@@ -2942,7 +2946,7 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
               p.dirname(
                   macBundleFromExe(Platform.resolvedExecutable) ?? ''),
               '.PaperTrail.app.update-backup')
-          : p.join(Directory.systemTemp.path, 'PaperTrail-rollback'),
+          : p.join(updateCacheDir().path, 'PaperTrail-rollback'),
     );
     await savePendingUpdate(pending);
     try {
@@ -2965,74 +2969,33 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
     }
   }
 
-  /// Windows: silent NSIS install into the current install folder
-  /// + relaunch, via a .bat that waits for this process to exit
-  /// (the installer cannot replace the running exe), backs up the
-  /// install, proves the new build landed via its version marker,
-  /// and rolls back on failure. Falls back to
-  /// launching the installer GUI when a path cannot be embedded
-  /// safely in a batch file, or the .bat cannot be spawned — the
-  /// manual path, never a silent dead end.
+  /// Windows: silent NSIS install into the current install
+  /// folder + relaunch, via PaperTrailUpdateHelper (GUI exe
+  /// in the update cache) which waits for this process to
+  /// exit, backs up the install, proves the new build
+  /// landed via its version marker, and rolls back on
+  /// failure. If the helper is missing (quarantined), the
+  /// installer GUI is launched manually — never a .bat.
   Future<void> _installWindowsUpdate(File installer) async {
     final exePath = Platform.resolvedExecutable;
     final installDir = p.dirname(exePath);
     final pending = await _pendingMarkerFile();
     final marker = await _installedMarkerFile();
     final backupDir =
-        p.join(Directory.systemTemp.path, 'PaperTrail-rollback');
-    final paths = [
-      installer.path,
-      installDir,
-      exePath,
-      pending.path,
-      marker.path,
-      backupDir
-    ];
-    if (paths.every(windowsPathSafeForBat)) {
-      try {
-        final helperPid = await _spawnUpdateHelper({
-          'mode': 'update',
-          'pid': pid,
-          'installer': installer.path,
-          'install_dir': installDir,
-          'exe': exePath,
-          'pending_marker': pending.path,
-          'installed_marker': marker.path,
-          'backup_dir': backupDir,
-          'expected_version': updateTag ?? '',
-        });
-        if (helperPid != null) {
-          if (!mounted) return;
-          setState(() {
-            updateDownloading = false;
-            updateStage =
-                'Installing — PaperTrail will quit, update silently, and relaunch…';
-            updateStatus = updateStage!;
-          });
-          diag.log('update install: silent Windows installer handed '
-              'off, quitting to install and relaunch, '
-              '${shortFingerprint(updateFingerprint)}');
-          _logSessionEnd('update-install');
-          _unloadModel();
-          diag.log('update install: helper spawned pid=$helperPid '
-              'mode=create_no_window|detached exe=pt_update_helper.exe');
-          diag.flush();
-          exit(0);
-        }
-        final bat =
-            File(p.join(Directory.systemTemp.path, 'PaperTrail-update.bat'));
-        await bat.writeAsString(windowsUpdateBatScript(
-          pid: pid,
-          installerPath: installer.path,
-          installDir: installDir,
-          exePath: exePath,
-          pendingMarker: pending.path,
-          installedMarker: marker.path,
-          backupDir: backupDir,
-          expectedVersion: updateTag ?? '',
-          logPath: p.join(Directory.systemTemp.path,
-              'papertrail-update-helper.log'),
-        ));
+        p.join(updateCacheDir().path, 'PaperTrail-rollback');
+    try {
+      final helperPid = await _spawnUpdateHelper({
+        'mode': 'update',
+        'pid': pid,
+        'installer': installer.path,
+        'install_dir': installDir,
+        'exe': exePath,
+        'pending_marker': pending.path,
+        'installed_marker': marker.path,
+        'backup_dir': backupDir,
+        'expected_version': updateTag ?? '',
+      });
+      if (helperPid != null) {
         if (!mounted) return;
         setState(() {
           updateDownloading = false;
@@ -3045,15 +3008,16 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
             '${shortFingerprint(updateFingerprint)}');
         _logSessionEnd('update-install');
         _unloadModel();
-        diag.flush();
-        final batPid = _spawnHiddenBatLogged('update-install-bat-fallback', bat.path);
-        diag.log('update install: helper spawned pid=$batPid '
-            'mode=create_no_window bat=${p.basename(bat.path)}');
+        diag.log('update install: helper spawned pid=$helperPid '
+            'mode=create_no_window exe=PaperTrailUpdateHelper.exe '
+            'installer=${p.basename(installer.path)}');
         diag.flush();
         exit(0);
-      } catch (_) {
-        // Fall through to the manual installer below.
       }
+    } catch (e) {
+      diag.log('update install: helper spawn failed: $e '
+          '[${errorCodeOf(e)}] blocked_suspected=true');
+      diag.flush();
     }
     if (!mounted) return;
     setState(() {
@@ -3063,14 +3027,18 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
       updateStatus =
           'Downloaded $updateAssetName — launching the installer manually; complete its steps to update.';
     });
-    diag.log('update install: falling back to manual installer');
+    diag.log('update install: falling back to manual installer '
+        '(helper unavailable, quarantine_suspected=true)');
     diag.flush();
     _unlockUpdater('manual installer fallback');
     try {
       await _spawnLogged('update-manual-installer', installer.path, [],
           mode: ProcessStartMode.detached);
       exit(0);
-    } catch (_) {
+    } catch (e) {
+      diag.log('update install: manual installer spawn failed: $e '
+          '[${errorCodeOf(e)}] blocked_suspected=true');
+      diag.flush();
       if (mounted) {
         setState(() => updateStatus =
             'Downloaded $updateAssetName to ${installer.path} — run it manually to update, or use Reinstall / patch.');
@@ -3262,10 +3230,16 @@ if($r.L -le $i.Monitor.L -and $r.T -le $i.Monitor.T -and $r.R -ge $i.Monitor.R -
   Future<void> _openUrl(String url) async {
     try {
       if (Platform.isWindows) {
-        // rundll32, not cmd /c start: a query string's & must
-        // not split the command (Send log issue URL).
-        await _spawnLogged('open-url', 'rundll32',
-            ['url.dll,FileProtocolHandler', url]);
+        // ShellExecuteW in the core: one argument, query
+        // ampersands intact, no rundll32/cmd child.
+        final ok = RustBridge.openUrl(url);
+        _logSpawn('open-url', 'ShellExecuteW', [url],
+            ok ? 'shell-open ok' : 'shell-open FAILED', null);
+        if (!ok) {
+          diag.log('defender-check: open-url ShellExecuteW '
+              'failed blocked_suspected=true');
+          diag.flush();
+        }
       } else if (Platform.isMacOS) {
         await _spawnLogged('open-url', 'open', [url]);
       } else {

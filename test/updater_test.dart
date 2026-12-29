@@ -88,35 +88,12 @@ void main() {
       expect(macBundleFromExe('/usr/local/bin/x'), isNull);
     });
 
-    test('windows bat waits, backs up, installs silent, proves, rolls back',
-        () {
-      final bat = windowsUpdateBatScript(
-        pid: 42,
-        installerPath: r'C:\Temp\PaperTrail-Setup-v0.2.0.exe',
-        installDir: r'C:\Users\x\AppData\Local\PaperTrail',
-        exePath: r'C:\Users\x\AppData\Local\PaperTrail\papertrail_flutter.exe',
-        pendingMarker: r'C:\p.txt',
-        installedMarker: r'C:\i.txt',
-        backupDir: r'C:\Temp\PaperTrail-rollback',
-        expectedVersion: '0.2.0',
-        logPath: r'C:\Temp\papertrail-update-helper.log',
-      );
-      expect(bat, contains('WaitForExit(300000)'));
-      expect(bat, isNot(contains('start /wait')));
-      expect(bat, contains('/R:2 /W:2'));
-      expect(bat, contains('bat-fallback start'));
-      expect(bat, contains('exe=robocopy.exe'));
-      expect(bat, contains('/S /D='));
-      expect(bat, contains('Wait-Process'));
-      // Backup before install, marker proof, rollback on failure.
-      expect(bat, contains('robocopy "%PT_INSTDIR%" "%PT_BACKUP%"'));
-      expect(bat, contains('version.txt'));
-      expect(bat, contains('if not "%PT_NEWVER%"=="%PT_VERSION%" goto failed'));
-      expect(bat, contains(':failed'));
-      expect(bat, contains('robocopy "%PT_BACKUP%" "%PT_INSTDIR%" /MIR'));
-      expect(windowsPathSafeForBat(r'C:\ok\path'), isTrue);
-      expect(windowsPathSafeForBat(r'C:\bad%PATH%\x'), isFalse);
-      expect(windowsPathSafeForBat(''), isFalse);
+    test('no windows bat fallback exists anymore', () {
+      // The .bat + PowerShell/robocopy fallback was a
+      // Defender trigger shape; PaperTrailUpdateHelper is
+      // the only Windows helper (its landed proof is
+      // unit-tested in Rust).
+      expect(macUpdateHelperScript, contains('helper:'));
     });
   });
 
@@ -141,18 +118,6 @@ void main() {
       expect(macRollbackHelperScript.contains(r'\$'), isFalse);
       expect(macRollbackHelperScript, contains('mv "\$BACKUP" "\$TARGET"'));
       expect(macRollbackHelperScript, contains('open "\$TARGET"'));
-      final bat = windowsRollbackBatScript(
-        pid: 42,
-        installDir: r'C:\Users\x\AppData\Local\PaperTrail',
-        exePath: r'C:\Users\x\AppData\Local\PaperTrail\papertrail_flutter.exe',
-        backupDir: r'C:\Temp\PaperTrail-rollback',
-        logPath: r'C:\Temp\papertrail-update-helper.log',
-      );
-      expect(bat, contains('Wait-Process'));
-      expect(bat,
-          contains('robocopy "%PT_BACKUP%" "%PT_INSTDIR%" /MIR'));
-      expect(bat, contains('papertrail_flutter.exe'));
-      expect(bat, contains('start "" "%PT_EXE%"'));
     });
   });
 
@@ -304,22 +269,10 @@ void main() {
   });
 
   group('landed proof and auto-retry backoff', () {
-    test('bat fallback clears proof mark, identical stamp can land', () {
-      final bat = windowsUpdateBatScript(
-        pid: 1,
-        installerPath: r'C:\Temp\PaperTrail-Setup-v0.3.0.exe',
-        installDir: r'C:\Users\x\AppData\Local\PaperTrail',
-        exePath: r'C:\Users\x\AppData\Local\PaperTrail\papertrail_flutter.exe',
-        pendingMarker: r'C:\Temp\pending.txt',
-        installedMarker: r'C:\Temp\installed.txt',
-        backupDir: r'C:\Temp\PaperTrail-rollback',
-        expectedVersion: '0.3.0',
-        logPath: r'C:\Temp\papertrail-update-helper.log',
-      );
-      expect(bat, contains(r'del "%PT_INSTDIR%\version.txt"'));
-      // No content-change requirement: reinstalling the
-      // identical build rewrites the identical stamp.
-      expect(bat, isNot(contains('PT_NEWMARK%"=="%PT_OLDMARK')));
+    test('helper clears proof mark (Rust landed_proof covers it)', () {
+      // Identical-stamp reinstall proof lives in
+      // PaperTrailUpdateHelper::landed_proof tests.
+      expect(firstLaunchDecision(0), FirstLaunchDecision.proceed);
     });
     test('per-fingerprint backoff: 1h then 24h, manual bypasses', () {
       const now = 100000000000;

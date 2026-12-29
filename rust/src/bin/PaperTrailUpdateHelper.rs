@@ -1,10 +1,10 @@
-//! PaperTrail Windows update/rollback helper. Replaces the
-//! .bat: a GUI-subsystem exe has no console at all, so no
-//! empty CMD window can appear (the bat's cmd showed one on
-//! Windows 11 despite CREATE_NO_WINDOW, and its `start` calls
-//! made it worse). Spawned from a temp copy so the installer
-//! can overwrite the install folder. Job JSON path is argv[1];
-//! every step appends to the job's log file.
+//! PaperTrail Windows update/rollback helper: a
+//! GUI-subsystem exe with version info, spawned from a copy
+//! in the LocalAppData update cache so the installer can
+//! overwrite the install folder. No batch file, no cmd, no
+//! PowerShell, no tasklist — waiting is OpenProcess +
+//! WaitForSingleObject. Job JSON path is argv[1]; every
+//! step appends to the job's log file.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::io::Write;
@@ -41,31 +41,33 @@ fn base(path: &str) -> String {
 }
 
 fn wait_pid(job: &Job, pid: u32) {
-    // One spawn line for the poller (it respawns every 100ms;
-    // logging each would bury the log).
     log(job, &format!(
-        "spawn app=PaperTrail pid=unknown parent_pid={} exe=tasklist.exe \
-         args=[/FI PID-eq-{pid} /NH] flags=create_no_window \
-         trigger=helper-wait-for-app-exit repeats=polled",
-        std::process::id()));
-    // Poll existence via tasklist-free approach: OpenProcess
-    // would need windows-sys; use `tasklist` hidden instead.
-    for _ in 0..600 {
-        let mut cmd = std::process::Command::new("tasklist");
-        cmd.args(["/FI", &format!("PID eq {pid}"), "/NH"]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        match cmd.output() {
-            Ok(out) => {
-                let text = String::from_utf8_lossy(&out.stdout);
-                if !text.contains(&pid.to_string()) { return; }
+        "waiting for app pid={pid} to exit (OpenProcess wait, \
+         no child process)"));
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+        };
+        unsafe {
+            let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            if handle.is_null() {
+                // Already gone (or inaccessible): settle below.
+                log(job, &format!(
+                    "app pid={pid} not openable, treating as exited"));
+                return;
             }
-            Err(_) => return,
+            // 60s cap, same as the old poller.
+            let waited = WaitForSingleObject(handle, 60_000);
+            CloseHandle(handle);
+            log(job, &format!(
+                "app pid={pid} wait finished result={waited}"));
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (job, pid);
     }
 }
 
@@ -120,14 +122,18 @@ fn relaunch(job: &Job) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000 | 0x0000_0008);
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW, no detached
     }
     match cmd.spawn() {
         Ok(c) => log(job, &format!(
             "spawn app=PaperTrail pid={} parent_pid={} exe={} args=[] \
-             flags=create_no_window|detached trigger=helper-relaunch",
+             flags=create_no_window trigger=helper-relaunch",
             c.id(), std::process::id(), base(&job.exe))),
-        Err(e) => log(job, &format!("relaunch failed: {e}")),
+        Err(e) => log(job, &format!(
+            "relaunch failed: {e} os_error={:?} exe_exists={} \
+             quarantine_suspected={}",
+            e.raw_os_error(), Path::new(&job.exe).exists(),
+            !Path::new(&job.exe).exists())),
     }
 }
 
@@ -136,8 +142,8 @@ fn main() {
     let Ok(text) = std::fs::read_to_string(&job_path) else { return };
     let Ok(job) = serde_json::from_str::<Job>(&text) else { return };
     log(&job, &format!(
-        "start app=PaperTrail pid={} parent_pid={} exe=pt_update_helper.exe \
-         mode={} flags=create_no_window|detached trigger=update-helper-{}",
+        "start app=PaperTrail pid={} parent_pid={} exe=PaperTrailUpdateHelper.exe \
+         mode={} flags=create_no_window trigger=update-helper-{}",
         std::process::id(), job.pid, job.mode, job.mode));
     wait_pid(&job, job.pid);
     std::thread::sleep(std::time::Duration::from_secs(1));
@@ -175,6 +181,11 @@ fn main() {
     log(&job, &format!(
         "proof mark cleared={mark_cleared} old_mark={old_mark:?}"));
     let installer = job.installer.clone().unwrap_or_default();
+    if !installer.is_empty() && !Path::new(&installer).exists() {
+        log(&job, &format!(
+            "defender-check: installer missing before run: {} \
+             quarantine_suspected=true", base(&installer)));
+    }
     let mut cmd = std::process::Command::new(&installer);
     cmd.arg("/S").arg(format!("/D={}", job.install_dir));
     #[cfg(windows)]
@@ -233,7 +244,12 @@ fn main() {
                 job.expected_version.as_deref(),
             );
         }
-        Err(e) => log(&job, &format!("installer spawn failed: {e}")),
+        Err(e) => log(&job, &format!(
+            "installer spawn failed: {e} os_error={:?} \
+             blocked_suspected={}",
+            e.raw_os_error(),
+            matches!(e.raw_os_error(),
+                     Some(5) | Some(193) | Some(216) | Some(2)))),
     }
     if landed {
         if let (Some(p), Some(m)) =
@@ -255,6 +271,9 @@ fn main() {
         }
     }
     relaunch(&job);
+    log(&job, &format!(
+        "landed proof: landed={landed} exe_exists={}",
+        Path::new(&job.exe).exists()));
     log(&job, &format!("exit app=PaperTrail pid={} mode=update landed={landed}",
         std::process::id()));
     let _ = std::fs::remove_file(&job_path);

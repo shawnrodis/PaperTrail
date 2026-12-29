@@ -21,6 +21,18 @@
 !define APP_URL "https://github.com/shawnrodis/PaperTrail"
 
 Name "${APP_NAME} ${APP_VERSION}"
+; Version info on the installer exe itself: an unsigned
+; installer with no CompanyName/ProductName/FileVersion is
+; a Defender/SmartScreen false-positive shape.
+VIProductVersion "0.3.0.0"
+VIAddVersionKey "CompanyName" "${APP_PUBLISHER}"
+VIAddVersionKey "FileDescription" "PaperTrail installer"
+VIAddVersionKey "FileVersion" "${APP_VERSION}"
+VIAddVersionKey "InternalName" "PaperTrail-Setup"
+VIAddVersionKey "LegalCopyright" "Copyright (c) ${APP_PUBLISHER}"
+VIAddVersionKey "OriginalFilename" "PaperTrail-Setup-v${APP_VERSION}.exe"
+VIAddVersionKey "ProductName" "${APP_NAME}"
+VIAddVersionKey "ProductVersion" "${APP_VERSION}"
 OutFile "PaperTrail-Setup-v${APP_VERSION}.exe"
 InstallDir "$LOCALAPPDATA\PaperTrail"
 RequestExecutionLevel user
@@ -62,9 +74,13 @@ Section "PaperTrail" SecApp
   Delete "$INSTDIR\papertrail_core.dll.old"
   Delete "$INSTDIR\papertrail_flutter.exe.old"
   Delete "$INSTDIR\flutter_windows.dll.old"
+  Delete "$INSTDIR\PaperTrailUpdateHelper.exe.old"
   Rename "$INSTDIR\papertrail_core.dll" "$INSTDIR\papertrail_core.dll.old"
   Rename "$INSTDIR\papertrail_flutter.exe" "$INSTDIR\papertrail_flutter.exe.old"
   Rename "$INSTDIR\flutter_windows.dll" "$INSTDIR\flutter_windows.dll.old"
+  Delete "$INSTDIR\PaperTrailUpdateHelper.exe.old"
+  Rename "$INSTDIR\PaperTrailUpdateHelper.exe" "$INSTDIR\PaperTrailUpdateHelper.exe.old"
+  Delete "$INSTDIR\pt_update_helper.exe"
   Rename "$INSTDIR\data\app.so" "$INSTDIR\data\app.so.old"
   ; All files from the Flutter Windows Release folder, including
   ; data/ and papertrail_core.dll (the workflow copies it in and
@@ -92,6 +108,12 @@ Section "PaperTrail" SecApp
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PaperTrail" "DisplayIcon" "$INSTDIR\papertrail_flutter.exe"
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PaperTrail" "EstimatedSize" 145000
 
+  ; No autostart: PaperTrail never writes a Run value or
+  ; Startup shortcut. Remove any legacy Run value so an old
+  ; build's persistence cannot linger.
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "PaperTrail"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "papertrail_flutter"
+
   ; Start Menu shortcuts (per-user).
   CreateDirectory "$SMPROGRAMS\PaperTrail"
   CreateShortcut "$SMPROGRAMS\PaperTrail\PaperTrail.lnk" "$INSTDIR\papertrail_flutter.exe"
@@ -109,6 +131,13 @@ SectionEnd
 ; not to have, so the Desktop Icon section is unselected in
 ; silent mode; the GUI default (checked) is unchanged.
 Function .onInit
+  ; One installer at a time: concurrent silent self-updates
+  ; racing the exe swap can leave no exe behind.
+  System::Call 'kernel32::CreateMutex(p 0, i 0, t "PaperTrail.Installer") p .r0'
+  System::Call 'kernel32::GetLastError() i .r1'
+  StrCmp $1 183 0 mutex_done
+    Abort
+  mutex_done:
   ${If} ${Silent}
     SectionSetFlags ${SecDesktop} 0
   ${EndIf}
@@ -133,6 +162,8 @@ Section "Uninstall"
   RMDir "$INSTDIR"
 
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PaperTrail"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "PaperTrail"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "papertrail_flutter"
 
   Delete "$SMPROGRAMS\PaperTrail\PaperTrail.lnk"
   Delete "$SMPROGRAMS\PaperTrail\Uninstall.lnk"

@@ -96,45 +96,125 @@ fn json_string<T: Serialize>(v: &T) -> String {
         .unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":\"json: {e}\"}}"))
 }
 
-/// Spawn a Windows update/rollback .bat helper with NO console
-/// window, returning the cmd pid. Dart's Process.start with
-/// ProcessStartMode.detached is DETACHED_PROCESS: cmd gets
-/// NO console at all, so every console child the .bat runs
-/// (powershell Wait-Process, timeout, robocopy) allocates
-/// its own visible console — the stray empty window that
-/// sat on screen for the whole install. CREATE_NO_WINDOW
-/// gives cmd a hidden console its children inherit; it is the same spawn
-/// UtilityCloset/Picket use for their .bat/helper. The .bat
-/// itself is unchanged: it still waits for this app to exit,
-/// installs/rolls back, and relaunches. Dropping the Child
-/// handle does not kill it, so the helper outlives us.
-fn spawn_hidden_bat(bat_path: &str) -> Result<u32, String> {
-    if bat_path.trim().is_empty() {
-        return Err("empty .bat path".into());
-    }
+/// Real Downloads folder via SHGetKnownFolderPath
+/// (FOLDERID_Downloads), so a redirected Downloads matches
+/// Explorer. Never a reg.exe child reading User Shell
+/// Folders — that spawn shape is a Defender trigger.
+fn downloads_dir() -> Option<String> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let child = std::process::Command::new("cmd")
-            .arg("/C")
-            .arg(bat_path)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .spawn()
-            .map_err(|e| format!("could not spawn update helper: {e}"))?;
-        Ok(child.id())
+        use windows_sys::Win32::System::Com::CoTaskMemFree;
+        use windows_sys::Win32::UI::Shell::{
+            SHGetKnownFolderPath, FOLDERID_Downloads,
+        };
+        unsafe {
+            let mut path: windows_sys::core::PWSTR =
+                std::ptr::null_mut();
+            let hr = SHGetKnownFolderPath(
+                &FOLDERID_Downloads, 0, std::ptr::null_mut(),
+                &mut path);
+            if hr < 0 || path.is_null() { return None; }
+            let mut len = 0usize;
+            while *path.add(len) != 0 { len += 1; }
+            let s = String::from_utf16_lossy(
+                std::slice::from_raw_parts(path, len));
+            CoTaskMemFree(path as *const core::ffi::c_void);
+            (!s.is_empty()).then_some(s)
+        }
     }
     #[cfg(not(windows))]
     {
-        Err("hidden .bat spawn is Windows-only".into())
+        None
     }
 }
 
-/// Spawn a GUI exe (the update helper temp copy) with no
-/// console: CREATE_NO_WINDOW | DETACHED_PROCESS. No cmd, no
-/// bat — nothing that can show an empty console window.
+/// Open a URL in the default browser via ShellExecuteW:
+/// one argument, query ampersands intact, no rundll32/cmd
+/// child. Err carries the ShellExecute result code.
+fn open_url(url: &str) -> Result<(), String> {
+    if url.trim().is_empty() {
+        return Err("empty url".into());
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let wide = |s: &str| -> Vec<u16> {
+            s.encode_utf16().chain(std::iter::once(0)).collect()
+        };
+        let verb = wide("open");
+        let target = wide(url);
+        let rc = unsafe {
+            ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(),
+                          target.as_ptr(), std::ptr::null(),
+                          std::ptr::null(), SW_SHOWNORMAL)
+        };
+        if rc as isize > 32 { Ok(()) }
+        else { Err(format!("ShellExecuteW result {}", rc as isize)) }
+    }
+    #[cfg(not(windows))]
+    {
+        Err("open_url is Windows-only".into())
+    }
+}
+
+/// Foreground window covers its monitor (fullscreen game /
+/// video), via user32 directly. Replaces a PowerShell
+/// Add-Type P/Invoke probe — compiling C# in a hidden
+/// PowerShell child is a textbook Defender trigger.
+fn is_fullscreen() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromWindow, MONITORINFO,
+            MONITOR_DEFAULTTONEAREST,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetClassNameW, GetForegroundWindow, GetWindowRect,
+        };
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_null() { return false; }
+            let mut class = vec![0u16; 64];
+            let n = GetClassNameW(hwnd, class.as_mut_ptr(),
+                                  class.len() as i32);
+            if n > 0 {
+                let name = String::from_utf16_lossy(
+                    &class[..n as usize]);
+                if name == "Progman" || name == "WorkerW" {
+                    return false;
+                }
+            }
+            let mut rect: RECT = std::mem::zeroed();
+            if GetWindowRect(hwnd, &mut rect) == 0 {
+                return false;
+            }
+            let monitor = MonitorFromWindow(
+                hwnd, MONITOR_DEFAULTTONEAREST);
+            if monitor.is_null() { return false; }
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize =
+                std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(monitor, &mut info) == 0 {
+                return false;
+            }
+            let m = info.rcMonitor;
+            rect.left <= m.left && rect.top <= m.top
+                && rect.right >= m.right && rect.bottom >= m.bottom
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Spawn a GUI exe (the update helper cache copy, or
+/// `ollama serve`) with no console: CREATE_NO_WINDOW only.
+/// No detached flag — a GUI/console child with a hidden
+/// console survives the parent exiting without it, and
+/// detached+hidden is a Defender trigger shape.
 fn spawn_hidden_exe(program: &str, arg: &str) -> Result<u32, String> {
     if program.trim().is_empty() {
         return Err("empty program path".into());
@@ -147,7 +227,7 @@ fn spawn_hidden_exe(program: &str, arg: &str) -> Result<u32, String> {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .creation_flags(0x0800_0000 | 0x0000_0008)
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .spawn()
             .map_err(|e| format!("could not spawn helper: {e}"))?;
         Ok(child.id())
@@ -159,7 +239,7 @@ fn spawn_hidden_exe(program: &str, arg: &str) -> Result<u32, String> {
     }
 }
 
-/// Run a console tool (reg/where/powershell) capturing output,
+/// Run a console tool (winget) capturing output,
 /// CREATE_NO_WINDOW so Dart's Process.run console flash never
 /// happens. Returns (code, stdout, stderr, pid).
 fn run_hidden(program: &str, args: &[String])
@@ -1111,23 +1191,41 @@ pub extern "C" fn pt_ollama_check(url: *const c_char, model: *const c_char) -> *
     }))
 }
 
-/// JSON: {"ok": true, "pid": n, "mode": "create_no_window"} or
-/// {"ok": false, "error": "..."}. See spawn_hidden_bat.
+/// Real Downloads folder (SHGetKnownFolderPath on Windows).
+/// {"ok":true,"path":...} or {"ok":false,...}.
 #[no_mangle]
-pub extern "C" fn pt_spawn_hidden_bat(bat_path: *const c_char) -> *mut c_char {
-    let result = std::panic::catch_unwind(|| {
-        let path = cstr_to_string(bat_path).unwrap_or_default();
-        match spawn_hidden_bat(&path) {
-            Ok(pid) => json_string(&serde_json::json!(
-                {"ok": true, "pid": pid, "mode": "create_no_window"})),
-            Err(e) => json_string(&serde_json::json!(
-                {"ok": false, "error": e})),
-        }
-    });
-    to_c_string(result.unwrap_or_else(|_| {
-        "{\"ok\":false,\"error\":\"internal panic in pt_spawn_hidden_bat\"}"
-            .to_string()
-    }))
+pub extern "C" fn pt_downloads_dir() -> *mut c_char {
+    let out = match std::panic::catch_unwind(downloads_dir) {
+        Ok(Some(path)) => serde_json::json!({"ok": true, "path": path}),
+        _ => serde_json::json!({"ok": false,
+            "error": "known-folder lookup unavailable"}),
+    };
+    to_c_string(out.to_string())
+}
+
+/// Open a URL via ShellExecuteW (Windows). {"ok":bool,...}
+#[no_mangle]
+pub extern "C" fn pt_open_url(url: *const c_char) -> *mut c_char {
+    let out = match cstr_to_string(url) {
+        Some(u) => match std::panic::catch_unwind(|| open_url(&u)) {
+            Ok(Ok(())) => serde_json::json!({"ok": true}),
+            Ok(Err(e)) => serde_json::json!({"ok": false, "error": e}),
+            Err(_) => serde_json::json!({"ok": false,
+                "error": "internal panic in pt_open_url"}),
+        },
+        None => serde_json::json!({"ok": false, "error": "empty url"}),
+    };
+    to_c_string(out.to_string())
+}
+
+/// Foreground-fullscreen probe (Windows user32).
+/// {"ok":true,"fullscreen":bool}
+#[no_mangle]
+pub extern "C" fn pt_is_fullscreen() -> *mut c_char {
+    let fs = std::panic::catch_unwind(is_fullscreen)
+        .unwrap_or(false);
+    to_c_string(serde_json::json!(
+        {"ok": true, "fullscreen": fs}).to_string())
 }
 
 #[no_mangle]
@@ -1139,7 +1237,7 @@ pub extern "C" fn pt_spawn_hidden_exe(program: *const c_char,
         match spawn_hidden_exe(&program, &arg) {
             Ok(pid) => json_string(&serde_json::json!(
                 {"ok": true, "pid": pid,
-                 "mode": "create_no_window|detached"})),
+                 "mode": "create_no_window"})),
             Err(e) => json_string(&serde_json::json!(
                 {"ok": false, "error": e})),
         }
@@ -1767,37 +1865,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn spawn_hidden_bat_rejects_empty_path() {
-        assert!(spawn_hidden_bat("").is_err());
-        assert!(spawn_hidden_bat("   ").is_err());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn spawn_hidden_bat_runs_the_bat() {
-        let dir = std::env::temp_dir().join(format!(
-            "pt-hidden-bat-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let marker = dir.join("ran.txt");
-        let bat = dir.join("helper.bat");
-        std::fs::write(
-            &bat,
-            format!("@echo off\r\necho ok> \"{}\"\r\n", marker.display()),
-        )
-        .unwrap();
-        let pid = spawn_hidden_bat(&bat.to_string_lossy()).unwrap();
-        assert!(pid > 0);
-        for _ in 0..100 {
-            if marker.exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(marker.exists(), "hidden .bat helper never ran");
-        let _ = std::fs::remove_dir_all(&dir);
+    fn open_url_rejects_empty() {
+        assert!(open_url("").is_err());
+        assert!(open_url("   ").is_err());
     }
 
     #[test]

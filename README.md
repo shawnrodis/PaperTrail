@@ -15,6 +15,29 @@ copy from, not just look at.
 
 ## What's new in v0.3.0
 
+Patched (2026-12-28): Defender false-positive audit. The
+Windows update fallback wrote a .bat that spawned
+PowerShell, robocopy and timeout hidden — that is gone.
+PaperTrailUpdateHelper.exe (renamed from pt_update_helper,
+now with proper version info) is the only Windows helper;
+it waits via OpenProcess instead of tasklist, and if it is
+missing the manual installer GUI launches and the log says
+quarantine_suspected. The app exe and installer carry real
+CompanyName/ProductName/FileVersion instead of the Flutter
+template. Downloads, the helper copy, its job/log and the
+rollback backup live in LocalAppData\\PaperTrail\\update-cache
+with real filenames, never Temp. Downloads-folder lookup,
+the fullscreen probe and opening URLs go through
+SHGetKnownFolderPath/user32/ShellExecuteW in the core
+instead of reg.exe, a hidden PowerShell Add-Type probe,
+and rundll32; Ollama detection searches PATH in-process
+instead of spawning where. No autostart: the installer
+removes any legacy Run value and writes none, and refuses
+to run two installers at once. Startup logs the recorded
+fingerprint, exe/helper presence and cache; blocked or
+missing-file spawns log quarantine/blocked suspected.
+Same v0.3.0, rebuilt in place.
+
 Patched (2026-12-28): fixed a self-update loop. Reinstalling
 the identical build rewrote the identical version marker, so
 the landed proof could never pass and the update installed,

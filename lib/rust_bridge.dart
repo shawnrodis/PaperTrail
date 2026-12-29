@@ -163,34 +163,62 @@ class RustBridge {
     }
   }
 
-  /// Spawn a Windows update/rollback .bat helper with no
-  /// console window (Rust CREATE_NO_WINDOW), returning the
-  /// cmd pid. Dart's Process.start detached gives cmd no
-  /// console, so the .bat's console children (powershell,
-  /// timeout, robocopy) each opened a visible empty window
-  /// for the whole install. Throws on failure so the caller keeps
-  /// its existing fallback (manual installer / keep running).
-  static int spawnHiddenBat(String batPath) {
-    final lib = _open();
-    final fn = lib.lookupFunction<
-        ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>),
-        ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>)>(
-        'pt_spawn_hidden_bat');
-    final ptr = batPath.toNativeUtf8();
+  /// Real Downloads folder via the core's
+  /// SHGetKnownFolderPath (Windows). Null when unavailable
+  /// (non-Windows / core missing) — caller falls back.
+  static String? downloadsDir() {
     try {
-      final result = _decode(_readAndFree(lib, fn(ptr)));
-      if (result['ok'] != true) {
-        throw StateError(
-            (result['error'] as String?) ?? 'helper spawn failed');
+      final lib = _open();
+      final fn = lib.lookupFunction<
+          ffi.Pointer<Utf8> Function(),
+          ffi.Pointer<Utf8> Function()>('pt_downloads_dir');
+      final result = _decode(_readAndFree(lib, fn()));
+      if (result['ok'] == true) {
+        final path = result['path'] as String?;
+        if (path != null && path.isNotEmpty) return path;
       }
-      return (result['pid'] as num?)?.toInt() ?? 0;
-    } finally {
-      calloc.free(ptr);
+    } catch (_) {}
+    return null;
+  }
+
+  /// Open a URL via ShellExecuteW in the core (Windows):
+  /// no rundll32/cmd child. True when the shell accepted it.
+  static bool openUrl(String url) {
+    try {
+      final lib = _open();
+      final fn = lib.lookupFunction<
+          ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>),
+          ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>)>(
+          'pt_open_url');
+      final ptr = url.toNativeUtf8();
+      try {
+        final result = _decode(_readAndFree(lib, fn(ptr)));
+        return result['ok'] == true;
+      } finally {
+        calloc.free(ptr);
+      }
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Foreground-fullscreen probe via user32 in the core
+  /// (Windows). False on any failure.
+  static bool isFullscreen() {
+    try {
+      final lib = _open();
+      final fn = lib.lookupFunction<
+          ffi.Pointer<Utf8> Function(),
+          ffi.Pointer<Utf8> Function()>('pt_is_fullscreen');
+      final result = _decode(_readAndFree(lib, fn()));
+      return result['ok'] == true && result['fullscreen'] == true;
+    } catch (_) {
+      return false;
     }
   }
 
   /// Spawn the update helper exe copy with no console
-  /// (CREATE_NO_WINDOW|DETACHED). Returns helper pid.
+  /// (CREATE_NO_WINDOW). Returns helper pid.
   static int spawnHiddenExe(String program, String arg) {
     final lib = _open();
     final fn = lib.lookupFunction<
