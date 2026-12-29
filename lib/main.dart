@@ -2801,8 +2801,13 @@ class _HomePageState extends State<HomePage>
     final cacheDir = updateCacheDir();
     await cacheDir.create(recursive: true);
     final dest = File(p.join(cacheDir.path, updateAssetName));
+    // Partial download: stem.download, no exe suffix (an
+    // .exe.part in Temp was Defender-blocked as a trojan).
+    // Real name appears only after size+SHA-256 verify.
+    final partFile = File(p.join(cacheDir.path,
+        '${p.basenameWithoutExtension(updateAssetName)}.download'));
     diag.log('update download: $updateAssetName to update '
-        'cache (real asset name, verified before it runs)');
+        'cache (stem.download until verified)');
     diag.flush();
     final client = http.Client();
     try {
@@ -2813,7 +2818,7 @@ class _HomePageState extends State<HomePage>
       if (updateAssetSize <= 0) {
         throw StateError('release reported no size — download it manually');
       }
-      final sink = dest.openWrite();
+      final sink = partFile.openWrite();
       crypto.Digest? digest;
       final hashSink = crypto.sha256
           .startChunkedConversion(ChunkedConversionSink<crypto.Digest>.withCallback(
@@ -2870,6 +2875,13 @@ class _HomePageState extends State<HomePage>
       if (!sha256Matches(updateAssetDigest, digest?.toString() ?? '')) {
         throw StateError('downloaded file failed SHA-256 verification');
       }
+      if (!await partFile.exists()) {
+        diag.log('defender-check: download $updateAssetName '
+            'vanished after download quarantine_suspected=true');
+        diag.flush();
+        throw StateError('download vanished (quarantine suspected)');
+      }
+      await partFile.rename(dest.path);
       _setUpdateDiag('download verified: $updateAssetName '
           '($got bytes, SHA-256 ok), installing v$updateTag'
           '${manual ? ' (manual)' : ' (automatic)'}');
