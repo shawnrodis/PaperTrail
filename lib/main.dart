@@ -2363,6 +2363,7 @@ class _HomePageState extends State<HomePage>
             '(quarantine_suspected=true); keeping the new '
             'build running instead of stranding the user');
         diag.flush();
+      }
     } catch (e) {
       diag.log('update rollback failed to spawn: $e [${errorCodeOf(e)}]');
       diag.flush();
