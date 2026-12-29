@@ -279,6 +279,7 @@ Future<void> _initDiagnostics(Settings s) async {
   try {
     diag.init(await _diagnosticsFile(),
         loggingEnabled: s.diagnosticsLogging);
+    diag.downloadsDir = downloadsDir();
     // Core panic hook + crash-log destination + self-test zip
     // diagnostics tail. Downloads is the resolved Known
     // Folder (may be redirected, e.g. D:\Downloads).
@@ -5120,6 +5121,20 @@ class _HomePageState extends State<HomePage>
             onPressed: _sendDiagnosticsLog,
             icon: const Icon(Icons.send),
             label: const Text('Send log'),
+          ),
+          ElevatedButton.icon(
+            onPressed: () {
+              _logAction('export-log-downloads', 'hit');
+              final name = diag.writeDownloadsDiagnostic(
+                  'manual', 'manual export', manual: true);
+              diag.log('diagnostic copy written to Downloads: $name');
+              diag.flush();
+              setState(() => _diagStatus = name == null
+                  ? 'Export to Downloads failed.'
+                  : 'Saved $name to Downloads.');
+            },
+            icon: const Icon(Icons.download),
+            label: const Text('Export to Downloads'),
           ),
         ]),
         Text(_updateDiagLine),

@@ -215,6 +215,13 @@ class CrashLogWriter {
 class DiagnosticsLog {
   bool enabled = true;
   File? _file;
+
+  /// Real Downloads known folder, set by the app: quarantine-
+  /// suspected / blocked / update-failure lines drop a
+  /// timestamped PaperTrail-diagnostic-*.log copy there for
+  /// upload (deduped per reason per session, newest 10 kept).
+  Directory? downloadsDir;
+  final Set<String> _downloadsDiagSeen = {};
   final List<String> _buffer = [];
   int _bufferedBytes = 0;
   // Repeat throttle: the identical line again within 60s is
@@ -310,6 +317,15 @@ class DiagnosticsLog {
               _bufferedBytes >= _flushByteThreshold)) {
         flush();
       }
+      final reason = clean.contains('quarantine_suspected=true')
+          ? 'quarantine-suspected'
+          : clean.contains('blocked_suspected=true')
+              ? 'blocked-spawn'
+              : (clean.contains('update failed') ||
+                      clean.contains('install failed'))
+                  ? 'update-failure'
+                  : null;
+      if (reason != null) writeDownloadsDiagnostic(reason, clean);
     } catch (_) {}
   }
 
@@ -346,6 +362,32 @@ class DiagnosticsLog {
       // A log that cannot be written must never break the app.
       _buffer.clear();
       _bufferedBytes = 0;
+    }
+  }
+
+  /// Timestamped diagnostic copy in Downloads (sanitized
+  /// tail). One per reason per session unless [manual];
+  /// newest 10 kept. Returns the basename. Never throws.
+  String? writeDownloadsDiagnostic(String reason, String trigger,
+      {bool manual = false}) {
+    try {
+      final dir = downloadsDir;
+      if (dir == null) return null;
+      if (!manual && !_downloadsDiagSeen.add(reason)) return null;
+      flush();
+      dir.createSync(recursive: true);
+      final stamp = crashStamp(DateTime.now());
+      final name = 'PaperTrail-diagnostic-$reason-$stamp.log';
+      final file =
+          File('${dir.path}${Platform.pathSeparator}$name');
+      file.writeAsStringSync(
+          'PaperTrail diagnostic ($reason)\n'
+          'trigger: ${redactLogPaths(trigger)}\n\n${copyText()}\n',
+          flush: true);
+      pruneCrashLogs(dir, 'PaperTrail-diagnostic-', keep: 10);
+      return name;
+    } catch (_) {
+      return null;
     }
   }
 

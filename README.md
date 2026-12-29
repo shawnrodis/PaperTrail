@@ -36,7 +36,11 @@ removes any legacy Run value and writes none, and refuses
 to run two installers at once. Startup logs the recorded
 fingerprint, exe/helper presence and cache; blocked or
 missing-file spawns log quarantine/blocked suspected.
-Same v0.3.0, rebuilt in place.
+Quarantine-suspected, blocked spawns and update failures
+also drop a timestamped PaperTrail-diagnostic-*.log
+(sanitized tail, newest 10 kept) in the real Downloads
+folder for upload, with an Export to Downloads button in
+Settings. Same v0.3.0, rebuilt in place.
 
 Patched (2026-12-28): fixed a self-update loop. Reinstalling
 the identical build rewrote the identical version marker, so
