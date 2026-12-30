@@ -1356,6 +1356,7 @@ class _HomePageState extends State<HomePage>
         'preset ${settings.preset}, '
         'input_bytes=${_fileSize(input)}');
     diag.flush();
+    final convertSw = Stopwatch()..start();
     try {
       final result = await RustBridge.convert(
         input: input,
@@ -1387,16 +1388,20 @@ class _HomePageState extends State<HomePage>
             '${pages is num ? ' ($pages page(s))' : ''}');
         diag.log('convert ok: ${p.basename(output)}'
             '${pages is num ? ', $pages page(s)' : ''}, '
-            'output_bytes=${_fileSize(output)}');
+            'output_bytes=${_fileSize(output)}, '
+            'elapsed_ms=${convertSw.elapsedMilliseconds}');
         await _loadReviewPage();
       } else {
         final error = (result['error'] as String?) ?? 'unknown error';
         _appendLog('Conversion failed: $error');
-        diag.log('convert failed: ${p.basename(input)} ($error)');
+        diag.log('convert failed: ${p.basename(input)} ($error), '
+            'elapsed_ms=${convertSw.elapsedMilliseconds}');
       }
     } catch (e) {
       _appendLog('Conversion failed: $e');
-      diag.log('convert failed: ${p.basename(input)} ($e) [${errorCodeOf(e)}]');
+      diag.log('convert failed: ${p.basename(input)} ($e) '
+          '[${errorCodeOf(e)}], '
+          'elapsed_ms=${convertSw.elapsedMilliseconds}');
     }
     diag.flush();
     _stopProgressPolling();

@@ -340,6 +340,38 @@ fn ollama_check(url: &str, model: &str) -> OllamaCheck {
     out
 }
 
+/// One-line aggregate of per-page stage timings for the log:
+/// per-page detail already exists, this is the scan-friendly
+/// total (slowest page named, retry-needed counted).
+fn convert_summary_line(report: &ConvertReport) -> String {
+    let n = report.page_reports.len().max(1) as u64;
+    let (mut render, mut vision, mut cleanup, mut verify) =
+        (0u64, 0u64, 0u64, 0u64);
+    let mut slowest: Option<(u32, u64)> = None;
+    for pr in &report.page_reports {
+        render += pr.timings.render_ms;
+        vision += pr.timings.vision_ms;
+        cleanup += pr.timings.cleanup_ms;
+        verify += pr.timings.verify_ms;
+        let total = pr.timings.render_ms + pr.timings.vision_ms
+            + pr.timings.cleanup_ms + pr.timings.verify_ms;
+        if slowest.map(|(_, t)| total > t).unwrap_or(true) {
+            slowest = Some((pr.page, total));
+        }
+    }
+    let retry_needed = report.page_reports.iter()
+        .filter(|pr| pr.verification.as_ref()
+            .and_then(|v| v.needs_retry()).is_some()).count();
+    let (slow_page, slow_ms) = slowest.unwrap_or((0, 0));
+    format!(
+        "convert summary: {} page(s), avg render {}ms vision {}ms cleanup {}ms verify {}ms, slowest page {} ({}ms), sparse={}, empty={}, retry_needed={}",
+        report.page_reports.len(),
+        render / n, vision / n, cleanup / n, verify / n,
+        slow_page, slow_ms,
+        report.sparse_pages.len(), report.empty_pages.len(),
+        retry_needed)
+}
+
 // ---------------------------------------------------------------- convert
 
 #[derive(Serialize, Default)]
@@ -1104,6 +1136,7 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
         }
         progress::doc_stage(&format!("auto-retry page {}", i + 1), 0.9);
         progress::log_line(format!("retry/splice: page {} start ({why})", i + 1));
+        let retry_t0 = Instant::now();
         report.warnings.push(format!(
             "page {} verification poor ({why}); auto-retrying page with flag context", i + 1));
         let r = retry_page(
@@ -1113,7 +1146,9 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
                 tight bboxes, seals/icons are diagram artwork not badges, \
                 font sizes must fit their bbox."),
             preset, Some(old_verification));
-        progress::log_line(format!("retry/splice: page {} done ok={}", i + 1, r.ok));
+        progress::log_line(format!(
+            "retry/splice: page {} done ok={} in {}ms",
+            i + 1, r.ok, retry_t0.elapsed().as_millis()));
         if r.ok {
             report.warnings.push(format!("page {} auto-retry rebuilt and spliced", i + 1));
         } else {
@@ -1132,6 +1167,7 @@ fn convert_inner(input: &str, output: &str, url: &str, model: &str, preset: layo
     // Verified and in place: the checkpoint has served its purpose.
     let _ = std::fs::remove_dir_all(&checkpoint_dir);
     if let Some(tmp) = &source_copy { let _ = std::fs::remove_file(tmp); }
+    progress::log_line(convert_summary_line(&report));
     report.ok = true;
     // Detach from source/output files before returning: no
     // Pdfium document may stay open in this process (Windows
