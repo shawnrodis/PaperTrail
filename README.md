@@ -27,137 +27,17 @@ Staged local pipeline: layout/order and table structure first, then a vision mod
 
 ## How it works
 
-1. **Render.** Every page is rendered at 300 dpi with Pdfium
-   (bundled with the app; nothing to install). Each CPU worker
-   renders through its own Pdfium library copy, so native renders
-   run truly in parallel. Pages are then deskewed, sideways pages
-   rotated upright, and oversized blank margins auto-cropped.
-2. **Layout.** Each rendered page goes to a local
-   [Ollama](https://ollama.com) vision model (`qwen2.5vl` by
-   default, all GPU layers offloaded, model kept resident across
-   pages). It returns layout JSON: text, diagram, image, rule, box,
-   table, badge, QR and section-bar blocks with bounding boxes,
-   plus per-block typeface classification, gradient stops,
-   rotation, and tracking where present.
-   Anything it cannot actually read — clipped by the page edge,
-   hidden under a punch hole, faded out — is flagged *obscured*
-   and left blank, never guessed.
-3. **Cleanup.** Diagram and image crops are cleaned onto a
-   pure-white background: line art becomes black-on-white, grey
-   washes are preserved (level-stretched, not thresholded away),
-   and colour pictures are white-balanced from the paper colour.
-   A crop that cuts through artwork is expanded until its edge is
-   clean. QR codes are cropped untouched (with a white quiet-zone
-   pad when needed) so they stay scannable.
-4. **Rebuild.** A fresh PDF at the corrected page sizes, with
-   native selectable text at the original positions in embedded,
-   subsetted Unicode fonts. The vision model classifies each
-   block's typeface (serif / sans / mono / condensed) and text is
-   set in the matching family (Liberation Serif/Sans/Mono, Noto
-   Sans Condensed, each with bold/italic), with per-script Noto
-   fallback for CJK (Sans and Serif faces), the Indic scripts,
-   Thai/Lao/Khmer/Myanmar, Arabic, Hebrew, Ethiopic, Tibetan,
-   Mongolian and more, plus DejaVu/Noto Symbols/Noto Emoji for
-   symbols and emoji. Arabic is shaped (contextual letter forms,
-   lam-alef ligatures, right-to-left visual order), Indic
-   pre-base vowel signs are reordered, and rotated text, letter
-   tracking, underline and strikethrough are honoured. Vector
-   bars/boxes/rules/table grids/badges are redrawn — gradients
-   (multi-stop, axial or radial) as real PDF shading clipped to
-   the shape, reported corner radii and badge shapes honoured —
-   with clickable link annotations (vision-reported targets
-   plus URLs/e-mails detected in text), and crops embedded
-   compressed (packed 1-bit for bilevel/QR, lossless Flate for
-   small greyscale/colour crops, JPEG for large photos) at
-   their original size and place. No reflow. The source
-   document's metadata (Info + XMP), bookmarks (with destination
-   coordinates), AcroForm fields with values and appearance
-   streams — signature fields recreated as real signable /Sig
-   fields — link and other annotations, embedded files, page
-   labels, and viewer preferences are carried over.
-5. **Verify.** The output is rendered again and compared against
-   the source: ink coverage, selectable-text recall, block
-   overlap, and possible miscrops. Deterministic layout defects
-   are auto-repaired before rebuild (duplicate blocks dropped,
-   text moved off QR codes it grazes, absurd font sizes clamped,
-   miscrops expanded); anything that cannot be repaired safely is
-   flagged, never guessed. The JSON report carries per-page
-   results plus stage timings and CPU/GPU utilization (GPU via
-   NVML loaded directly from the driver library, falling back to
-   `nvidia-smi`, AMD sysfs, or macOS IOAccelerator), and the
-   Convert tab shows that utilization after each conversion.
+1. **Render** each page at 300 dpi, deskew it, rotate sideways pages upright, and crop oversized blank margins.
+2. **Find the layout** with local layout/OCR/table models: text, diagrams, images, rules, boxes, tables, badges, QR codes, and section bars, in reading order. Anything clipped or unreadable is flagged obscured and left blank, never guessed.
+3. **Clean the crops** onto white — line art black-on-white, grey washes kept, colour photos white-balanced. QR codes are cropped untouched so they stay scannable.
+4. **Rebuild** a fresh PDF at the original page sizes: selectable text in matching typeface classes, vector bars/boxes/rules/table grids, gradients, clickable links, and diagram/photo crops back in place. No reflow. Bookmarks, form fields, annotations, embedded files, and document metadata carry over where possible.
+5. **Verify** the output against the source — ink coverage, selectable-text recall, overlaps, miscrops. Safe defects are repaired automatically; anything uncertain is flagged in the report.
 
-Rendering, cleanup and verification run on CPU pools while the
-vision model works through a bounded queue, so the GPU is not
-waiting on PNG encoding and memory stays bounded on long manuals.
+Presets for manuals, receipts, forms, and books tune the cleanup. After a conversion you can compare source and output side by side (or with a slider), flag flaws and re-run a page, undo to a prior version, or export a training bundle. Batch queue runs several PDFs one at a time and resumes after an interruption.
 
-**Presets** (Manual / Receipt / Form / Book, next to Pick PDF)
-tune the vision prompt and cleanup: receipts keep every amount
-and threshold crisper, forms preserve blank field boxes, books
-keep their margins and halftones, manuals auto-crop.
+Everything is local. Your PDFs never leave your machine; the only network traffic is to Ollama on your own computer and a GitHub update check. **Ollama with the vision model is required** — if it is not running or the model is not pulled, conversion stops with a clear error and writes nothing. There is no text-only fallback, because reflowing extracted text would lose the layout this app exists to keep.
 
-**Review and training.** After a conversion the Convert tab shows
-source and output side by side (or a before/after slider), a
-per-block confidence heatmap overlay, and the per-page
-verification report. Click the output to flag a flaw with a
-category and note; **Re-run page with flags** feeds those flags
-back into the vision prompt and splices the rebuilt page in,
-keeping the prior output in `<output>.versions/` so **Undo page**
-can restore it (whole-output versions are also kept before any
-overwrite). **Export training bundle** writes one zip with
-`source.pdf`, `output.pdf`, `flags.json`, `report.json`, and
-`log.txt` — fixed entry names, source/output paths and file
-names redacted from the report and log. **Benchmark…** runs a
-local manifest of pairs (`{"pairs":[{"name","source","output"?}]}`,
-paths relative to the manifest; a pair without `output` is
-converted first) and reports mean ink ratio / grid MAE / text
-size per pair, writing `<manifest>.benchmark.json`.
-
-**Crash resilience.** If Ollama or the GPU faults mid-page
-(HTTP 500, CUDA error, dropped connection), PaperTrail unloads
-the model — clearing its KV cache and VRAM — and retries the
-page with a smaller image and context, stepping down several
-times before giving up. Every completed page is checkpointed
-beside the output (`<output>.papertrail-checkpoint/`), so even a
-failed run resumes where it stopped on the next attempt instead
-of redoing finished pages; the checkpoint is removed after a
-verified conversion. Progress ETA is based on measured per-page
-vision time, not guessed.
-
-**Diagnostics.** A small rotating log (on by default, Settings
-> Diagnostics, Copy log / Open log / Send log) records startup and
-environment, update lifecycle, Ollama checks, per-page pipeline
-timings and layout/coverage measurements, recovery decisions,
-lifecycle/display changes, and errors — counts and metrics
-only, file basenames only, paths redacted, never document text.
-Crashes (UI errors and core panics) additionally write a
-timestamped `PaperTrail-crash-<timestamp>.log` to your real
-Downloads folder (never overwriting), with version/core build
-stamp, error, backtrace/stack, pipeline state, and the recent
-log tail. Send log opens a prefilled GitHub issue in your
-browser with the recent log (redacted, truncated to fit) for
-you to review, edit, and submit — nothing is sent until you
-submit it. The self-test zip includes the diagnostics log tail
-alongside its own log.
-
-**Batch queue.** Drop several PDFs (or Add to batch) and run
-them sequentially — one conversion at a time, since the GPU
-vision queue is the bottleneck. Queue state is persisted after
-each document, so an overnight run that is interrupted resumes
-where it stopped with Run / resume.
-
-Everything is local. Your PDFs never leave your machine; the only
-network traffic is to Ollama on your own computer (and a GitHub
-check for PaperTrail updates, on opening and periodically while
-open — updates then install automatically at a safe moment, see
-What's new above).
-
-**Ollama with the vision model is required.** If Ollama is not
-running, the model is not pulled, or the bundled Pdfium library is
-missing, conversion stops with a clear error and writes nothing.
-There is deliberately no text-only fallback: silently reflowing
-extracted text would lose the layout, the diagrams, and every
-scanned page.
+Diagnostics log is on by default (Settings → Diagnostics): Copy log / Open log / Send log, counts and file basenames only, never document text. Crashes also write a report to Downloads.
 
 ## Self-test (Quick learn / Deep learn)
 
