@@ -348,7 +348,7 @@ void _writeCrashLog(String source, Object error, StackTrace? stack) {
         .split('\n')
         .take(80)
         .join('\n');
-    final content = redactLogPaths('''
+    final content = redactLogPaths('''${diag.healthSummary()}
 PaperTrail crash log (Flutter $source error)
 time: ${DateTime.now().toIso8601String()}
 app_version: $appVersion
@@ -1037,6 +1037,8 @@ class _HomePageState extends State<HomePage>
     }
     diag.flush();
     if (state == AppLifecycleState.resumed) {
+      // A hidden/asleep gap is not a UI freeze.
+      _lastStallTick = DateTime.now();
       // Timers can stall while hidden/asleep: if the last
       // check attempt is old, check now instead of waiting
       // out a hidden interval.
@@ -1087,6 +1089,8 @@ class _HomePageState extends State<HomePage>
     _tabs.addListener(
         () => _onTabChanged(const ['Convert', 'Settings', 'About']));
     coreVersion = RustBridge.tryVersion();
+    diag.healthLineProvider = _healthLine;
+    _startStallWatchdog();
     loadSettings().then((s) async {
       await _initDiagnostics(s);
       diag.log('startup v$appVersion on ${Platform.operatingSystem} '
@@ -1175,6 +1179,7 @@ class _HomePageState extends State<HomePage>
     _updateCheckTimer?.cancel();
     _updateDeferTimer?.cancel();
     _heartbeatTimer?.cancel();
+    _stallTimer?.cancel();
     _unloadModel();
     WidgetsBinding.instance.removeObserver(this);
     _tabs.dispose();
@@ -1869,6 +1874,9 @@ class _HomePageState extends State<HomePage>
           headers: headers,
         )
         .timeout(const Duration(seconds: 15));
+    _lastClockSkewSecs = clockSkewSeconds(
+            resp.headers['date'], DateTime.now().toUtc()) ??
+        _lastClockSkewSecs;
     if (resp.statusCode == 304) return null;
     if (isRateLimitResponse(
       statusCode: resp.statusCode,
@@ -2373,6 +2381,59 @@ class _HomePageState extends State<HomePage>
 
   DateTime? _lastCheckAttemptAt;
   Timer? _heartbeatTimer;
+  Timer? _stallTimer;
+  DateTime? _lastStallTick;
+  final StallWatchdog _stallWatchdog = StallWatchdog();
+  int? _lastClockSkewSecs;
+
+  String _healthLine() => healthLine(
+        app: 'PaperTrail',
+        version: appVersion,
+        build: coreVersion ?? 'unknown',
+        os: '${Platform.operatingSystem} '
+            '${Platform.operatingSystemVersion}',
+        uptimeSecs:
+            DateTime.now().difference(_sessionStart).inSeconds,
+        updateStatus: updateStatus,
+      );
+
+  /// UI freeze watchdog: a 250ms heartbeat on the UI isolate;
+  /// if it fires over 2s late the isolate was blocked (or
+  /// the machine slept). Deduped inside the watchdog.
+  void _startStallWatchdog() {
+    _stallTimer?.cancel();
+    _lastStallTick = DateTime.now();
+    _stallTimer =
+        Timer.periodic(const Duration(milliseconds: 250), (_) {
+      final now = DateTime.now();
+      final last = _lastStallTick;
+      _lastStallTick = now;
+      if (last == null) return;
+      final line = _stallWatchdog.observe(
+          now.difference(last), now);
+      if (line != null) {
+        diag.log(line);
+        diag.flush();
+      }
+    });
+  }
+
+  /// Before an update download/install: free disk on the
+  /// update-cache volume + clock skew vs GitHub's Date
+  /// header (last seen on a check when no header is in
+  /// hand). Warnings only; never blocks the update.
+  void _logUpdatePreflight({String? dateHeader}) {
+    final skew = clockSkewSeconds(
+            dateHeader, DateTime.now().toUtc()) ??
+        _lastClockSkewSecs;
+    if (skew != null) _lastClockSkewSecs = skew;
+    diag.log(updatePreflightLine(
+      freeBytes: RustBridge.freeDiskBytes(updateCacheDir().path),
+      neededBytes: updateNeededBytes(updateAssetSize),
+      skewSecs: skew,
+    ));
+    diag.flush();
+  }
 
   final ActionLogThrottle _actionThrottle = ActionLogThrottle();
   int _lastTabLogged = -1;
@@ -2814,6 +2875,8 @@ class _HomePageState extends State<HomePage>
       final req =
           await client.send(http.Request('GET', Uri.parse(updateAssetUrl)));
       if (req.statusCode != 200) throw StateError('HTTP ${req.statusCode}');
+      // Before the body downloads: free disk + clock skew.
+      _logUpdatePreflight(dateHeader: req.headers['date']);
       final total = req.contentLength ?? updateAssetSize;
       if (updateAssetSize <= 0) {
         throw StateError('release reported no size — download it manually');
@@ -2916,7 +2979,7 @@ class _HomePageState extends State<HomePage>
           return;
         }
       }
-      await _installDownloaded(dest);
+      await _installDownloaded(dest, preflightLogged: true);
     } catch (e) {
       final msg = e is StateError ? e.message : '$e';
       _setUpdateDiag('download/install failed: $msg');
@@ -2974,7 +3037,11 @@ class _HomePageState extends State<HomePage>
   /// Hand a verified download to the platform installer,
   /// recording the pending update first (see
   /// _reconcilePendingUpdate).
-  Future<void> _installDownloaded(File dest) async {
+  Future<void> _installDownloaded(File dest,
+      {bool preflightLogged = false}) async {
+    // Staged installs had no download to preflight; the
+    // just-downloaded path already logged it.
+    if (!preflightLogged) _logUpdatePreflight();
     await _recordPendingUpdate();
     if (Platform.isMacOS) {
       await _installMacUpdate(dest);
@@ -3304,6 +3371,7 @@ class _HomePageState extends State<HomePage>
         version: appVersion,
         os: Platform.operatingSystem,
         logText: redactLogPaths(diag.readAll()),
+        health: _healthLine(),
       );
       await _openUrl(url);
       diag.log('send log: opened prefilled GitHub issue');

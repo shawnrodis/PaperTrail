@@ -1203,6 +1203,30 @@ pub extern "C" fn pt_downloads_dir() -> *mut c_char {
     to_c_string(out.to_string())
 }
 
+/// Free bytes on the volume holding `path` (update
+/// preflight). {"ok":true,"free_bytes":n} or {"ok":false,...}.
+/// The folder is created first so a fresh update cache
+/// still resolves to its volume.
+#[no_mangle]
+pub extern "C" fn pt_free_disk_bytes(path: *const c_char) -> *mut c_char {
+    let out = match cstr_to_string(path) {
+        Some(p) => {
+            let dir = PathBuf::from(&p);
+            let _ = std::fs::create_dir_all(&dir);
+            match std::panic::catch_unwind(|| fs2::available_space(&dir)) {
+                Ok(Ok(free)) => serde_json::json!(
+                    {"ok": true, "free_bytes": free}),
+                Ok(Err(e)) => serde_json::json!(
+                    {"ok": false, "error": e.to_string()}),
+                Err(_) => serde_json::json!({"ok": false,
+                    "error": "internal panic in pt_free_disk_bytes"}),
+            }
+        }
+        None => serde_json::json!({"ok": false, "error": "empty path"}),
+    };
+    to_c_string(out.to_string())
+}
+
 /// Open a URL via ShellExecuteW (Windows). {"ok":bool,...}
 #[no_mangle]
 pub extern "C" fn pt_open_url(url: *const c_char) -> *mut c_char {

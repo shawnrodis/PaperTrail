@@ -164,6 +164,76 @@ void main() {
     });
   });
 
+  group('health, preflight, stall watchdog', () {
+    test('healthLine is one line with every field', () {
+      final h = healthLine(
+        app: 'PaperTrail',
+        version: '0.3.0',
+        build: 'abc123',
+        os: 'windows 10.0.26100',
+        uptimeSecs: 95,
+        updateStatus: "You're up to date.",
+      );
+      expect(h, startsWith(
+          'health: app=PaperTrail version=v0.3.0 build=abc123'));
+      expect(h, contains('uptime=95s'));
+      expect(h, endsWith("update=You're up to date."));
+      expect(h, isNot(contains('\n')));
+    });
+
+    test('copyText starts with the health line', () async {
+      final dir = await Directory.systemTemp.createTemp('pt-health-');
+      addTearDown(() => dir.delete(recursive: true));
+      final log = DiagnosticsLog()
+        ..init(File('${dir.path}/diag.log'), loggingEnabled: true)
+        ..healthLineProvider = () => 'health: app=PaperTrail test';
+      log.log('hello');
+      final text = log.copyText();
+      expect(text.split('\n').first, 'health: app=PaperTrail test');
+      expect(text, contains('hello'));
+    });
+
+    test('clock skew and preflight warnings', () {
+      final now = DateTime.utc(2026, 12, 30, 16, 49, 15);
+      expect(
+          clockSkewSeconds('Wed, 30 Dec 2026 16:49:15 GMT', now), 0);
+      expect(
+          clockSkewSeconds('Wed, 30 Dec 2026 16:34:15 GMT', now),
+          900);
+      expect(clockSkewSeconds('nope', now), isNull);
+      final ok = updatePreflightLine(
+          freeBytes: 10000000000,
+          neededBytes: updateNeededBytes(81000000),
+          skewSecs: 42);
+      expect(ok, contains('disk=ok'));
+      expect(ok, contains('clock_skew_s=+42 clock=ok'));
+      final bad = updatePreflightLine(
+          freeBytes: 1000,
+          neededBytes: updateNeededBytes(81000000),
+          skewSecs: -900);
+      expect(bad, contains('WARNING: insufficient free disk'));
+      expect(bad, contains('WARNING: clock skew'));
+    });
+
+    test('stall watchdog logs once, dedupes for a minute', () {
+      final w = StallWatchdog();
+      final t0 = DateTime(2026, 12, 30, 12);
+      expect(w.observe(const Duration(seconds: 1), t0), isNull);
+      expect(
+          w.observe(const Duration(seconds: 3),
+              t0.add(const Duration(seconds: 3))),
+          contains('ui stall'));
+      expect(
+          w.observe(const Duration(seconds: 4),
+              t0.add(const Duration(seconds: 7))),
+          isNull);
+      expect(
+          w.observe(const Duration(seconds: 3),
+              t0.add(const Duration(seconds: 70))),
+          contains('1 more stall(s)'));
+    });
+  });
+
   group('instrumentation helpers', () {
     test('shortFingerprint trims the digest', () {
       expect(

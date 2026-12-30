@@ -221,6 +221,26 @@ class DiagnosticsLog {
   /// timestamped PaperTrail-diagnostic-*.log copy there for
   /// upload (deduped per reason per session, newest 10 kept).
   Directory? downloadsDir;
+
+  /// Supplies the one-line health summary for copied/shared
+  /// logs (set by the UI, which owns version/uptime/update
+  /// status). Null in tests: a generic line is used.
+  String Function()? healthLineProvider;
+
+  String healthSummary() {
+    try {
+      final line = healthLineProvider?.call().trim() ?? '';
+      if (line.isNotEmpty) return line;
+    } catch (_) {}
+    return healthLine(
+      app: 'PaperTrail',
+      version: 'unknown',
+      build: 'unknown',
+      os: Platform.operatingSystem,
+      uptimeSecs: 0,
+      updateStatus: '',
+    );
+  }
   final Set<String> _downloadsDiagSeen = {};
   final List<String> _buffer = [];
   int _bufferedBytes = 0;
@@ -381,8 +401,10 @@ class DiagnosticsLog {
       final file =
           File('${dir.path}${Platform.pathSeparator}$name');
       file.writeAsStringSync(
+          '${healthSummary()}\n'
           'PaperTrail diagnostic ($reason)\n'
-          'trigger: ${redactLogPaths(trigger)}\n\n${copyText()}\n',
+          'trigger: ${redactLogPaths(trigger)}\n\n'
+          '${copyText(includeHealth: false)}\n',
           flush: true);
       pruneCrashLogs(dir, 'PaperTrail-diagnostic-', keep: 10);
       return name;
@@ -398,18 +420,35 @@ class DiagnosticsLog {
   /// copied-at header. Copying the whole log put the newest
   /// lines at the tail, where paste targets truncate — every
   /// paste showed the oldest head (same bug Companion had).
-  String copyText() {
+  String copyText({bool includeHealth = true}) {
+    final health = includeHealth ? healthSummary() : '';
     final all = readAll();
-    if (all.isEmpty) return '';
+    if (all.isEmpty) {
+      return '${health.isEmpty ? '' : '$health\n'}'
+          'PaperTrail diagnostics (copied '
+          '${DateTime.now().toIso8601String()}, newest 0 of 0 '
+          'lines)\n(log was empty — diagnostics logging may '
+          'be off)';
+    }
     final lines = all.split('\n');
+    // Reserve room for the health line + header inside the
+    // 24k budget (widest counts), so the paste cap holds.
+    final reserve = health.length +
+        'PaperTrail diagnostics (copied '
+                '${DateTime.now().toIso8601String()}, newest '
+                '${lines.length} of ${lines.length} lines)'
+            .length +
+        2;
+    final budget = 24000 - reserve;
     var start = lines.length;
     var chars = 0;
-    while (start > 0 && chars + lines[start - 1].length + 1 <= 24000) {
+    while (start > 0 && chars + lines[start - 1].length + 1 <= budget) {
       start--;
       chars += lines[start].length + 1;
     }
     final kept = lines.length - start;
-    return 'PaperTrail diagnostics (copied '
+    return '${health.isEmpty ? '' : '$health\n'}'
+        'PaperTrail diagnostics (copied '
         '${DateTime.now().toIso8601String()}, newest $kept of '
         '${lines.length} lines)\n${lines.sublist(start).join('\n')}';
   }
@@ -549,6 +588,112 @@ String errorCodeOf(Object e) {
   return type;
 }
 
+
+// ---- Health summary / update preflight / stall watchdog ----
+
+/// One-line health summary: first line of every copied or
+/// shared log (Copy log, Send log, Downloads diagnostic,
+/// crash log), so a paste that loses its tail still
+/// identifies the app, build, OS, uptime, and updater state.
+/// Pure.
+String healthLine({
+  required String app,
+  required String version,
+  required String build,
+  required String os,
+  required int uptimeSecs,
+  required String updateStatus,
+}) {
+  final cleanApp = app.replaceAll(RegExp(r'\s+'), '');
+  var update = updateStatus.trim().replaceAll(RegExp(r'\s+'), ' ');
+  if (update.isEmpty) update = 'not checked';
+  if (update.length > 140) update = update.substring(0, 140);
+  final cleanOs = os.replaceAll(RegExp(r'\s+'), ' ').trim();
+  return 'health: app=$cleanApp version=v$version build=$build '
+      'os=$cleanOs uptime=${uptimeSecs}s update=$update';
+}
+
+/// Clock skew in seconds (local minus GitHub) from an HTTP
+/// Date header, or null when unparseable. Logging only: a
+/// skewed clock never blocks an update. Pure given [nowUtc].
+int? clockSkewSeconds(String? dateHeader, DateTime nowUtc) {
+  if (dateHeader == null || dateHeader.trim().isEmpty) return null;
+  try {
+    final server = HttpDate.parse(dateHeader.trim());
+    return nowUtc.difference(server).inSeconds;
+  } catch (_) {
+    return null;
+  }
+}
+
+/// Bytes an update wants free before it starts: the download
+/// plus the installed copy, with headroom. Pure.
+int updateNeededBytes(int assetSize) {
+  final doubled = assetSize * 2;
+  final padded = assetSize + 64 * 1024 * 1024;
+  return doubled > padded ? doubled : padded;
+}
+
+/// Preflight log line (pure): free disk on the update volume
+/// and clock skew vs GitHub, warning on either problem.
+/// Warnings only — nothing here blocks the update.
+String updatePreflightLine({
+  required int? freeBytes,
+  required int neededBytes,
+  required int? skewSecs,
+}) {
+  final String disk;
+  if (freeBytes == null) {
+    disk = 'free_disk_bytes=unknown needed_bytes=$neededBytes '
+        'disk=unknown';
+  } else if (freeBytes >= neededBytes) {
+    disk = 'free_disk_bytes=$freeBytes '
+        'needed_bytes=$neededBytes disk=ok';
+  } else {
+    disk = 'free_disk_bytes=$freeBytes '
+        'needed_bytes=$neededBytes WARNING: insufficient free '
+        'disk space for update';
+  }
+  final String clock;
+  if (skewSecs == null) {
+    clock = 'clock_skew_s=unknown clock=unknown';
+  } else if (skewSecs.abs() > 300) {
+    clock = 'clock_skew_s=${skewSecs >= 0 ? '+' : ''}$skewSecs '
+        'WARNING: clock skew vs GitHub exceeds 5min '
+        '(logging only, update continues)';
+  } else {
+    clock = 'clock_skew_s=${skewSecs >= 0 ? '+' : ''}$skewSecs '
+        'clock=ok';
+  }
+  return 'update preflight: $disk $clock';
+}
+
+/// UI freeze watchdog: a heartbeat gap over 2s logs once;
+/// further stalls inside 60s are counted, not repeated, and
+/// the count rides the next logged stall. Pure decision —
+/// the caller owns the timer and the logging.
+class StallWatchdog {
+  DateTime? _lastLoggedAt;
+  int _suppressed = 0;
+
+  String? observe(Duration gap, DateTime now) {
+    if (gap <= const Duration(seconds: 2)) return null;
+    final last = _lastLoggedAt;
+    if (last != null &&
+        now.difference(last) < const Duration(seconds: 60)) {
+      _suppressed++;
+      return null;
+    }
+    _lastLoggedAt = now;
+    final suppressed = _suppressed;
+    _suppressed = 0;
+    final secs = (gap.inMilliseconds / 1000).toStringAsFixed(1);
+    return 'WARNING: ui stall: heartbeat gap ${secs}s (>2s'
+        '${suppressed > 0 ? '; $suppressed more stall(s) in the last minute suppressed' : ''}'
+        '; sleep/wake or a frozen UI)';
+  }
+}
+
 // ---- Send log (prefilled GitHub issue) ----
 //
 // "Send log" opens this app's own GitHub repo issue form in
@@ -610,6 +755,7 @@ String buildSendLogIssueUrl({
   required String version,
   required String os,
   required String logText,
+  String health = '',
 }) {
   final redacted = redactForIssue(logText);
   final lines = redacted.split('\n');
@@ -624,7 +770,8 @@ String buildSendLogIssueUrl({
       : '';
   final title = 'Bug report ($appName v$version)';
   while (true) {
-    final body = 'Describe what happened:\n\n\n---\n'
+    final body = '${health.isEmpty ? '' : '$health\n'}'
+        'Describe what happened:\n\n\n---\n'
         'App: $appName v$version ($os)\n'
         'Diagnostics log$note, redacted and truncated to fit '
         'this form. Please review it before submitting and '

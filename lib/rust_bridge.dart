@@ -181,6 +181,28 @@ class RustBridge {
     return null;
   }
 
+  /// Free bytes on the volume holding [path], via the core
+  /// (update preflight). Null when unavailable.
+  static int? freeDiskBytes(String path) {
+    try {
+      final lib = _open();
+      final fn = lib.lookupFunction<
+          ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>),
+          ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>)>(
+          'pt_free_disk_bytes');
+      final ptr = path.toNativeUtf8();
+      try {
+        final result = _decode(_readAndFree(lib, fn(ptr)));
+        if (result['ok'] == true) {
+          return (result['free_bytes'] as num?)?.toInt();
+        }
+      } finally {
+        calloc.free(ptr);
+      }
+    } catch (_) {}
+    return null;
+  }
+
   /// Open a URL via ShellExecuteW in the core (Windows):
   /// no rundll32/cmd child. True when the shell accepted it.
   static bool openUrl(String url) {
