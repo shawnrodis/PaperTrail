@@ -37,9 +37,15 @@ OutFile "PaperTrail-Setup-v${APP_VERSION}.exe"
 InstallDir "$LOCALAPPDATA\PaperTrail"
 RequestExecutionLevel user
 ShowInstDetails show
-; Solid LZMA: one compressed stream for the whole payload
-; (fonts + pdfium compress far better than default zlib).
-SetCompressor /SOLID lzma
+; Non-solid LZMA: each file compressed separately. Solid
+; was ~1.3 MB smaller overall, but one changed file
+; recompressed the whole stream, so a bsdiff delta between
+; releases was bigger than the full installer (measured
+; 81.9 MB delta vs 81.5 MB full, 2026-12-31). Non-solid
+; keeps unchanged files (fonts, pdfium, onnxruntime,
+; flutter_windows.dll) byte-identical between builds, so
+; the delta update is ~7 MB instead of ~82 MB.
+SetCompressor lzma
 
 !include "MUI2.nsh"
 !include "LogicLib.nsh"

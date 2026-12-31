@@ -124,9 +124,17 @@ def merge_manifest(existing, version, platform_entry):
             "version": version, "assets": assets}
 
 
-def download_asset(repo, tag, name, dest_dir):
-    run(["gh", "release", "download", tag, "--repo", repo,
-         "-p", name, "-D", dest_dir, "--clobber"])
+def download_asset(repo, tag, name, dest_dir, optional=False):
+    try:
+        run(["gh", "release", "download", tag, "--repo", repo,
+             "-p", name, "-D", dest_dir, "--clobber"])
+    except subprocess.CalledProcessError:
+        # gh exits nonzero when the pattern matches nothing;
+        # for the manifest that just means "not published yet".
+        if optional:
+            log(f"no {name} on {tag} yet")
+            return None
+        raise
     path = os.path.join(dest_dir, name)
     return path if os.path.isfile(path) else None
 
@@ -224,7 +232,8 @@ def main():
         # published a manifest for this version.
         existing = None
         manifest_path = download_asset(args.repo, args.tag,
-                                       MANIFEST_NAME, tmp)
+                                       MANIFEST_NAME, tmp,
+                                       optional=True)
         if manifest_path:
             try:
                 with open(manifest_path) as f:
