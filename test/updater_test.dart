@@ -345,4 +345,165 @@ void main() {
           'Installing…');
     });
   });
+
+  group('delta manifest selection', () {
+    final fullSha = 'a' * 64;
+    final baseSha = 'b' * 64;
+    final deltaSha = 'c' * 64;
+    Map<String, dynamic> manifest({
+      Object? schema = 1,
+      String app = 'papertrail',
+      String version = '0.3.0',
+      String platform = 'windows',
+      String assetName = 'PaperTrail-Setup-v0.3.0.exe',
+      String manifestFullSha = '',
+      int manifestFullSize = 81508906,
+      List<dynamic>? deltas,
+    }) =>
+        {
+          'schema': schema,
+          'app': app,
+          'version': version,
+          'assets': [
+            {
+              'platform': platform,
+              'asset_name': assetName,
+              'full_sha256':
+                  manifestFullSha.isEmpty ? fullSha : manifestFullSha,
+              'full_size': manifestFullSize,
+              'deltas': deltas ??
+                  [
+                    {
+                      'from_sha256': baseSha,
+                      'from_size': 80000000,
+                      'delta_asset':
+                          'PaperTrail-Setup-v0.3.0.exe.delta',
+                      'delta_sha256': deltaSha,
+                      'delta_size': 5000000,
+                      'algorithm': 'bsdiff',
+                    }
+                  ],
+            }
+          ],
+        };
+    ({DeltaEntry? entry, String reason}) select(
+      Object? m, {
+      String platform = 'windows',
+      String version = '0.3.0',
+      String assetName = 'PaperTrail-Setup-v0.3.0.exe',
+      String full = '',
+      int fullSize = 81508906,
+      String base = '',
+      int baseSize = 80000000,
+    }) =>
+        selectDelta(
+          manifest: m,
+          platform: platform,
+          version: version,
+          assetName: assetName,
+          fullSha256: full.isEmpty ? fullSha : full,
+          fullSize: fullSize,
+          baseSha256: base.isEmpty ? baseSha : base,
+          baseSize: baseSize,
+        );
+
+    test('exact base match selects the delta', () {
+      final r = select(manifest());
+      expect(r.reason, 'delta-selected');
+      expect(r.entry?.deltaAsset, 'PaperTrail-Setup-v0.3.0.exe.delta');
+      expect(r.entry?.deltaSize, 5000000);
+      expect(r.entry?.deltaSha256, deltaSha);
+    });
+
+    test('every mismatch falls back with its own reason', () {
+      expect(select(null).reason, 'manifest-not-json');
+      expect(select(manifest(schema: 2)).reason, 'manifest-schema');
+      expect(select(manifest(app: 'other')).reason, 'manifest-app');
+      expect(select(manifest(version: '0.2.0')).reason,
+          'manifest-version');
+      expect(select(manifest(), platform: 'macos').reason,
+          'manifest-asset-missing');
+      expect(
+          select(manifest(manifestFullSha: 'd' * 64)).reason,
+          'manifest-full-hash-mismatch');
+      expect(select(manifest(manifestFullSize: 1)).reason,
+          'manifest-full-size-mismatch');
+      expect(select(manifest(deltas: [])).reason,
+          'no-delta-published');
+      // Cached base is a different build than the delta's.
+      expect(select(manifest(), base: 'e' * 64).reason,
+          'no-delta-for-base');
+      expect(select(manifest(), baseSize: 123).reason,
+          'no-delta-for-base');
+      // No cached base / no GitHub digest: never delta.
+      expect(select(manifest(), base: 'nope').reason,
+          'no-cached-base');
+      expect(select(manifest(), full: 'nope').reason,
+          'full-hash-unknown');
+    });
+
+    test('malformed claimed delta falls back, never installs', () {
+      Map<String, dynamic> withDelta(Map<String, dynamic> patch) {
+        final d = {
+          'from_sha256': baseSha,
+          'from_size': 80000000,
+          'delta_asset': 'PaperTrail-Setup-v0.3.0.exe.delta',
+          'delta_sha256': deltaSha,
+          'delta_size': 5000000,
+          'algorithm': 'bsdiff',
+          ...patch,
+        };
+        return manifest(deltas: [d]);
+      }
+
+      expect(select(withDelta({'algorithm': 'zstd'})).reason,
+          'delta-algorithm');
+      expect(select(withDelta({'delta_asset': '../evil.delta'})).reason,
+          'delta-asset-name');
+      expect(select(withDelta({'delta_asset': 'a/b.delta'})).reason,
+          'delta-asset-name');
+      expect(select(withDelta({'delta_sha256': 'xyz'})).reason,
+          'delta-hash');
+      expect(select(withDelta({'delta_size': 0})).reason, 'delta-size');
+      expect(select(withDelta({'delta_size': 81508906})).reason,
+          'delta-not-smaller');
+      expect(select(withDelta({'delta_size': 90000000})).reason,
+          'delta-not-smaller');
+    });
+
+    test('base metadata round-trips and validates', () {
+      final meta = deltaBaseMeta(
+          assetName: 'PaperTrail-Setup-v0.3.0.exe',
+          sha256: baseSha,
+          size: 80000000,
+          version: '0.3.0');
+      expect(parseDeltaBaseMeta(meta)?.sha256, baseSha);
+      expect(parseDeltaBaseMeta(meta)?.size, 80000000);
+      expect(parseDeltaBaseMeta(null), isNull);
+      expect(parseDeltaBaseMeta({'sha256': 'x', 'size': 1}), isNull);
+      expect(
+          parseDeltaBaseMeta({'sha256': baseSha, 'size': 0}), isNull);
+    });
+
+    test('update-loop detection needs repeated same fingerprint', () {
+      expect(
+          updateLoopSuspected(
+              fingerprint: 'fp', failedFingerprint: 'fp', failedCount: 1),
+          isFalse);
+      expect(
+          updateLoopSuspected(
+              fingerprint: 'fp', failedFingerprint: 'fp', failedCount: 2),
+          isTrue);
+      expect(
+          updateLoopSuspected(
+              fingerprint: 'other',
+              failedFingerprint: 'fp',
+              failedCount: 5),
+          isFalse);
+      expect(
+          updateLoopSuspected(
+              fingerprint: '', failedFingerprint: '', failedCount: 5),
+          isFalse);
+    });
+  });
 }

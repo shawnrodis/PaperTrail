@@ -528,3 +528,186 @@ bool progressShouldReport(double oldFraction, double newFraction) {
   if (newFraction >= 1.0) return oldFraction < 1.0;
   return (oldFraction * 100).floor() != (newFraction * 100).floor();
 }
+
+// -------------------------------------------------- delta updates
+//
+// Each release may carry delta-manifest.json (schema 1):
+//   {"schema":1,"app":"papertrail","version":"<ver>",
+//    "assets":[{"platform":"windows|macos",
+//               "asset_name":"<full asset>",
+//               "full_sha256":"<hex>","full_size":<bytes>,
+//               "deltas":[{"from_sha256":"<hex>",
+//                          "from_size":<bytes>,
+//                          "delta_asset":"<filename>",
+//                          "delta_sha256":"<hex>",
+//                          "delta_size":<bytes>,
+//                          "algorithm":"bsdiff"}]}]}
+// The app keeps its last verified installer/DMG in the
+// update cache as the delta base. When the cached base's
+// SHA-256 matches a delta's from_sha256, it downloads only
+// the patch, verifies the patch hash, reconstructs the full
+// asset with bsdiff (Rust core), and verifies the
+// reconstruction's SHA-256 against full_sha256 (cross-checked
+// against the digest GitHub reports for the full asset).
+// Any mismatch, missing piece, or non-smaller delta falls
+// back to the full download — never a partial install. All
+// selection/validation here is pure and unit-tested; the
+// download/apply/verify plumbing lives in main.dart.
+
+/// The manifest asset name on every release that has one.
+const String deltaManifestAssetName = 'delta-manifest.json';
+
+/// Hard cap on the manifest download: it is a few hundred
+/// bytes; anything bigger is not our manifest.
+const int deltaManifestMaxBytes = 256 * 1024;
+
+/// One usable delta from the manifest.
+class DeltaEntry {
+  final String fromSha256;
+  final int fromSize;
+  final String deltaAsset;
+  final String deltaSha256;
+  final int deltaSize;
+  const DeltaEntry({
+    required this.fromSha256,
+    required this.fromSize,
+    required this.deltaAsset,
+    required this.deltaSha256,
+    required this.deltaSize,
+  });
+}
+
+bool _isSha256Hex(Object? v) =>
+    v is String && RegExp(r'^[0-9a-f]{64}$').hasMatch(v);
+
+/// A delta asset name must be a plain filename (no path
+/// separators, no traversal): it is joined onto the update
+/// cache dir and matched against the release asset list.
+bool isSafeDeltaAssetName(String name) =>
+    name.isNotEmpty &&
+    name.length <= 128 &&
+    !name.contains('/') &&
+    !name.contains('\\') &&
+    !name.contains('..') &&
+    RegExp(r'^[A-Za-z0-9._-]+$').hasMatch(name);
+
+/// Pick the delta for this platform/asset/base out of a
+/// decoded manifest, validating everything the install will
+/// rely on. Returns the entry, or a short fallback reason
+/// slug for the log/status (`entry` null). [fullSha256] is
+/// the hex GitHub reported for the full asset ('' when
+/// unknown — then the manifest alone cannot be trusted and
+/// the reason is `full-hash-unknown`, because the existing
+/// full path already fails closed without a digest).
+({DeltaEntry? entry, String reason}) selectDelta({
+  required Object? manifest,
+  required String platform, // 'windows' | 'macos'
+  required String version, // release version, no leading v
+  required String assetName,
+  required String fullSha256,
+  required int fullSize,
+  required String baseSha256,
+  required int baseSize,
+}) {
+  ({DeltaEntry? entry, String reason}) no(String r) =>
+      (entry: null, reason: r);
+  if (manifest is! Map<String, dynamic>) return no('manifest-not-json');
+  if (manifest['schema'] != 1) return no('manifest-schema');
+  if (manifest['app'] != 'papertrail') return no('manifest-app');
+  if (manifest['version'] != version) return no('manifest-version');
+  if (!_isSha256Hex(fullSha256)) return no('full-hash-unknown');
+  if (!_isSha256Hex(baseSha256) || baseSize <= 0) {
+    return no('no-cached-base');
+  }
+  final assets = manifest['assets'];
+  if (assets is! List) return no('manifest-assets');
+  Map<String, dynamic>? asset;
+  for (final a in assets) {
+    if (a is Map<String, dynamic> &&
+        a['platform'] == platform &&
+        a['asset_name'] == assetName) {
+      asset = a;
+      break;
+    }
+  }
+  if (asset == null) return no('manifest-asset-missing');
+  if (asset['full_sha256'] != fullSha256) {
+    return no('manifest-full-hash-mismatch');
+  }
+  if (asset['full_size'] != fullSize) {
+    return no('manifest-full-size-mismatch');
+  }
+  final deltas = asset['deltas'];
+  if (deltas is! List || deltas.isEmpty) return no('no-delta-published');
+  for (final d in deltas) {
+    if (d is! Map<String, dynamic>) continue;
+    if (d['from_sha256'] != baseSha256 || d['from_size'] != baseSize) {
+      continue;
+    }
+    // This delta claims our exact base: validate it fully.
+    // A malformed claim falls back instead of trying the
+    // next entry, so a broken manifest is visible in the log
+    // as its own reason, not as "no delta".
+    if (d['algorithm'] != 'bsdiff') return no('delta-algorithm');
+    final name = d['delta_asset'];
+    if (name is! String || !isSafeDeltaAssetName(name)) {
+      return no('delta-asset-name');
+    }
+    if (!_isSha256Hex(d['delta_sha256'])) return no('delta-hash');
+    final size = d['delta_size'];
+    if (size is! int || size <= 0) return no('delta-size');
+    if (size >= fullSize) return no('delta-not-smaller');
+    return (
+      entry: DeltaEntry(
+        fromSha256: baseSha256,
+        fromSize: baseSize,
+        deltaAsset: name,
+        deltaSha256: d['delta_sha256'] as String,
+        deltaSize: size,
+      ),
+      reason: 'delta-selected',
+    );
+  }
+  return no('no-delta-for-base');
+}
+
+/// Cached delta-base metadata (sidecar JSON next to the
+/// retained installer/DMG bytes). Pure encode/validate; the
+/// bytes themselves are re-hashed before every delta use, so
+/// stale metadata can only cause a full fallback.
+Map<String, dynamic> deltaBaseMeta({
+  required String assetName,
+  required String sha256,
+  required int size,
+  required String version,
+}) =>
+    {
+      'asset_name': assetName,
+      'sha256': sha256,
+      'size': size,
+      'version': version,
+    };
+
+/// Validated (sha256, size) from decoded base metadata, or
+/// null when it is missing/malformed.
+({String sha256, int size})? parseDeltaBaseMeta(Object? meta) {
+  if (meta is! Map<String, dynamic>) return null;
+  final sha = meta['sha256'];
+  final size = meta['size'];
+  if (!_isSha256Hex(sha) || size is! int || size <= 0) return null;
+  return (sha256: sha as String, size: size);
+}
+
+/// Update-loop detection for the log: the same fingerprint
+/// failing to land repeatedly is the loop signature (the
+/// Dec 28 identical-build reinstall loop). One failure is a
+/// failure; two or more of the same fingerprint is a loop
+/// suspect worth a Downloads diagnostic. Pure.
+bool updateLoopSuspected({
+  required String fingerprint,
+  required String failedFingerprint,
+  required int failedCount,
+}) =>
+    fingerprint.isNotEmpty &&
+    fingerprint == failedFingerprint &&
+    failedCount >= 2;

@@ -12,11 +12,25 @@
 # on Apple Silicon); the Rust dylib is universal via lipo.
 # Revisit before macos-15-intel retires (Fall 2027).
 #
-# Trigger: manual dispatch only. Dispatch with the release tag
-# that should receive the DMG (the release must already exist;
-# this workflow only uploads the DMG to it, never creates one).
-# Builds from master, so Mac-only fixes land in the DMG even
-# when the tag predates them.
+# Trigger: manual dispatch to publish, plus a monthly cold
+# build. Dispatch with the release tag that should receive
+# the DMG (e.g. -f release_tag=v0.3.0; the release must
+# already exist; this workflow only uploads to it, never
+# creates one), together with a bsdiff delta from the
+# previous DMG and delta-manifest.json
+# (scripts/delta_producer.py). Builds from master, so
+# Mac-only fixes land in the DMG even when the tag predates
+# them. Run the Windows and Mac publish dispatches
+# sequentially, never in parallel: each merges its platform
+# entry into the shared manifest.
+#
+# CI cache: exact keys only (OS/arch/Xcode/toolchain/targets
+# + lockfile hash), no restore-keys — a partial restore must
+# never feed compiled artifacts into a release. Cache
+# hit/miss, key and elapsed time are logged; post-build
+# version/hash verification fails closed. The monthly
+# scheduled run is a cold build (cache bypassed, nothing
+# published). GitHub's default cache budget is 10 GB/repo.
 
 name: Build macOS
 
@@ -24,12 +38,24 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Existing release tag to attach the DMG to (e.g. v0.2.0)"
-        required: true
+        description: "Existing release tag to publish the DMG to (e.g. v0.3.0); empty = build only"
+        required: false
         type: string
+        default: ""
+      cold:
+        description: "Cold build: bypass every CI cache"
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    # Monthly cold build (cache bypassed, nothing published).
+    - cron: "0 7 1 * *"
 
 permissions:
-  contents: write # gh release upload
+  contents: write # gh release upload when publishing
+
+env:
+  PUB_CACHE: ${{ github.workspace }}/.pub-cache
 
 jobs:
   build-macos:
@@ -42,6 +68,67 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          # No built-in cache: it restores by prefix. The
+          # exact-key caches below are the only ones used.
+          cache: false
+      - name: Toolchain versions (cache keys + log)
+        id: versions
+        run: |
+          rust=$(rustc --version | tr -c 'A-Za-z0-9._-' '-')
+          flutter=$(flutter --version | head -1 | tr -c 'A-Za-z0-9._-' '-')
+          xcode=$(xcodebuild -version | head -1 | tr -c 'A-Za-z0-9._-' '-')
+          arch=$(uname -m)
+          echo "cache-key parts: os=macos arch=$arch xcode=$xcode rust=$rust flutter=$flutter targets=aarch64-apple-darwin+x86_64-apple-darwin"
+          {
+            echo "rust=$rust"
+            echo "flutter=$flutter"
+            echo "xcode=$xcode"
+            echo "arch=$arch"
+            echo "start_epoch=$(date +%s)"
+          } >> "$GITHUB_OUTPUT"
+      - name: Cache Rust (exact key, no restore-keys)
+        id: cache-cargo
+        if: github.event_name != 'schedule' && inputs.cold != true
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: papertrail-macos-${{ steps.versions.outputs.arch }}-xcode-${{ steps.versions.outputs.xcode }}-rust-${{ steps.versions.outputs.rust }}-targets-aarch64+x86_64-apple-darwin-release-lock-${{ hashFiles('rust/Cargo.lock') }}
+      - name: Cache pub packages (exact key, no restore-keys)
+        id: cache-pub
+        if: github.event_name != 'schedule' && inputs.cold != true
+        uses: actions/cache@v4
+        with:
+          path: .pub-cache
+          key: papertrail-macos-${{ steps.versions.outputs.arch }}-xcode-${{ steps.versions.outputs.xcode }}-flutter-${{ steps.versions.outputs.flutter }}-pubspec-${{ hashFiles('pubspec.yaml') }}
+      - name: Cache font pack (exact key, hashes re-verified)
+        id: cache-fonts
+        if: github.event_name != 'schedule' && inputs.cold != true
+        uses: actions/cache@v4
+        with:
+          path: assets/fonts
+          key: papertrail-fonts-${{ hashFiles('scripts/fetch-fonts.sh', 'assets/fonts/*') }}
+      - name: Cache pinned Pdfium + ONNX archives (exact key)
+        id: cache-pinned
+        if: github.event_name != 'schedule' && inputs.cold != true
+        uses: actions/cache@v4
+        with:
+          path: |
+            pdfium-mac-univ.tgz
+            onnxruntime-osx-arm64.tgz
+          key: papertrail-macos-pdfium-7512d05e5efdb977f00148b9325ebd788ec936a84751cb945c7135c6a2525383-onnx-0af4fa503e8ea285245b47ee42d0a7461b8156a81270857da0c1d4ecf858abde
+      - name: Log cache hit/miss, keys, restore duration
+        run: |
+          cold=false
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ inputs.cold }}" = "true" ]; then cold=true; fi
+          elapsed=$(( $(date +%s) - ${{ steps.versions.outputs.start_epoch }} ))
+          echo "ci-cache cold=$cold restore_elapsed_s=$elapsed"
+          echo "ci-cache cargo hit=${{ steps.cache-cargo.outputs.cache-hit }} key=${{ steps.cache-cargo.outputs.cache-primary-key }}"
+          echo "ci-cache pub hit=${{ steps.cache-pub.outputs.cache-hit }} key=${{ steps.cache-pub.outputs.cache-primary-key }}"
+          echo "ci-cache fonts hit=${{ steps.cache-fonts.outputs.cache-hit }} key=${{ steps.cache-fonts.outputs.cache-primary-key }}"
+          echo "ci-cache pinned hit=${{ steps.cache-pinned.outputs.cache-hit }} key=${{ steps.cache-pinned.outputs.cache-primary-key }}"
       # Font pack: see windows.yml. Shipped in
       # Contents/Frameworks/fonts, where the core looks.
       - name: Fetch bundled font pack and test Rust core
@@ -77,8 +164,12 @@ jobs:
       # build both load it.
       - name: Download bundled Pdfium (chromium/8179, mac-univ)
         run: |
-          curl -fsSL -o pdfium-mac-univ.tgz \
-            'https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F8179/pdfium-mac-univ.tgz'
+          if [ ! -f pdfium-mac-univ.tgz ]; then
+            curl -fsSL -o pdfium-mac-univ.tgz \
+              'https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F8179/pdfium-mac-univ.tgz'
+          else
+            echo "pdfium archive from CI cache; hash verified next"
+          fi
           echo '7512d05e5efdb977f00148b9325ebd788ec936a84751cb945c7135c6a2525383  pdfium-mac-univ.tgz' | shasum -a 256 -c -
           mkdir -p pdfium
           tar -xzf pdfium-mac-univ.tgz -C pdfium
@@ -92,9 +183,16 @@ jobs:
       - name: Build staged helper and fetch ONNX Runtime (arm64)
         run: |
           cargo build --release --manifest-path rust/Cargo.toml --target aarch64-apple-darwin --bin papertrail-staged-helper
+          # Delta producer tool for this runner (host arch).
+          cargo build --release --manifest-path rust/Cargo.toml --bin pt-delta
+          test -f rust/target/release/pt-delta
           test -f rust/target/aarch64-apple-darwin/release/papertrail-staged-helper
-          curl -fsSL -o onnxruntime-osx-arm64.tgz \
-            'https://github.com/microsoft/onnxruntime/releases/download/v1.24.2/onnxruntime-osx-arm64-1.24.2.tgz'
+          if [ ! -f onnxruntime-osx-arm64.tgz ]; then
+            curl -fsSL -o onnxruntime-osx-arm64.tgz \
+              'https://github.com/microsoft/onnxruntime/releases/download/v1.24.2/onnxruntime-osx-arm64-1.24.2.tgz'
+          else
+            echo "onnx archive from CI cache; hash verified next"
+          fi
           echo '0af4fa503e8ea285245b47ee42d0a7461b8156a81270857da0c1d4ecf858abde  onnxruntime-osx-arm64.tgz' | shasum -a 256 -c -
           mkdir -p onnxruntime
           tar -xzf onnxruntime-osx-arm64.tgz -C onnxruntime
@@ -227,12 +325,23 @@ jobs:
           mv app/build/macos/Build/Products/Release/papertrail_flutter.app dist/PaperTrail.app
           codesign --force --deep --sign - dist/PaperTrail.app
           codesign --verify --verbose=2 dist/PaperTrail.app
-      - name: Build DMG and upload to the release
+      - name: Build DMG and verify version + hash (fail closed)
         env:
-          GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.release_tag }}
         run: |
-          DMG="PaperTrail-v${TAG#v}.dmg"
+          pubspec=$(sed -n 's/^version: *\([0-9][0-9.]*\).*/\1/p' pubspec.yaml | head -1)
+          echo "version pubspec=$pubspec tag=${TAG:-none}"
+          if [ -n "$TAG" ] && [ "$TAG" != "v$pubspec" ]; then
+            echo "release_tag $TAG does not match pubspec version v$pubspec" >&2
+            exit 1
+          fi
+          bundle_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' dist/PaperTrail.app/Contents/Info.plist)
+          echo "bundle CFBundleShortVersionString=$bundle_version"
+          if [ "$bundle_version" != "$pubspec" ]; then
+            echo "bundle version $bundle_version != pubspec $pubspec" >&2
+            exit 1
+          fi
+          DMG="PaperTrail-v$pubspec.dmg"
           rm -rf dmgroot
           mkdir dmgroot
           cp -R dist/PaperTrail.app dmgroot/
@@ -240,5 +349,26 @@ jobs:
           # ULMO (LZFSE, macOS 10.11+) instead of UDZO (zlib):
           # smaller DMG and faster mount/decompress.
           hdiutil create -volname "PaperTrail" -srcfolder dmgroot -ov -format ULMO "$DMG"
-          ls -la "$DMG"
-          gh release upload "$TAG" "$DMG" --clobber
+          hdiutil imageinfo "$DMG" > /dev/null
+          size=$(stat -f %z "$DMG")
+          hash=$(shasum -a 256 "$DMG" | awk '{print $1}')
+          echo "asset $DMG size=$size sha256=$hash"
+          test "$size" -gt 0
+          elapsed=$(( $(date +%s) - ${{ steps.versions.outputs.start_epoch }} ))
+          echo "ci-cache build_elapsed_s=$elapsed cargo_hit=${{ steps.cache-cargo.outputs.cache-hit }} pub_hit=${{ steps.cache-pub.outputs.cache-hit }}"
+      - name: Publish delta + DMG to the release
+        if: inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          python3 scripts/test_delta_producer.py
+          python3 scripts/delta_producer.py --platform macos --asset "PaperTrail-v${TAG#v}.dmg" --version "${TAG#v}" --tag "$TAG" --repo "${{ github.repository }}" --pt-delta rust/target/release/pt-delta
+      - uses: actions/upload-artifact@v4
+        with:
+          name: papertrail-macos
+          if-no-files-found: ignore
+          path: |
+            PaperTrail-v*.dmg
+            PaperTrail-v*.dmg.delta
+            delta-manifest.json

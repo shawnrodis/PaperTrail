@@ -337,14 +337,25 @@ class DiagnosticsLog {
               _bufferedBytes >= _flushByteThreshold)) {
         flush();
       }
-      final reason = clean.contains('quarantine_suspected=true')
-          ? 'quarantine-suspected'
-          : clean.contains('blocked_suspected=true')
-              ? 'blocked-spawn'
-              : (clean.contains('update failed') ||
-                      clean.contains('install failed'))
-                  ? 'update-failure'
-                  : null;
+      // Downloads bundle triggers (one per reason per
+      // session, newest 10 kept): quarantine/blocked spawns,
+      // update/install failure, a suspected update loop
+      // (same fingerprint failing to land repeatedly), and a
+      // missing exe/helper/core at startup. Delta fallback
+      // alone is NOT a trigger — it is a normal, logged path
+      // to the full download.
+      final reason = clean.contains('update-loop suspected')
+          ? 'update-loop'
+          : clean.contains('exe_missing=true')
+              ? 'exe-missing'
+              : clean.contains('quarantine_suspected=true')
+                  ? 'quarantine-suspected'
+                  : clean.contains('blocked_suspected=true')
+                      ? 'blocked-spawn'
+                      : (clean.contains('update failed') ||
+                              clean.contains('install failed'))
+                          ? 'update-failure'
+                          : null;
       if (reason != null) writeDownloadsDiagnostic(reason, clean);
     } catch (_) {}
   }

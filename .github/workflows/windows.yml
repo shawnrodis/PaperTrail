@@ -5,6 +5,22 @@
 # the NSIS installer is built from installer/installer.nsi.
 # Bump APP_VERSION in installer.nsi (and the artifact name below)
 # together with pubspec.yaml / rust/Cargo.toml on each release.
+#
+# Publish: dispatch with release_tag (e.g. -f release_tag=v0.3.0)
+# to upload the installer + zip to that existing release together
+# with a bsdiff delta from the previous release asset and
+# delta-manifest.json (scripts/delta_producer.py). Plain pushes
+# only build + upload artifacts. Run the Windows and Mac publish
+# dispatches sequentially, never in parallel: each merges its
+# platform entry into the shared manifest.
+#
+# CI cache: exact keys only (OS/arch/toolchain/target + lockfile
+# hash), no restore-keys — a partial restore must never feed
+# compiled artifacts into a release. Cache hit/miss, key and
+# elapsed time are logged; post-build version/hash verification
+# fails closed. The weekly scheduled run is a cold build (cache
+# bypassed) so a poisoned/stale cache cannot hide forever.
+# GitHub's default cache budget is 10 GB per repo.
 
 name: Build Windows
 
@@ -12,6 +28,26 @@ on:
   push:
     branches: [master]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Existing release tag to publish to (e.g. v0.3.0); empty = build only"
+        required: false
+        type: string
+        default: ""
+      cold:
+        description: "Cold build: bypass every CI cache"
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    # Weekly cold build (cache bypassed, nothing published).
+    - cron: "0 7 * * 1"
+
+permissions:
+  contents: write # gh release upload when publishing
+
+env:
+  PUB_CACHE: ${{ github.workspace }}/.pub-cache
 
 jobs:
   build-windows:
@@ -22,6 +58,64 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          # No built-in cache: it restores by prefix. The
+          # exact-key caches below are the only ones used.
+          cache: false
+      - name: Toolchain versions (cache keys + log)
+        id: versions
+        shell: pwsh
+        run: |
+          $rust = (rustc --version) -replace '[^A-Za-z0-9._-]', '-'
+          $flutter = ((flutter --version) -split "`n")[0] -replace '[^A-Za-z0-9._-]', '-'
+          $arch = $env:PROCESSOR_ARCHITECTURE
+          Write-Host "cache-key parts: os=windows arch=$arch rust=$rust flutter=$flutter target=x86_64-pc-windows-msvc"
+          "rust=$rust" >> $env:GITHUB_OUTPUT
+          "flutter=$flutter" >> $env:GITHUB_OUTPUT
+          "arch=$arch" >> $env:GITHUB_OUTPUT
+          "start_epoch=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_OUTPUT
+      - name: Cache Rust (exact key, no restore-keys)
+        id: cache-cargo
+        if: github.event_name != 'schedule' && inputs.cold != true
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: papertrail-windows-${{ steps.versions.outputs.arch }}-rust-${{ steps.versions.outputs.rust }}-target-x86_64-pc-windows-msvc-release-lock-${{ hashFiles('rust/Cargo.lock') }}
+      - name: Cache pub packages (exact key, no restore-keys)
+        id: cache-pub
+        if: github.event_name != 'schedule' && inputs.cold != true
+        uses: actions/cache@v4
+        with:
+          path: .pub-cache
+          key: papertrail-windows-${{ steps.versions.outputs.arch }}-flutter-${{ steps.versions.outputs.flutter }}-pubspec-${{ hashFiles('pubspec.yaml') }}
+      - name: Cache font pack (exact key, hashes re-verified)
+        id: cache-fonts
+        if: github.event_name != 'schedule' && inputs.cold != true
+        uses: actions/cache@v4
+        with:
+          path: assets/fonts
+          key: papertrail-fonts-${{ hashFiles('scripts/fetch-fonts.sh', 'assets/fonts/*') }}
+      - name: Cache pinned Pdfium + ONNX archives (exact key)
+        id: cache-pinned
+        if: github.event_name != 'schedule' && inputs.cold != true
+        uses: actions/cache@v4
+        with:
+          path: |
+            pdfium-win-x64.tgz
+            onnxruntime-win-x64.zip
+          key: papertrail-windows-pdfium-836a77c9053f624839c66010cddea7b675628a36b8831d2330178bb169d241b6-onnx-8e3e9c826375352e29cb2614fe44f3d7a4b0ff7b8028ad7a456af9d949a7e8b0
+      - name: Log cache hit/miss, keys, restore duration
+        shell: pwsh
+        run: |
+          $cold = '${{ github.event_name }}' -eq 'schedule' -or '${{ inputs.cold }}' -eq 'true'
+          $elapsed = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [int64]'${{ steps.versions.outputs.start_epoch }}'
+          Write-Host "ci-cache cold=$cold restore_elapsed_s=$elapsed"
+          Write-Host "ci-cache cargo hit=${{ steps.cache-cargo.outputs.cache-hit }} key=${{ steps.cache-cargo.outputs.cache-primary-key }}"
+          Write-Host "ci-cache pub hit=${{ steps.cache-pub.outputs.cache-hit }} key=${{ steps.cache-pub.outputs.cache-primary-key }}"
+          Write-Host "ci-cache fonts hit=${{ steps.cache-fonts.outputs.cache-hit }} key=${{ steps.cache-fonts.outputs.cache-primary-key }}"
+          Write-Host "ci-cache pinned hit=${{ steps.cache-pinned.outputs.cache-hit }} key=${{ steps.cache-pinned.outputs.cache-primary-key }}"
       # Font pack (Noto script fonts incl. CJK, Liberation
       # Serif/Mono): downloaded pinned + hash-verified, shipped
       # in fonts/ beside the exe; the core loads faces from
@@ -43,7 +137,7 @@ jobs:
       - name: Download bundled Pdfium (chromium/8179, win-x64)
         run: |
           $url = 'https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F8179/pdfium-win-x64.tgz'
-          Invoke-WebRequest -Uri $url -OutFile pdfium-win-x64.tgz
+          if (-not (Test-Path pdfium-win-x64.tgz)) { Invoke-WebRequest -Uri $url -OutFile pdfium-win-x64.tgz } else { Write-Host 'pdfium archive from CI cache; hash verified next' }
           $hash = (Get-FileHash pdfium-win-x64.tgz -Algorithm SHA256).Hash.ToLower()
           if ($hash -ne '836a77c9053f624839c66010cddea7b675628a36b8831d2330178bb169d241b6') { throw "pdfium-win-x64.tgz SHA-256 mismatch: $hash" }
           New-Item -ItemType Directory -Force pdfium | Out-Null
@@ -56,7 +150,7 @@ jobs:
       - name: Download bundled ONNX Runtime (1.24.2, win-x64)
         run: |
           $url = 'https://github.com/microsoft/onnxruntime/releases/download/v1.24.2/onnxruntime-win-x64-1.24.2.zip'
-          Invoke-WebRequest -Uri $url -OutFile onnxruntime-win-x64.zip
+          if (-not (Test-Path onnxruntime-win-x64.zip)) { Invoke-WebRequest -Uri $url -OutFile onnxruntime-win-x64.zip } else { Write-Host 'onnx archive from CI cache; hash verified next' }
           $hash = (Get-FileHash onnxruntime-win-x64.zip -Algorithm SHA256).Hash.ToLower()
           if ($hash -ne '8e3e9c826375352e29cb2614fe44f3d7a4b0ff7b8028ad7a456af9d949a7e8b0') { throw "onnxruntime-win-x64.zip SHA-256 mismatch: $hash" }
           Expand-Archive -Force onnxruntime-win-x64.zip -DestinationPath onnxruntime
@@ -151,9 +245,39 @@ jobs:
             if ($vi.ProductName -ne 'PaperTrail') { throw "$f ProductName wrong: $($vi.ProductName)" }
             if (-not $vi.FileVersion) { throw "$f FileVersion missing" }
           }
+      - name: Verify asset version + hashes (fail closed)
+        shell: pwsh
+        run: |
+          $pubspec = (Select-String -Path pubspec.yaml -Pattern '^version:\s*([0-9]+\.[0-9]+\.[0-9]+)').Matches[0].Groups[1].Value
+          $nsi = (Select-String -Path installer/installer.nsi -Pattern 'APP_VERSION "([0-9.]+)"').Matches[0].Groups[1].Value
+          Write-Host "version pubspec=$pubspec installer.nsi=$nsi"
+          if ($pubspec -ne $nsi) { throw "version mismatch pubspec=$pubspec installer.nsi=$nsi" }
+          $tag = '${{ inputs.release_tag }}'
+          if ($tag -and $tag -ne "v$pubspec") { throw "release_tag $tag does not match pubspec version v$pubspec" }
+          foreach ($f in 'installer/PaperTrail-Setup-v0.3.0.exe', 'PaperTrail-Windows.zip') {
+            $item = Get-Item $f
+            $hash = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
+            Write-Host "asset $f size=$($item.Length) sha256=$hash"
+            if ($item.Length -le 0) { throw "$f is empty" }
+          }
+          if (-not (Test-Path 'rust/target/release/pt-delta.exe')) { throw 'pt-delta.exe missing - delta producer cannot run' }
+          $elapsed = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [int64]'${{ steps.versions.outputs.start_epoch }}'
+          Write-Host "ci-cache build_elapsed_s=$elapsed cargo_hit=${{ steps.cache-cargo.outputs.cache-hit }} pub_hit=${{ steps.cache-pub.outputs.cache-hit }}"
+      - name: Publish delta + full assets to the release
+        if: inputs.release_tag != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python scripts/test_delta_producer.py
+          $version = '${{ inputs.release_tag }}' -replace '^v', ''
+          python scripts/delta_producer.py --platform windows --asset installer/PaperTrail-Setup-v0.3.0.exe --extra-asset PaperTrail-Windows.zip --version $version --tag '${{ inputs.release_tag }}' --repo '${{ github.repository }}' --pt-delta rust/target/release/pt-delta.exe
       - uses: actions/upload-artifact@v4
         with:
           name: papertrail-windows
+          if-no-files-found: ignore
           path: |
             PaperTrail-Windows.zip
             installer/PaperTrail-Setup-v0.3.0.exe
+            PaperTrail-Setup-v0.3.0.exe.delta
+            delta-manifest.json

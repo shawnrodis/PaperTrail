@@ -83,6 +83,10 @@ typedef _PtFiveNative = ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>,
     ffi.Pointer<Utf8>, ffi.Pointer<Utf8>, ffi.Pointer<Utf8>, ffi.Pointer<Utf8>);
 typedef _PtFiveDart = ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>,
     ffi.Pointer<Utf8>, ffi.Pointer<Utf8>, ffi.Pointer<Utf8>, ffi.Pointer<Utf8>);
+typedef _PtThreeNative = ffi.Pointer<Utf8> Function(
+    ffi.Pointer<Utf8>, ffi.Pointer<Utf8>, ffi.Pointer<Utf8>);
+typedef _PtThreeDart = ffi.Pointer<Utf8> Function(
+    ffi.Pointer<Utf8>, ffi.Pointer<Utf8>, ffi.Pointer<Utf8>);
 typedef _PtFreeNative = ffi.Void Function(ffi.Pointer<Utf8>);
 typedef _PtFreeDart = void Function(ffi.Pointer<Utf8>);
 
@@ -476,6 +480,24 @@ class RustBridge {
         await Isolate.run(() => _ollamaCheckIsolate((ollamaUrl, model)));
     return _decode(json);
   }
+
+  /// Delta update (pt_apply_delta): reconstruct the new
+  /// release asset at [outPath] from the cached previous
+  /// asset [oldPath] + BSDIFF40 patch [patchPath]. Runs in
+  /// an isolate (an ~100 MB reconstruction must not block
+  /// the UI). Returns {ok, size, sha256} or {ok:false,
+  /// error}; on failure the core removes [outPath], and the
+  /// caller verifies size + SHA-256 itself before anything
+  /// installs, falling back to the full download.
+  static Future<Map<String, dynamic>> applyDelta({
+    required String oldPath,
+    required String patchPath,
+    required String outPath,
+  }) async {
+    final json = await Isolate.run(
+        () => _applyDeltaIsolate((oldPath, patchPath, outPath)));
+    return _decode(json);
+  }
 }
 
 // Top-level isolate entry points (must not be closures: isolate
@@ -493,6 +515,22 @@ String _convertIsolate((String, String, String, String, String) args) {
   try {
     return RustBridge._readAndFree(
         lib, fn(ptrs[0], ptrs[1], ptrs[2], ptrs[3], ptrs[4]));
+  } finally {
+    for (final ptr in ptrs) {
+      malloc.free(ptr);
+    }
+  }
+}
+
+String _applyDeltaIsolate((String, String, String) args) {
+  final (oldPath, patchPath, outPath) = args;
+  final lib = RustBridge._open();
+  final fn =
+      lib.lookupFunction<_PtThreeNative, _PtThreeDart>('pt_apply_delta');
+  final ptrs =
+      [oldPath, patchPath, outPath].map((s) => s.toNativeUtf8()).toList();
+  try {
+    return RustBridge._readAndFree(lib, fn(ptrs[0], ptrs[1], ptrs[2]));
   } finally {
     for (final ptr in ptrs) {
       malloc.free(ptr);

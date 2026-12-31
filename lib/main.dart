@@ -311,18 +311,28 @@ Directory downloadsDir() {
   return Directory(p.join(Directory.systemTemp.path, 'PaperTrail-downloads'));
 }
 
-/// Windows update cache: %LOCALAPPDATA%\PaperTrail\update-cache.
-/// The verified installer (real asset name), the helper copy
-/// (PaperTrailUpdateHelper.exe), its job/log, and the
-/// rollback backup live here — never Temp, never Documents:
-/// a downloaded exe executed from Temp is a Defender
-/// trigger shape. Falls back to temp only when LOCALAPPDATA
-/// is unset (broken profile), logged by callers via path.
+/// Update cache. Windows: %LOCALAPPDATA%\PaperTrail\update-cache.
+/// macOS: ~/Library/Caches/PaperTrail/update-cache (temp is
+/// purged, and the retained delta base must survive between
+/// updates). The verified installer (real asset name), the
+/// helper copy (PaperTrailUpdateHelper.exe), its job/log,
+/// the rollback backup, and the delta base (last verified
+/// installer/DMG bytes + sidecar metadata) live here — never
+/// Temp, never Documents: a downloaded exe executed from
+/// Temp is a Defender trigger shape. Falls back to temp only
+/// when the profile env is unset (broken profile).
 Directory updateCacheDir() {
   if (Platform.isWindows) {
     final local = Platform.environment['LOCALAPPDATA'];
     if (local != null && local.isNotEmpty) {
       return Directory(p.join(local, 'PaperTrail', 'update-cache'));
+    }
+  }
+  if (Platform.isMacOS) {
+    final home = Platform.environment['HOME'];
+    if (home != null && home.isNotEmpty) {
+      return Directory(
+          p.join(home, 'Library', 'Caches', 'PaperTrail', 'update-cache'));
     }
   }
   return Directory(p.join(Directory.systemTemp.path, 'PaperTrail-update'));
@@ -932,6 +942,12 @@ class _HomePageState extends State<HomePage>
   String? updateManualPath;
   String updateReleaseBody = '';
   String updateReleaseBodyTag = '';
+  // Delta update: manifest URL + delta asset name->URL from
+  // the same release listing, and a human delta/full status
+  // fragment for the banner/Settings line.
+  String updateManifestUrl = '';
+  Map<String, String> updateDeltaAssetUrls = {};
+  String _updateDeltaStatus = '';
   // Verified download waiting for a safe moment to install.
   String? _pendingInstallPath;
   String _updateDeferReason = '';
@@ -1142,10 +1158,38 @@ class _HomePageState extends State<HomePage>
             'autostart=none (no Run key, no Startup shortcut)');
         if (Platform.isWindows && !await helperFile.exists()) {
           diag.log('defender-check: PaperTrailUpdateHelper.exe '
-              'missing at startup quarantine_suspected=true');
+              'missing at startup quarantine_suspected=true '
+              'exe_missing=true');
         }
+        // Core library presence: a missing core is the other
+        // quarantine-shaped hole (app opens, conversion and
+        // delta apply cannot run).
+        final coreFile = Platform.isMacOS
+            ? File(p.join(
+                p.dirname(p.dirname(Platform.resolvedExecutable)),
+                'Frameworks',
+                'libpapertrail_core.dylib'))
+            : File(p.join(p.dirname(Platform.resolvedExecutable),
+                'papertrail_core.dll'));
+        final coreExists = await coreFile.exists();
+        diag.log('startup files: exe_exists=${await exeFile.exists()} '
+            'core_exists=$coreExists '
+            'core=${p.basename(coreFile.path)}'
+            '${coreExists ? '' : ' exe_missing=true quarantine_suspected=true'}');
         diag.flush();
       } catch (_) {}
+      await _logDeltaCacheState('startup');
+      if (updateLoopSuspected(
+        fingerprint: _updateState.failedFingerprint,
+        failedFingerprint: _updateState.failedFingerprint,
+        failedCount: _updateState.failedCount,
+      )) {
+        diag.log('update-loop suspected at startup: '
+            'failed_count=${_updateState.failedCount} '
+            '${shortFingerprint(_updateState.failedFingerprint)} '
+            'auto-retry backoff applies, manual Reinstall bypasses');
+        diag.flush();
+      }
       // Reconcile any pending update first (landed / crashed /
       // failed — may roll back and exit), then the on-opening
       // check; periodic checks follow while open.
@@ -1861,7 +1905,9 @@ class _HomePageState extends State<HomePage>
         String tag,
         Map<String, dynamic> asset,
         String expected,
-        String body
+        String body,
+        String manifestUrl,
+        Map<String, String> deltaAssetUrls
       })?> _fetchLatestRelease({bool manual = false}) async {
     final headers = {
       'User-Agent': 'PaperTrail',
@@ -1948,22 +1994,48 @@ class _HomePageState extends State<HomePage>
         DateTime.now().millisecondsSinceEpoch;
     _updateState.lastCatalogTag = tag;
     await saveUpdateState(_updateState);
+    // Delta manifest + delta assets ride the same listing;
+    // absent is normal (older release, producer skipped) and
+    // simply means the full download.
+    var manifestUrl = '';
+    final deltaAssetUrls = <String, String>{};
+    for (final a in (body['assets'] as List?) ?? []) {
+      if (a is! Map<String, dynamic>) continue;
+      final name = (a['name'] as String?) ?? '';
+      final url = (a['browser_download_url'] as String?) ?? '';
+      if (url.isEmpty) continue;
+      if (name == deltaManifestAssetName) {
+        manifestUrl = url;
+      } else if (name.endsWith('.delta') && isSafeDeltaAssetName(name)) {
+        deltaAssetUrls[name] = url;
+      }
+    }
     return (
       tag: tag,
       asset: asset,
       expected: expected,
-      body: (body['body'] as String?) ?? ''
+      body: (body['body'] as String?) ?? '',
+      manifestUrl: manifestUrl,
+      deltaAssetUrls: deltaAssetUrls
     );
   }
 
   void _recordLatestAsset(
-      String tag, Map<String, dynamic> asset, String expected) {
+      String tag,
+      Map<String, dynamic> asset,
+      String expected, {
+      String manifestUrl = '',
+      Map<String, String> deltaAssetUrls = const {},
+    }) {
     updateTag = tag;
     updateAssetUrl = (asset['browser_download_url'] as String?) ?? '';
     updateAssetName = expected;
     updateAssetSize = (asset['size'] as int?) ?? 0;
     updateAssetDigest = (asset['digest'] as String?) ?? '';
     updateFingerprint = fingerprintFromAsset(asset);
+    updateManifestUrl = manifestUrl;
+    updateDeltaAssetUrls = deltaAssetUrls;
+    _updateDeltaStatus = '';
   }
 
   void _clearLatestAsset() {
@@ -1977,6 +2049,9 @@ class _HomePageState extends State<HomePage>
     updateManualPath = null;
     updateStage = null;
     _updateDeferReason = '';
+    updateManifestUrl = '';
+    updateDeltaAssetUrls = {};
+    _updateDeltaStatus = '';
   }
 
   void _setUpdateDiag(String line) {
@@ -2242,12 +2317,20 @@ class _HomePageState extends State<HomePage>
       pending.attempts++;
       await savePendingUpdate(pending);
       _pendingProof = pending;
+      diag.log('landed-proof: landed=true '
+          'marker=${markerFp.isEmpty ? 'absent' : 'present'} '
+          'attempts=${pending.attempts} '
+          '${shortFingerprint(pending.fingerprint)}');
       diag.log('update: first launch of v${pending.version} '
           'after update; proof pending');
       diag.flush();
       return;
     }
     // Not landed: install failed / rolled back / never ran.
+    diag.log('landed-proof: landed=false '
+        'marker=${markerFp.isEmpty ? 'absent' : 'present'} '
+        'attempts=${pending.attempts} '
+        '${shortFingerprint(pending.fingerprint)}');
     diag.log('update: v${pending.version} did not land; '
         'counting the failure');
     diag.flush();
@@ -2263,6 +2346,17 @@ class _HomePageState extends State<HomePage>
     }
     _updateState.failedAtMs = DateTime.now().millisecondsSinceEpoch;
     await saveUpdateState(_updateState);
+    if (updateLoopSuspected(
+      fingerprint: pending.fingerprint,
+      failedFingerprint: _updateState.failedFingerprint,
+      failedCount: _updateState.failedCount,
+    )) {
+      diag.log('update-loop suspected: '
+          'failed_count=${_updateState.failedCount} '
+          '${shortFingerprint(pending.fingerprint)} '
+          'auto-retry backoff applies, manual Reinstall bypasses');
+      diag.flush();
+    }
     await clearPendingUpdate();
     try {
       final marker = await _installedMarkerFile();
@@ -2295,6 +2389,8 @@ class _HomePageState extends State<HomePage>
         if (await backup.exists()) await backup.delete(recursive: true);
       }
     } catch (_) {}
+    diag.log('landed-proof: proven=true '
+        '${shortFingerprint(pending.fingerprint)}');
     diag.log('update: v${pending.version} proven on first launch');
     diag.flush();
     if (mounted) setState(() {});
@@ -2313,7 +2409,8 @@ class _HomePageState extends State<HomePage>
     if (!await helperSrc.exists()) {
       diag.log('defender-check: PaperTrailUpdateHelper.exe '
           'missing beside the app exe '
-          'quarantine_suspected=true; manual installer fallback');
+          'quarantine_suspected=true exe_missing=true; '
+          'manual installer fallback');
       diag.flush();
       return null;
     }
@@ -2659,7 +2756,9 @@ class _HomePageState extends State<HomePage>
         updateReleaseBody = latest.body;
         updateReleaseBodyTag = tag;
         if (newer || patched) {
-          _recordLatestAsset(tag, latest.asset, latest.expected);
+          _recordLatestAsset(tag, latest.asset, latest.expected,
+              manifestUrl: latest.manifestUrl,
+              deltaAssetUrls: latest.deltaAssetUrls);
           updateIsPatch = patched;
           updateStatus = blocked
               ? 'Update v$tag failed before; auto-retry pauses for a day. Use Reinstall / patch to try now.'
@@ -2747,7 +2846,9 @@ class _HomePageState extends State<HomePage>
         setState(() {
           updateReleaseBody = latest.body;
           updateReleaseBodyTag = tag;
-          _recordLatestAsset(tag, latest.asset, latest.expected);
+          _recordLatestAsset(tag, latest.asset, latest.expected,
+              manifestUrl: latest.manifestUrl,
+              deltaAssetUrls: latest.deltaAssetUrls);
           updateIsPatch = updateVersionSame(tag, appVersion);
           updateStatus = updateVersionNewer(tag, appVersion)
               ? 'Installing v$tag (you have v$appVersion) — downloading…'
@@ -2789,6 +2890,355 @@ class _HomePageState extends State<HomePage>
       return sha256Matches(updateAssetDigest, digest?.toString() ?? '');
     } catch (_) {
       return false;
+    }
+  }
+
+  // ---------------------------------------------------- delta updates
+  //
+  // The last verified installer/DMG is retained in the update
+  // cache as the delta base (bytes + sidecar metadata). A new
+  // release's delta-manifest.json may carry a bsdiff patch
+  // from that exact base; the patch is downloaded, hash-
+  // verified, applied in the Rust core, and the reconstruction
+  // is hash-verified against the full asset digest before it
+  // is renamed to the real asset name. Every failure path
+  // logs a reason slug and falls back to the full download —
+  // a partial or unverified file is never installed, and the
+  // landed-proof / clear-mark / backoff machinery downstream
+  // is untouched (it sees the same verified dest either way).
+
+  String get _deltaPlatform => Platform.isMacOS ? 'macos' : 'windows';
+
+  File _deltaBaseFile() => File(
+      p.join(updateCacheDir().path, 'delta-base-$_deltaPlatform.bin'));
+
+  File _deltaBaseMetaFile() => File(
+      p.join(updateCacheDir().path, 'delta-base-$_deltaPlatform.json'));
+
+  /// Streaming SHA-256 hex of [f] (the base/reconstruction is
+  /// ~100 MB; never load it whole in Dart).
+  Future<String> _hashFileHex(File f) async {
+    crypto.Digest? digest;
+    final hashSink = crypto.sha256.startChunkedConversion(
+        ChunkedConversionSink<crypto.Digest>.withCallback(
+            (digests) => digest = digests.single));
+    await for (final chunk in f.openRead()) {
+      hashSink.add(chunk);
+    }
+    hashSink.close();
+    return digest?.toString() ?? '';
+  }
+
+  /// Startup/cache instrumentation: is a delta base retained,
+  /// and does its metadata agree with the bytes on disk?
+  /// (Size only here; the full hash is checked before use.)
+  Future<void> _logDeltaCacheState(String when) async {
+    try {
+      final base = _deltaBaseFile();
+      final metaFile = _deltaBaseMetaFile();
+      final meta = await metaFile.exists()
+          ? parseDeltaBaseMeta(
+              jsonDecode(await metaFile.readAsString()))
+          : null;
+      final baseExists = await base.exists();
+      final baseSize = baseExists ? await base.length() : 0;
+      diag.log('delta cache ($when): '
+          'base_exists=$baseExists base_size=$baseSize '
+          'meta=${meta == null ? 'missing' : 'sha=${meta.sha256.substring(0, 12)} size=${meta.size}'} '
+          'consistent=${baseExists && meta != null && meta.size == baseSize}');
+      diag.flush();
+    } catch (e) {
+      diag.log('delta cache ($when): state check failed '
+          '[${errorCodeOf(e)}]');
+      diag.flush();
+    }
+  }
+
+  /// Retain the just-verified [dest] as the delta base for
+  /// the next update, replacing any older base (exactly one
+  /// base is kept, ~one installer of disk). Best-effort: a
+  /// retention failure only costs the next delta, never this
+  /// install. The helper deletes [dest] after landing, which
+  /// is why the copy is made now, before handoff.
+  Future<void> _retainDeltaBase(File dest) async {
+    try {
+      final sha = expectedSha256(updateAssetDigest);
+      if (sha == null || updateAssetSize <= 0) {
+        diag.log('delta cache: base not retained '
+            '(no verified digest/size)');
+        return;
+      }
+      final cacheDir = updateCacheDir();
+      await cacheDir.create(recursive: true);
+      final tmp = File(p.join(cacheDir.path, 'delta-base.download'));
+      await dest.copy(tmp.path);
+      final base = _deltaBaseFile();
+      if (await base.exists()) await base.delete();
+      await tmp.rename(base.path);
+      await _deltaBaseMetaFile().writeAsString(jsonEncode(deltaBaseMeta(
+        assetName: updateAssetName,
+        sha256: sha,
+        size: updateAssetSize,
+        version: updateTag ?? '',
+      )));
+      // Prune stale delta patches/partials from earlier
+      // attempts; the base + metadata are the only delta
+      // state kept between updates.
+      var pruned = 0;
+      await for (final e in cacheDir.list()) {
+        final name = p.basename(e.path);
+        if (e is File &&
+            (name.endsWith('.delta') || name == 'delta.download')) {
+          try {
+            await e.delete();
+            pruned++;
+          } catch (_) {}
+        }
+      }
+      diag.log('delta cache: base retained asset=$updateAssetName '
+          'size=$updateAssetSize sha=${sha.substring(0, 12)} '
+          'pruned=$pruned');
+      diag.flush();
+    } catch (e) {
+      diag.log('delta cache: base retention failed '
+          '[${errorCodeOf(e)}]; next update downloads full');
+      diag.flush();
+    }
+  }
+
+  /// Stream [url] to [partFile] with incremental SHA-256,
+  /// exact size + hash verification, automatic-download
+  /// pacing, and progress. Throws StateError on any mismatch;
+  /// the part file is left for the caller to delete/rename.
+  Future<({int got, List<int> firstBytes})> _downloadVerifiedToPart({
+    required String url,
+    required int expectedSize,
+    required String expectedShaHex,
+    required File partFile,
+    required bool manual,
+  }) async {
+    if (expectedSize <= 0) {
+      throw StateError('release reported no size — download it manually');
+    }
+    final client = http.Client();
+    try {
+      final req =
+          await client.send(http.Request('GET', Uri.parse(url)));
+      if (req.statusCode != 200) {
+        throw StateError('HTTP ${req.statusCode}');
+      }
+      final total = req.contentLength ?? expectedSize;
+      final sink = partFile.openWrite();
+      crypto.Digest? digest;
+      final hashSink = crypto.sha256.startChunkedConversion(
+          ChunkedConversionSink<crypto.Digest>.withCallback(
+              (digests) => digest = digests.single));
+      var got = 0;
+      var firstBytes = <int>[];
+      final pacing = Stopwatch()..start();
+      try {
+        await for (final chunk in req.stream) {
+          if (firstBytes.length < 2) {
+            firstBytes = [...firstBytes, ...chunk.take(2 - firstBytes.length)];
+          }
+          sink.add(chunk);
+          hashSink.add(chunk);
+          got += chunk.length;
+          if (got > expectedSize) {
+            throw StateError(
+                'download larger than release size $expectedSize');
+          }
+          if (mounted) {
+            final fraction = got / expectedSize;
+            if (progressShouldReport(updateProgress, fraction)) {
+              setState(() => updateProgress = fraction);
+            }
+          }
+          if (!manual) {
+            final wait = backgroundPacingDelay(
+                bytesSoFar: got, elapsed: pacing.elapsed);
+            if (wait > Duration.zero) await Future.delayed(wait);
+          }
+        }
+      } finally {
+        hashSink.close();
+        await sink.close();
+      }
+      if (got == 0) throw StateError('download was empty');
+      if (got != expectedSize) {
+        throw StateError(
+            'downloaded size $got does not match release size $expectedSize');
+      }
+      if (total > 0 && got != total) {
+        throw StateError('download truncated ($got of $total bytes)');
+      }
+      if (expectedShaHex.isEmpty ||
+          digest?.toString() != expectedShaHex) {
+        throw StateError('downloaded file failed SHA-256 verification');
+      }
+      return (got: got, firstBytes: firstBytes);
+    } finally {
+      client.close();
+    }
+  }
+
+  /// Try the delta path. Returns null on success ([dest] is
+  /// the verified full asset, ready to install exactly as a
+  /// full download would be), or a fallback reason slug.
+  /// Never throws and never leaves a partial [dest].
+  Future<String?> _tryDeltaDownload({
+    required File dest,
+    required File partFile,
+    required bool manual,
+  }) async {
+    final started = Stopwatch()..start();
+    final deltaPart =
+        File(p.join(updateCacheDir().path, 'delta.download'));
+    Future<String> fail(String reason, [String detail = '']) async {
+      diag.log('update delta: not used reason=$reason'
+          '${detail.isEmpty ? '' : ' $detail'} '
+          'elapsed_ms=${started.elapsedMilliseconds}');
+      diag.flush();
+      for (final f in [deltaPart, partFile]) {
+        try {
+          if (await f.exists()) await f.delete();
+        } catch (_) {}
+      }
+      return reason;
+    }
+
+    try {
+      if (updateManifestUrl.isEmpty) return await fail('no-manifest');
+      final base = _deltaBaseFile();
+      final metaFile = _deltaBaseMetaFile();
+      if (!await base.exists() || !await metaFile.exists()) {
+        return await fail('no-cached-base');
+      }
+      final meta =
+          parseDeltaBaseMeta(jsonDecode(await metaFile.readAsString()));
+      if (meta == null) return await fail('base-meta-invalid');
+      // Re-hash the retained base before trusting it: bytes
+      // that no longer match their metadata are deleted so
+      // the next update re-seeds from its full download.
+      final baseSha = await _hashFileHex(base);
+      if (baseSha != meta.sha256 || await base.length() != meta.size) {
+        try {
+          await base.delete();
+          await metaFile.delete();
+        } catch (_) {}
+        return await fail('base-hash-mismatch',
+            'meta_sha=${meta.sha256.substring(0, 12)} '
+            'actual_sha=${baseSha.length >= 12 ? baseSha.substring(0, 12) : baseSha}');
+      }
+      // Fetch the manifest (small, capped).
+      final client = http.Client();
+      Object? manifest;
+      try {
+        final req = await client
+            .send(http.Request('GET', Uri.parse(updateManifestUrl)))
+            .timeout(const Duration(seconds: 15));
+        if (req.statusCode != 200) {
+          return await fail('manifest-http-${req.statusCode}');
+        }
+        final bytes = <int>[];
+        await for (final chunk in req.stream) {
+          bytes.addAll(chunk);
+          if (bytes.length > deltaManifestMaxBytes) {
+            return await fail('manifest-too-large');
+          }
+        }
+        manifest = jsonDecode(utf8.decode(bytes));
+      } finally {
+        client.close();
+      }
+      final fullSha = expectedSha256(updateAssetDigest) ?? '';
+      final selected = selectDelta(
+        manifest: manifest,
+        platform: _deltaPlatform,
+        version: updateTag ?? '',
+        assetName: updateAssetName,
+        fullSha256: fullSha,
+        fullSize: updateAssetSize,
+        baseSha256: baseSha,
+        baseSize: meta.size,
+      );
+      final entry = selected.entry;
+      if (entry == null) return await fail(selected.reason);
+      final deltaUrl = updateDeltaAssetUrls[entry.deltaAsset] ?? '';
+      if (deltaUrl.isEmpty) return await fail('delta-asset-missing');
+      diag.log('update delta: selected asset=${entry.deltaAsset} '
+          'delta_size=${entry.deltaSize} full_size=$updateAssetSize '
+          'from_sha=${entry.fromSha256.substring(0, 12)} '
+          'full_sha=${fullSha.substring(0, 12)}');
+      diag.flush();
+      if (mounted) {
+        setState(() {
+          _updateDeltaStatus =
+              'delta download (${(entry.deltaSize / 1048576).toStringAsFixed(1)} MB '
+              'instead of ${(updateAssetSize / 1048576).toStringAsFixed(1)} MB)';
+          updateStatus =
+              'Downloading update v$updateTag — $_updateDeltaStatus…';
+          updateProgress = 0;
+        });
+      }
+      // Download + verify the patch itself.
+      await _downloadVerifiedToPart(
+        url: deltaUrl,
+        expectedSize: entry.deltaSize,
+        expectedShaHex: entry.deltaSha256,
+        partFile: deltaPart,
+        manual: manual,
+      );
+      // Reconstruct in the Rust core into the part file; the
+      // real asset name appears only after verification.
+      final applied = await RustBridge.applyDelta(
+        oldPath: base.path,
+        patchPath: deltaPart.path,
+        outPath: partFile.path,
+      );
+      if (applied['ok'] != true) {
+        return await fail(
+            'apply-failed', 'error=${applied['error'] ?? 'unknown'}');
+      }
+      if (!await partFile.exists()) {
+        diag.log('defender-check: reconstructed $updateAssetName '
+            'vanished quarantine_suspected=true exe_missing=true');
+        diag.flush();
+        return await fail('reconstruction-vanished');
+      }
+      final rebuiltSize = await partFile.length();
+      if (rebuiltSize != updateAssetSize) {
+        return await fail('reconstructed-size-mismatch',
+            'got=$rebuiltSize want=$updateAssetSize');
+      }
+      final rebuiltSha = await _hashFileHex(partFile);
+      if (rebuiltSha != fullSha) {
+        return await fail('reconstructed-hash-mismatch',
+            'got=${rebuiltSha.substring(0, 12)} '
+            'want=${fullSha.substring(0, 12)}');
+      }
+      if (!Platform.isMacOS) {
+        final head = await partFile.openRead(0, 2).first;
+        if (!(head.length >= 2 && head[0] == 0x4D && head[1] == 0x5A)) {
+          return await fail('reconstructed-not-installer');
+        }
+      }
+      if (await dest.exists()) await dest.delete();
+      await partFile.rename(dest.path);
+      try {
+        if (await deltaPart.exists()) await deltaPart.delete();
+      } catch (_) {}
+      final saved = updateAssetSize - entry.deltaSize;
+      _updateDeltaStatus =
+          'delta update (${(entry.deltaSize / 1048576).toStringAsFixed(1)} MB '
+          'instead of ${(updateAssetSize / 1048576).toStringAsFixed(1)} MB)';
+      diag.log('update delta: reconstructed and verified '
+          'delta_size=${entry.deltaSize} full_size=$updateAssetSize '
+          'saved_bytes=$saved elapsed_ms=${started.elapsedMilliseconds}');
+      diag.flush();
+      return null;
+    } catch (e) {
+      return await fail('delta-error', '[${errorCodeOf(e)}] $e');
     }
   }
 
@@ -2875,84 +3325,66 @@ class _HomePageState extends State<HomePage>
     diag.log('update download: $updateAssetName to update '
         'cache (stem.download until verified)');
     diag.flush();
-    final client = http.Client();
     try {
-      final req =
-          await client.send(http.Request('GET', Uri.parse(updateAssetUrl)));
-      if (req.statusCode != 200) throw StateError('HTTP ${req.statusCode}');
       // Before the body downloads: free disk + clock skew.
-      _logUpdatePreflight(dateHeader: req.headers['date']);
-      final total = req.contentLength ?? updateAssetSize;
-      if (updateAssetSize <= 0) {
-        throw StateError('release reported no size — download it manually');
-      }
-      final sink = partFile.openWrite();
-      crypto.Digest? digest;
-      final hashSink = crypto.sha256
-          .startChunkedConversion(ChunkedConversionSink<crypto.Digest>.withCallback(
-              (digests) => digest = digests.single));
-      var got = 0;
-      var firstBytes = <int>[];
-      // Automatic downloads are paced low-I/O so background
-      // download/verify never disturbs a fullscreen game;
-      // manual Update now / Reinstall runs at full speed.
-      final pacing = Stopwatch()..start();
-      try {
-        await for (final chunk in req.stream) {
-          if (firstBytes.length < 2) {
-            firstBytes = [...firstBytes, ...chunk.take(2 - firstBytes.length)];
-          }
-          sink.add(chunk);
-          hashSink.add(chunk);
-          got += chunk.length;
-          if (total > 0 && mounted) {
-            final fraction = got / total;
-            if (progressShouldReport(updateProgress, fraction)) {
-              setState(() => updateProgress = fraction);
-            }
-          }
-          if (!manual) {
-            final wait = backgroundPacingDelay(
-                bytesSoFar: got, elapsed: pacing.elapsed);
-            if (wait > Duration.zero) await Future.delayed(wait);
-          }
-        }
-      } finally {
-        hashSink.close();
-        await sink.close();
-      }
-      // Verify before anything runs: exact size, Windows MZ
-      // header, and SHA-256 against the digest GitHub reported.
-      // A redirect/error page or truncated file must never be
-      // installed, and must never exit the app. Missing digest
-      // fails closed (sha256Matches).
-      if (got == 0) throw StateError('download was empty');
-      if (got != updateAssetSize) {
-        throw StateError(
-            'downloaded size $got does not match release size $updateAssetSize');
-      }
-      if (total > 0 && got != total) {
-        throw StateError('download truncated ($got of $total bytes)');
-      }
-      if (!Platform.isMacOS &&
-          !(firstBytes.length >= 2 &&
-              firstBytes[0] == 0x4D &&
-              firstBytes[1] == 0x5A)) {
-        throw StateError('downloaded installer failed verification');
-      }
-      if (!sha256Matches(updateAssetDigest, digest?.toString() ?? '')) {
-        throw StateError('downloaded file failed SHA-256 verification');
-      }
-      if (!await partFile.exists()) {
-        diag.log('defender-check: download $updateAssetName '
-            'vanished after download quarantine_suspected=true');
+      _logUpdatePreflight();
+      // Delta first when the release carries a manifest and
+      // the cached base matches; any miss logs its reason
+      // and falls back to the full download below. Either
+      // way [dest] is the same size+SHA-256-verified asset.
+      final fallbackReason = await _tryDeltaDownload(
+          dest: dest, partFile: partFile, manual: manual);
+      final viaDelta = fallbackReason == null;
+      if (!viaDelta) {
+        _updateDeltaStatus =
+            'full download (delta fallback: $fallbackReason)';
+        diag.log('update delta fallback: reason=$fallbackReason '
+            'full_size=$updateAssetSize downloading full asset');
         diag.flush();
-        throw StateError('download vanished (quarantine suspected)');
+        if (mounted) {
+          setState(() {
+            updateProgress = 0;
+            updateStatus =
+                'Downloading update v$updateTag — $_updateDeltaStatus…';
+          });
+        }
+        final full = await _downloadVerifiedToPart(
+          url: updateAssetUrl,
+          expectedSize: updateAssetSize,
+          expectedShaHex: expectedSha256(updateAssetDigest) ?? '',
+          partFile: partFile,
+          manual: manual,
+        );
+        // Verify before anything runs: Windows MZ header on
+        // top of the exact size + SHA-256 already checked.
+        // A redirect/error page or truncated file must never
+        // be installed, and must never exit the app. Missing
+        // digest fails closed (empty expected hash above).
+        if (!Platform.isMacOS &&
+            !(full.firstBytes.length >= 2 &&
+                full.firstBytes[0] == 0x4D &&
+                full.firstBytes[1] == 0x5A)) {
+          throw StateError('downloaded installer failed verification');
+        }
+        if (!await partFile.exists()) {
+          diag.log('defender-check: download $updateAssetName '
+              'vanished after download quarantine_suspected=true '
+              'exe_missing=true');
+          diag.flush();
+          throw StateError('download vanished (quarantine suspected)');
+        }
+        if (await dest.exists()) await dest.delete();
+        await partFile.rename(dest.path);
       }
-      await partFile.rename(dest.path);
-      _setUpdateDiag('download verified: $updateAssetName '
-          '($got bytes, SHA-256 ok), installing v$updateTag'
-          '${manual ? ' (manual)' : ' (automatic)'}');
+      _setUpdateDiag('download verified via '
+          '${viaDelta ? 'delta' : 'full'}: $updateAssetName '
+          '($updateAssetSize bytes, SHA-256 ok), installing v$updateTag'
+          '${manual ? ' (manual)' : ' (automatic)'}'
+          '${_updateDeltaStatus.isEmpty ? '' : ' — $_updateDeltaStatus'}');
+      // Retain this verified asset as the next delta base
+      // before handoff (the helper deletes [dest] after a
+      // landed install; the Mac helper deletes the DMG).
+      await _retainDeltaBase(dest);
       // Record what is about to be installed; the installer helper
       // promotes this pending marker only on success (see the
       // update-state comment above loadUpdateState).
@@ -2989,12 +3421,17 @@ class _HomePageState extends State<HomePage>
       final msg = e is StateError ? e.message : '$e';
       _setUpdateDiag('download/install failed: $msg');
       // Never leave a partial/unverified installer behind
-      // (but keep a file the manual fallback is pointing at).
+      // (but keep a file the manual fallback is pointing at,
+      // and keep the retained delta base — it is a verified
+      // previous asset, not a partial).
       if (updateManualPath == null) {
         try {
           if (await dest.exists()) await dest.delete();
         } catch (_) {}
       }
+      try {
+        if (await partFile.exists()) await partFile.delete();
+      } catch (_) {}
       if (!manual) {
         // Automatic path retries on the backoff schedule; the
         // manual buttons stay available immediately.
@@ -3009,8 +3446,6 @@ class _HomePageState extends State<HomePage>
         updateStatus =
             'Update failed ($msg) — check your connection and try Update now again, or use Reinstall / patch.';
       });
-    } finally {
-      client.close();
     }
   }
 

@@ -328,4 +328,29 @@ void main() {
         t.allow('nav:about', now.add(const Duration(seconds: 5))),
         isTrue);
   });
+
+  test('update-loop and exe-missing drop Downloads diagnostics',
+      () async {
+    final dir = await Directory.systemTemp.createTemp('diag-bundle-');
+    addTearDown(() => dir.delete(recursive: true));
+    final log = DiagnosticsLog()
+      ..init(File('${dir.path}/diag.log'), loggingEnabled: true)
+      ..downloadsDir = dir;
+    log.log('update-loop suspected: failed_count=2 fp=abc size=1');
+    log.log('startup files: core_exists=false exe_missing=true');
+    // Delta fallback is a normal path: no bundle.
+    log.log('update delta fallback: reason=no-manifest');
+    log.flush();
+    final names = dir
+        .listSync()
+        .whereType<File>()
+        .map((f) => f.path.split(Platform.pathSeparator).last)
+        .toList();
+    expect(
+        names.where((n) => n.contains('diagnostic-update-loop-')),
+        hasLength(1));
+    expect(names.where((n) => n.contains('diagnostic-exe-missing-')),
+        hasLength(1));
+    expect(names.where((n) => n.contains('diagnostic-')), hasLength(2));
+  });
 }

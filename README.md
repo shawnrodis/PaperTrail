@@ -17,6 +17,8 @@ copy from, not just look at.
 
 Staged local pipeline: layout/order and table structure first, then a vision model per region, so text, tables, bars, and diagrams rebuild as native PDF content instead of a page image. Quick mode is meant to be quick; Deep mode can take its time. Patched through 2026-12-30: safer Windows update helper, Send log, crash reports to Downloads, health line in copied logs, and convert/retry timing summaries. Older notes are on the [Releases page](https://github.com/shawnrodis/PaperTrail/releases).
 
+Patched (2026-12-31): smaller update downloads. I keep the last verified installer (Windows) or disk image (Mac) in the update cache, and each release now carries a small bsdiff patch from the previous one plus a manifest. When the cached copy matches, the app downloads just the patch, rebuilds the full installer from it, and checks the result's SHA-256 before installing; anything that does not match falls back to the full download, and the log says which path it took and why. The first update after this one still downloads in full, since that is what seeds the cache. Same v0.3.0, rebuilt in place.
+
 ## Screenshots
 
 ![Convert](docs/screenshots/papertrail-convert-v2.png)

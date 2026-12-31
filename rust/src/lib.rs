@@ -45,6 +45,7 @@
 
 mod carryover;
 mod crash;
+pub mod delta;
 mod fonts;
 mod cleanup;
 mod geometry;
@@ -1286,6 +1287,60 @@ pub extern "C" fn pt_is_fullscreen() -> *mut c_char {
         .unwrap_or(false);
     to_c_string(serde_json::json!(
         {"ok": true, "fullscreen": fs}).to_string())
+}
+
+/// Delta update: reconstruct the new release asset from the
+/// cached previous asset + a BSDIFF40 patch, writing it to
+/// `out_path` (the caller's stem.download part file — the
+/// real asset name appears only after the caller verifies
+/// size + SHA-256 against the manifest/GitHub digest).
+/// JSON: {"ok":true,"size":n,"sha256":"<hex>"} or
+/// {"ok":false,"error":"..."}. On any failure the output
+/// file is removed, so a partial reconstruction can never
+/// be installed; the caller falls back to the full download.
+#[no_mangle]
+pub extern "C" fn pt_apply_delta(
+    old_path: *const c_char,
+    patch_path: *const c_char,
+    out_path: *const c_char,
+) -> *mut c_char {
+    let result = std::panic::catch_unwind(|| {
+        let (Some(old), Some(patch), Some(out)) = (
+            cstr_to_string(old_path),
+            cstr_to_string(patch_path),
+            cstr_to_string(out_path),
+        ) else {
+            return serde_json::json!({"ok": false, "error": "empty path"});
+        };
+        let run = || -> Result<serde_json::Value, String> {
+            let old_bytes = std::fs::read(&old)
+                .map_err(|e| format!("read cached base: {e}"))?;
+            let patch_bytes = std::fs::read(&patch)
+                .map_err(|e| format!("read delta patch: {e}"))?;
+            let rebuilt = delta::apply_delta(&old_bytes, &patch_bytes)?;
+            let sha = delta::sha256_hex(&rebuilt);
+            std::fs::write(&out, &rebuilt)
+                .map_err(|e| format!("write reconstruction: {e}"))?;
+            Ok(serde_json::json!({
+                "ok": true, "size": rebuilt.len(), "sha256": sha,
+            }))
+        };
+        match run() {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = std::fs::remove_file(&out);
+                serde_json::json!({"ok": false, "error": e})
+            }
+        }
+    });
+    to_c_string(
+        result
+            .unwrap_or_else(|_| {
+                serde_json::json!({"ok": false,
+                    "error": "internal panic in pt_apply_delta"})
+            })
+            .to_string(),
+    )
 }
 
 #[no_mangle]

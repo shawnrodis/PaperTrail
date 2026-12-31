@@ -31,6 +31,11 @@ serde_json = "1.0"
 ttf-parser = "0.19"
 ort = { version = "=2.0.0-rc.12", default-features = false, features = ["load-dynamic", "std", "api-24"] }
 sha2 = "0.10"
+# BSDIFF40 delta updates: the app reconstructs the new
+# installer/DMG from its cached previous one plus the small
+# published patch (hash-verified, full-download fallback);
+# CI's pt-delta bin produces the patch with the same crate.
+qbsdiff = "1.4"
 fs2 = "0.4"
 
 [target.'cfg(windows)'.dependencies]
