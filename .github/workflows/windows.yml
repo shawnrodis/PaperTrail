@@ -66,7 +66,7 @@ jobs:
         shell: pwsh
         run: |
           $rust = (rustc --version) -replace '[^A-Za-z0-9._-]', '-'
-          $flutter = ((flutter --version) -split "`n")[0] -replace '[^A-Za-z0-9._-]', '-'
+          $flutter = (((flutter --version) -split "`n")[0] -split '\s+')[0..1] -join '-'
           $arch = $env:PROCESSOR_ARCHITECTURE
           Write-Host "cache-key parts: os=windows arch=$arch rust=$rust flutter=$flutter target=x86_64-pc-windows-msvc"
           "rust=$rust" >> $env:GITHUB_OUTPUT
@@ -74,7 +74,7 @@ jobs:
           "arch=$arch" >> $env:GITHUB_OUTPUT
           "start_epoch=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_OUTPUT
       - name: Cache Rust (exact key, no restore-keys)
-        id: cache-cargo
+        id: cache_cargo
         if: github.event_name != 'schedule' && inputs.cold != true
         uses: actions/cache@v4
         with:
@@ -84,21 +84,21 @@ jobs:
             rust/target
           key: papertrail-windows-${{ steps.versions.outputs.arch }}-rust-${{ steps.versions.outputs.rust }}-target-x86_64-pc-windows-msvc-release-lock-${{ hashFiles('rust/Cargo.lock') }}
       - name: Cache pub packages (exact key, no restore-keys)
-        id: cache-pub
+        id: cache_pub
         if: github.event_name != 'schedule' && inputs.cold != true
         uses: actions/cache@v4
         with:
           path: .pub-cache
           key: papertrail-windows-${{ steps.versions.outputs.arch }}-flutter-${{ steps.versions.outputs.flutter }}-pubspec-${{ hashFiles('pubspec.yaml') }}
       - name: Cache font pack (exact key, hashes re-verified)
-        id: cache-fonts
+        id: cache_fonts
         if: github.event_name != 'schedule' && inputs.cold != true
         uses: actions/cache@v4
         with:
           path: assets/fonts
           key: papertrail-fonts-${{ hashFiles('scripts/fetch-fonts.sh', 'assets/fonts/*') }}
       - name: Cache pinned Pdfium + ONNX archives (exact key)
-        id: cache-pinned
+        id: cache_pinned
         if: github.event_name != 'schedule' && inputs.cold != true
         uses: actions/cache@v4
         with:
@@ -112,10 +112,10 @@ jobs:
           $cold = '${{ github.event_name }}' -eq 'schedule' -or '${{ inputs.cold }}' -eq 'true'
           $elapsed = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [int64]'${{ steps.versions.outputs.start_epoch }}'
           Write-Host "ci-cache cold=$cold restore_elapsed_s=$elapsed"
-          Write-Host "ci-cache cargo hit=${{ steps.cache-cargo.outputs.cache-hit }} key=${{ steps.cache-cargo.outputs.cache-primary-key }}"
-          Write-Host "ci-cache pub hit=${{ steps.cache-pub.outputs.cache-hit }} key=${{ steps.cache-pub.outputs.cache-primary-key }}"
-          Write-Host "ci-cache fonts hit=${{ steps.cache-fonts.outputs.cache-hit }} key=${{ steps.cache-fonts.outputs.cache-primary-key }}"
-          Write-Host "ci-cache pinned hit=${{ steps.cache-pinned.outputs.cache-hit }} key=${{ steps.cache-pinned.outputs.cache-primary-key }}"
+          Write-Host "ci-cache cargo hit=${{ steps.cache_cargo.outputs.cache-hit }} key=${{ steps.cache_cargo.outputs.cache-primary-key }}"
+          Write-Host "ci-cache pub hit=${{ steps.cache_pub.outputs.cache-hit }} key=${{ steps.cache_pub.outputs.cache-primary-key }}"
+          Write-Host "ci-cache fonts hit=${{ steps.cache_fonts.outputs.cache-hit }} key=${{ steps.cache_fonts.outputs.cache-primary-key }}"
+          Write-Host "ci-cache pinned hit=${{ steps.cache_pinned.outputs.cache-hit }} key=${{ steps.cache_pinned.outputs.cache-primary-key }}"
       # Font pack (Noto script fonts incl. CJK, Liberation
       # Serif/Mono): downloaded pinned + hash-verified, shipped
       # in fonts/ beside the exe; the core loads faces from
@@ -262,7 +262,7 @@ jobs:
           }
           if (-not (Test-Path 'rust/target/release/pt-delta.exe')) { throw 'pt-delta.exe missing - delta producer cannot run' }
           $elapsed = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [int64]'${{ steps.versions.outputs.start_epoch }}'
-          Write-Host "ci-cache build_elapsed_s=$elapsed cargo_hit=${{ steps.cache-cargo.outputs.cache-hit }} pub_hit=${{ steps.cache-pub.outputs.cache-hit }}"
+          Write-Host "ci-cache build_elapsed_s=$elapsed cargo_hit=${{ steps.cache_cargo.outputs.cache-hit }} pub_hit=${{ steps.cache_pub.outputs.cache-hit }}"
       - name: Publish delta + full assets to the release
         if: inputs.release_tag != ''
         shell: pwsh

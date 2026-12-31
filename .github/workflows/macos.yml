@@ -75,7 +75,7 @@ jobs:
         id: versions
         run: |
           rust=$(rustc --version | tr -c 'A-Za-z0-9._-' '-')
-          flutter=$(flutter --version | head -1 | tr -c 'A-Za-z0-9._-' '-')
+          flutter=$(flutter --version | head -1 | awk '{print $1"-"$2}')
           xcode=$(xcodebuild -version | head -1 | tr -c 'A-Za-z0-9._-' '-')
           arch=$(uname -m)
           echo "cache-key parts: os=macos arch=$arch xcode=$xcode rust=$rust flutter=$flutter targets=aarch64-apple-darwin+x86_64-apple-darwin"
@@ -87,7 +87,7 @@ jobs:
             echo "start_epoch=$(date +%s)"
           } >> "$GITHUB_OUTPUT"
       - name: Cache Rust (exact key, no restore-keys)
-        id: cache-cargo
+        id: cache_cargo
         if: github.event_name != 'schedule' && inputs.cold != true
         uses: actions/cache@v4
         with:
@@ -97,21 +97,21 @@ jobs:
             rust/target
           key: papertrail-macos-${{ steps.versions.outputs.arch }}-xcode-${{ steps.versions.outputs.xcode }}-rust-${{ steps.versions.outputs.rust }}-targets-aarch64+x86_64-apple-darwin-release-lock-${{ hashFiles('rust/Cargo.lock') }}
       - name: Cache pub packages (exact key, no restore-keys)
-        id: cache-pub
+        id: cache_pub
         if: github.event_name != 'schedule' && inputs.cold != true
         uses: actions/cache@v4
         with:
           path: .pub-cache
           key: papertrail-macos-${{ steps.versions.outputs.arch }}-xcode-${{ steps.versions.outputs.xcode }}-flutter-${{ steps.versions.outputs.flutter }}-pubspec-${{ hashFiles('pubspec.yaml') }}
       - name: Cache font pack (exact key, hashes re-verified)
-        id: cache-fonts
+        id: cache_fonts
         if: github.event_name != 'schedule' && inputs.cold != true
         uses: actions/cache@v4
         with:
           path: assets/fonts
           key: papertrail-fonts-${{ hashFiles('scripts/fetch-fonts.sh', 'assets/fonts/*') }}
       - name: Cache pinned Pdfium + ONNX archives (exact key)
-        id: cache-pinned
+        id: cache_pinned
         if: github.event_name != 'schedule' && inputs.cold != true
         uses: actions/cache@v4
         with:
@@ -125,10 +125,10 @@ jobs:
           if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ inputs.cold }}" = "true" ]; then cold=true; fi
           elapsed=$(( $(date +%s) - ${{ steps.versions.outputs.start_epoch }} ))
           echo "ci-cache cold=$cold restore_elapsed_s=$elapsed"
-          echo "ci-cache cargo hit=${{ steps.cache-cargo.outputs.cache-hit }} key=${{ steps.cache-cargo.outputs.cache-primary-key }}"
-          echo "ci-cache pub hit=${{ steps.cache-pub.outputs.cache-hit }} key=${{ steps.cache-pub.outputs.cache-primary-key }}"
-          echo "ci-cache fonts hit=${{ steps.cache-fonts.outputs.cache-hit }} key=${{ steps.cache-fonts.outputs.cache-primary-key }}"
-          echo "ci-cache pinned hit=${{ steps.cache-pinned.outputs.cache-hit }} key=${{ steps.cache-pinned.outputs.cache-primary-key }}"
+          echo "ci-cache cargo hit=${{ steps.cache_cargo.outputs.cache-hit }} key=${{ steps.cache_cargo.outputs.cache-primary-key }}"
+          echo "ci-cache pub hit=${{ steps.cache_pub.outputs.cache-hit }} key=${{ steps.cache_pub.outputs.cache-primary-key }}"
+          echo "ci-cache fonts hit=${{ steps.cache_fonts.outputs.cache-hit }} key=${{ steps.cache_fonts.outputs.cache-primary-key }}"
+          echo "ci-cache pinned hit=${{ steps.cache_pinned.outputs.cache-hit }} key=${{ steps.cache_pinned.outputs.cache-primary-key }}"
       # Font pack: see windows.yml. Shipped in
       # Contents/Frameworks/fonts, where the core looks.
       - name: Fetch bundled font pack and test Rust core
@@ -355,7 +355,7 @@ jobs:
           echo "asset $DMG size=$size sha256=$hash"
           test "$size" -gt 0
           elapsed=$(( $(date +%s) - ${{ steps.versions.outputs.start_epoch }} ))
-          echo "ci-cache build_elapsed_s=$elapsed cargo_hit=${{ steps.cache-cargo.outputs.cache-hit }} pub_hit=${{ steps.cache-pub.outputs.cache-hit }}"
+          echo "ci-cache build_elapsed_s=$elapsed cargo_hit=${{ steps.cache_cargo.outputs.cache-hit }} pub_hit=${{ steps.cache_pub.outputs.cache-hit }}"
       - name: Publish delta + DMG to the release
         if: inputs.release_tag != ''
         env:
