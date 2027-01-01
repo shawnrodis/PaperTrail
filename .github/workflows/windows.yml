@@ -112,10 +112,10 @@ jobs:
           $cold = '${{ github.event_name }}' -eq 'schedule' -or '${{ inputs.cold }}' -eq 'true'
           $elapsed = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [int64]'${{ steps.versions.outputs.start_epoch }}'
           Write-Host "ci-cache cold=$cold restore_elapsed_s=$elapsed"
-          Write-Host "ci-cache cargo hit=${{ steps.cache_cargo.outputs.cache-hit }} key=papertrail-windows-${{ steps.versions.outputs.arch }}-rust-${{ steps.versions.outputs.rust }}-target-x86_64-pc-windows-msvc-release-lock-${{ hashFiles('rust/Cargo.lock') }}"
-          Write-Host "ci-cache pub hit=${{ steps.cache_pub.outputs.cache-hit }} key=papertrail-windows-${{ steps.versions.outputs.arch }}-flutter-${{ steps.versions.outputs.flutter }}-pubspec-${{ hashFiles('pubspec.yaml') }}"
-          Write-Host "ci-cache fonts hit=${{ steps.cache_fonts.outputs.cache-hit }} key=papertrail-fonts-${{ hashFiles('scripts/fetch-fonts.sh', 'assets/fonts/*') }}"
-          Write-Host "ci-cache pinned hit=${{ steps.cache_pinned.outputs.cache-hit }} key=papertrail-windows-pdfium-836a77c9-onnx-8e3e9c82 (pinned hashes)"
+          Write-Host "ci-cache cargo hit=${{ steps.cache_cargo.outputs.cache-hit || 'false' }} key=papertrail-windows-${{ steps.versions.outputs.arch }}-rust-${{ steps.versions.outputs.rust }}-target-x86_64-pc-windows-msvc-release-lock-${{ hashFiles('rust/Cargo.lock') }}"
+          Write-Host "ci-cache pub hit=${{ steps.cache_pub.outputs.cache-hit || 'false' }} key=papertrail-windows-${{ steps.versions.outputs.arch }}-flutter-${{ steps.versions.outputs.flutter }}-pubspec-${{ hashFiles('pubspec.yaml') }}"
+          Write-Host "ci-cache fonts hit=${{ steps.cache_fonts.outputs.cache-hit || 'false' }} key=papertrail-fonts-${{ hashFiles('scripts/fetch-fonts.sh', 'assets/fonts/*') }}"
+          Write-Host "ci-cache pinned hit=${{ steps.cache_pinned.outputs.cache-hit || 'false' }} key=papertrail-windows-pdfium-836a77c9-onnx-8e3e9c82 (pinned hashes)"
       # Font pack (Noto script fonts incl. CJK, Liberation
       # Serif/Mono): downloaded pinned + hash-verified, shipped
       # in fonts/ beside the exe; the core loads faces from
@@ -262,7 +262,7 @@ jobs:
           }
           if (-not (Test-Path 'rust/target/release/pt-delta.exe')) { throw 'pt-delta.exe missing - delta producer cannot run' }
           $elapsed = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [int64]'${{ steps.versions.outputs.start_epoch }}'
-          Write-Host "ci-cache build_elapsed_s=$elapsed cargo_hit=${{ steps.cache_cargo.outputs.cache-hit }} pub_hit=${{ steps.cache_pub.outputs.cache-hit }}"
+          Write-Host "ci-cache build_elapsed_s=$elapsed cargo_hit=${{ steps.cache_cargo.outputs.cache-hit || 'false' }} pub_hit=${{ steps.cache_pub.outputs.cache-hit || 'false' }}"
       - name: Publish delta + full assets to the release
         if: inputs.release_tag != ''
         shell: pwsh

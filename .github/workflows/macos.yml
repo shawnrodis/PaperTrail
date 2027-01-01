@@ -125,10 +125,10 @@ jobs:
           if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ inputs.cold }}" = "true" ]; then cold=true; fi
           elapsed=$(( $(date +%s) - ${{ steps.versions.outputs.start_epoch }} ))
           echo "ci-cache cold=$cold restore_elapsed_s=$elapsed"
-          echo "ci-cache cargo hit=${{ steps.cache_cargo.outputs.cache-hit }} key=papertrail-macos-${{ steps.versions.outputs.arch }}-xcode-${{ steps.versions.outputs.xcode }}-rust-${{ steps.versions.outputs.rust }}-targets-aarch64+x86_64-apple-darwin-release-lock-${{ hashFiles('rust/Cargo.lock') }}"
-          echo "ci-cache pub hit=${{ steps.cache_pub.outputs.cache-hit }} key=papertrail-macos-${{ steps.versions.outputs.arch }}-xcode-${{ steps.versions.outputs.xcode }}-flutter-${{ steps.versions.outputs.flutter }}-pubspec-${{ hashFiles('pubspec.yaml') }}"
-          echo "ci-cache fonts hit=${{ steps.cache_fonts.outputs.cache-hit }} key=papertrail-fonts-${{ hashFiles('scripts/fetch-fonts.sh', 'assets/fonts/*') }}"
-          echo "ci-cache pinned hit=${{ steps.cache_pinned.outputs.cache-hit }} key=papertrail-macos-pdfium-7512d05e-onnx-0af4fa50 (pinned hashes)"
+          echo "ci-cache cargo hit=${{ steps.cache_cargo.outputs.cache-hit || 'false' }} key=papertrail-macos-${{ steps.versions.outputs.arch }}-xcode-${{ steps.versions.outputs.xcode }}-rust-${{ steps.versions.outputs.rust }}-targets-aarch64+x86_64-apple-darwin-release-lock-${{ hashFiles('rust/Cargo.lock') }}"
+          echo "ci-cache pub hit=${{ steps.cache_pub.outputs.cache-hit || 'false' }} key=papertrail-macos-${{ steps.versions.outputs.arch }}-xcode-${{ steps.versions.outputs.xcode }}-flutter-${{ steps.versions.outputs.flutter }}-pubspec-${{ hashFiles('pubspec.yaml') }}"
+          echo "ci-cache fonts hit=${{ steps.cache_fonts.outputs.cache-hit || 'false' }} key=papertrail-fonts-${{ hashFiles('scripts/fetch-fonts.sh', 'assets/fonts/*') }}"
+          echo "ci-cache pinned hit=${{ steps.cache_pinned.outputs.cache-hit || 'false' }} key=papertrail-macos-pdfium-7512d05e-onnx-0af4fa50 (pinned hashes)"
       # Font pack: see windows.yml. Shipped in
       # Contents/Frameworks/fonts, where the core looks.
       - name: Fetch bundled font pack and test Rust core
@@ -355,7 +355,7 @@ jobs:
           echo "asset $DMG size=$size sha256=$hash"
           test "$size" -gt 0
           elapsed=$(( $(date +%s) - ${{ steps.versions.outputs.start_epoch }} ))
-          echo "ci-cache build_elapsed_s=$elapsed cargo_hit=${{ steps.cache_cargo.outputs.cache-hit }} pub_hit=${{ steps.cache_pub.outputs.cache-hit }}"
+          echo "ci-cache build_elapsed_s=$elapsed cargo_hit=${{ steps.cache_cargo.outputs.cache-hit || 'false' }} pub_hit=${{ steps.cache_pub.outputs.cache-hit || 'false' }}"
       - name: Publish delta + DMG to the release
         if: inputs.release_tag != ''
         env:
